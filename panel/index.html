@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>Vial</title>
+  <link rel="stylesheet" href="serum.css">
+  <script defer src="glass.js"></script>
+  <script defer src="panel.js"></script>
+</head>
+<body>
+  <header>
+    <h1>VIAL</h1>
+    <span id="count"></span>
+    <button id="new" title="New profile" aria-label="New profile">+</button>
+  </header>
+  <div id="message" role="status">Reading profiles…</div>
+  <main>
+    <div id="rack" aria-label="Profiles"></div>
+    <section id="details"></section>
+  </main>
+  <dialog>
+    <form>
+      <h2>New profile</h2>
+      <label>Profile name<input id="profile" required maxlength="32" pattern="[a-z0-9][a-z0-9_\-]{0,31}" placeholder="build" autofocus></label>
+      <small>Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit.</small>
+      <label>CPUs<input type="number" id="cores" required min="1" max="128" value="4"></label>
+      <label>Memory (GiB)<input type="number" id="memory" required min="2" max="1024" value="8"></label>
+      <label>Disk (GiB)<input type="number" id="disk" required min="10" max="65536" value="60"></label>
+      <small>First boot downloads Linux and Docker. No host directories will be shared.</small>
+      <div class="actions"><button type="button" id="cancel">Cancel</button><button class="start">Create &amp; start</button></div>
+    </form>
+  </dialog>
+</body>
+</html>

@@ -1,0 +1,29 @@
+namespace vial
+
+fn container_id(s: str) -> bool {
+    if s.len() != 12 && s.len() != 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 48 && b <= 57) && !(b >= 97 && b <= 102) { return false }
+    }
+    true
+}
+
+// The web view cannot supply arbitrary CLI options, mount paths or Docker commands.
+fn panel_request(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.len() == 2 && args[1] == "snapshot" { return cli(["list", "--json"]) }
+    if args.len() < 3 || !valid_name(args[2]) { return error("Invalid profile") }
+    let op = args[1]
+    let name = args[2]
+    if args.len() == 3 && (op == "start" || op == "stop" || op == "restart") {
+        return cli([op.clone(), name.clone()])
+    }
+    if args.len() == 6 && op == "create" {
+        return cli(["start", name.clone(), "--cpu", args[3].clone(), "--memory", args[4].clone(), "--disk", args[5].clone()])
+    }
+    if args.len() == 4 && (op == "container-start" || op == "container-stop") && container_id(args[3]) {
+        let action = if op == "container-start" { "start" } else { "stop" }
+        return cli(["docker", "--profile", name.clone(), action, args[3].clone()])
+    }
+    error("Invalid panel request")
+}

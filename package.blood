@@ -1,0 +1,6 @@
+Package {
+    name: "vial"
+    version: "0.1.0"
+    entry: "vial.main"
+    caps: [.Env, .Stdio, .Process, .Fs, .Clock]
+}

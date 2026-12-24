@@ -1,0 +1,215 @@
+namespace vial
+
+fn usage() -> str {
+    r#"VIAL    Local Linux VMs for Docker
+
+  vial start [name] [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]
+  vial stop [name]       Shut down without removing data
+  vial restart [name]    Reboot an existing profile
+  vial status [name]     Show live usage, socket and containers
+  vial list [--json]     List profiles or return full snapshots as JSON
+  vial ssh [name] [-- command ...]
+  vial socket [name]     Print the Docker endpoint for this VM
+  vial docker [--profile name] COMMAND ...
+  vial ui                Open the Serum control panel
+  vial doctor            Check the local toolchain
+
+The default profile is default. Resource and mount options apply at creation.
+By default no host directory is mounted. --mount shares one writable directory."#
+}
+
+fn say(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str("$s\n"))? } catch { std.sys.IoError { .. } => std.sys.Stdio.eprintln("vial: could not write output") }
+}
+
+fn error(s: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("vial: $s")
+    1
+}
+
+fn finish(r: Reply) -> u8 needs { std.sys.Stdio } {
+    if !r.err.is_empty() { std.sys.Stdio.eprintln(r.err) }
+    r.code
+}
+
+fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process } {
+    let code: u8 = 0
+    for tool in ["limactl", "docker", "ssh"] {
+        let r = run([tool.clone(), if tool == "ssh" { "-V" } else { "--version" }], false)
+        if r.code != 0 { code = error("Missing $tool on PATH") }
+        else { say(if r.out.is_empty() { r.err.clone() } else { r.out.clone() }) }
+    }
+    let os = run(["uname", "-s"], false)
+    if os.out == "Linux" {
+        for tool in ["qemu-img", "qemu-system-${run(["uname", "-m"], false).out}"] {
+            if run([tool.clone(), "--version"], false).code != 0 { code = error("Missing $tool on PATH") }
+            else { say("$tool available") }
+        }
+    }
+    code
+}
+
+struct Config {
+    cpu: u64 = 4
+    memory: u64 = 8
+    disk: u64 = 60
+    mount: str = ""
+}
+
+fn configure(options: [str]) -> Option<Config> {
+    let c = Config {}
+    let i: u64 = 0
+    while i < options.len {
+        if i + 1 >= options.len { return .None }
+        let k = options[i]
+        let v = options[i + 1]
+        let n = number(v)
+        if k == "--cpu" && n >= 1 && n <= 128 { c.cpu = n }
+        else if k == "--memory" && n >= 2 && n <= 1024 { c.memory = n }
+        else if k == "--disk" && n >= 10 && n <= 65536 { c.disk = n }
+        else if k == "--mount" && v.starts_with("/") && v != "/" && !v.contains(":") && !v.contains(",") && !v.contains("\n") { c.mount = v.clone() }
+        else { return .None }
+        i += 2
+    }
+    .Some(c)
+}
+
+fn create_args(name: str, c: Config) -> Vec<str> {
+    let mount = if c.mount.is_empty() { "--mount-none" } else { "--mount-only=${c.mount}:w" }
+    ["limactl", "create", "-y", "--name=vial-$name", "--cpus=${c.cpu}", "--memory=${c.memory}", "--disk=${c.disk}", mount, "template:docker"]
+}
+
+fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let result = run(["limactl", "start", "-y", "vial-$name"], true)
+    if result.code != 0 { return finish(result) }
+    say("Vial · $name started. Try vial docker --profile $name ps")
+    0
+}
+
+fn banner() -> str {
+    "\x1b[38;2;255;72;86m██  ██ ██  ▄███▄  ██\n██  ██ ██ ██   ██ ██\n██  ██ ██ ███████ ██\n▀█▄▄█▀ ██ ██   ██ ██████\x1b[0m\n"
+}
+
+fn describe(p: Profile) -> str {
+    let msg = "profile      ${p.name}\nstatus       ${p.state}"
+    if p.sampled { msg.push("  ·  ${p.uptime / 3600}h ${p.uptime / 60 % 60}m") }
+    msg.push("\nguest        linux/${p.arch}\nruntime      docker\nresources    ${p.cores} CPU · ${p.memory / 1024} GiB RAM")
+    if p.sampled {
+        msg.push("\nCPU          ${p.cpu}%\nmemory       ${p.used} / ${p.memory} MiB\ndisk         ${p.storage} / ${p.disk} MiB")
+    }
+    msg.push("\nsocket       ${p.socket}")
+    if !p.warning.is_empty() { msg.push("\n${p.warning}") }
+    if p.state == "Running" && !p.warning.contains("Docker unavailable") {
+        let count: u64 = 0
+        for item in p.containers {
+            if item.state == "running" { count += 1 }
+        }
+        msg.push("\ncontainers   $count running")
+        for item in p.containers { msg.push("\n             ${item.name}  ·  ${item.state}  ${item.ports}") }
+    }
+    msg
+}
+
+fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio } {
+    if json {
+        for row in mut rows { inspect(mut row) }
+        say(std.json.encode(rows))
+    } else {
+        if rows.is_empty() { say("No profiles yet. Run vial start.") }
+        for p in rows { say("${p.name}  ·  ${p.state}  ·  ${p.cores} CPU  ·  ${p.memory / 1024} GiB RAM  ·  ${p.arch}") }
+    }
+}
+
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if op == "status" {
+        let copy = p.clone()
+        inspect(mut copy)
+        if std.sys.Stdio.is_tty(1) { say(banner()) }
+        say(describe(copy))
+        return 0
+    }
+    if op == "socket" { say(p.socket); return 0 }
+    if op == "stop" || op == "restart" {
+        if p.state != "Stopped" {
+            let r = run(["limactl", "stop", "vial-${p.name}"], true)
+            if r.code != 0 { return finish(r) }
+        }
+        if op == "restart" { return start(p.name) }
+        return 0
+    }
+    if op == "start" {
+        if p.state == "Running" { say("${p.name} is running"); return 0 }
+        return start(p.name)
+    }
+    if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
+    let argv: Vec<str> = if op == "ssh" {
+        ["limactl", "shell", "--workdir=/", "vial-${p.name}", "--"]
+    } else { ["docker", "--host", p.socket.clone()] }
+    for i in 0..args.len {
+        if i == 0 && args[i] == "--" { continue }
+        argv.push(args[i].clone())
+    }
+    finish(run(argv, true))
+}
+
+fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let exe = std.sys.Process.self_path() ?? ""
+    let dir = std.path.parent(exe) ?? "."
+    if run(["uname", "-s"], false).out == "Darwin" {
+        return finish(run(["$dir/panel/VialPanel", exe], true))
+    }
+    finish(run(["python3", "$dir/panel/linux.py", exe], true))
+}
+
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
+    let op = args[0]
+    if op == "_panel" { return panel_request(args) }
+    if op == "--version" { say("vial 0.1.0"); return 0 }
+    if op == "doctor" { return doctor() }
+    if op == "ui" { return launch_panel() }
+    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status"]
+    if !commands.contains(op) {
+        return error("Unknown command. Run vial --help.")
+    }
+    let name = "default"
+    let i: u64 = 1
+    if op == "docker" {
+        if args.len() > 1 && args[1] == "--profile" {
+            if args.len() < 3 { return error("--profile needs a name") }
+            name = args[2].clone()
+            i = 3
+        }
+    } else if args.len() > 1 && !args[1].starts_with("-") && op != "list" {
+        name = args[1].clone()
+        i = 2
+    }
+    if !valid_name(name) { return error("Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit.") }
+    let json = op == "list" && args.len() == 2 && args[1] == "--json"
+    if !json && op != "start" && op != "ssh" && op != "docker" && i < args.len() {
+        return error("Unexpected options for $op")
+    }
+    dispatch(op, name, args.slice(i, args.len()), json)
+}
+
+fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let result = inventory()
+    if result.code != 0 { return finish(result) }
+    let rows = profiles(result.out)
+    if op == "list" { list_all(rows, json); return 0 }
+    for p in rows {
+        if p.name == name {
+            if op == "start" && !rest.is_empty() { return error("Creation options cannot change an existing VM.") }
+            return control(p, op, rest.view_of())
+        }
+    }
+    if op != "start" { return error("No profile $name. Create it with vial start $name.") }
+    let .Some(cfg) = configure(rest.view_of()) else { return error("Invalid creation options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path.") }
+    let created = run(create_args(name, cfg), true)
+    if created.code != 0 { return finish(created) }
+    start(name)
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } { cli(std.os.args()) }
+}

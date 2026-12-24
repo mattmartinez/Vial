@@ -1,0 +1,133 @@
+namespace vial
+
+@derive(std.Json)
+struct Container {
+    id: str
+    name: str
+    state: str
+    ports: str
+}
+
+@derive(std.Json)
+struct Profile {
+    name: str
+    state: str
+    arch: str = ""
+    cores: u64 = 0
+    memory: u64 = 0
+    disk: u64 = 0
+    socket: str = ""
+    cpu: u64 = 0
+    used: u64 = 0
+    storage: u64 = 0
+    uptime: u64 = 0
+    sampled: bool = false
+    warning: str = ""
+    containers: Vec<Container> = []
+}
+
+struct Reply {
+    code: u8
+    out: str = ""
+    err: str = ""
+}
+
+fn run(move argv: Vec<str>, live: bool) -> Reply needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    try {
+        if live {
+            // Interactive SSH and docker -i both need the caller's stdin.
+            let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+                stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+                own_group: false, reset_sigpipe: true
+            })?
+            let status = std.sys.IoChild.wait(move child)?
+            return Reply { code: match status { .Code { code } => code, _ => 1 } }
+        }
+        cmd.stdout = .Capture
+        cmd.timeout_ns = 12_000_000_000
+        let result = std.sys.Process.run_status(cmd)?
+        let code: u8 = match result.status {
+            .Code { code } => code,
+            _ => 1,
+        }
+        Reply { code: code, out: result.stdout.trim(), err: result.stderr.trim() }
+    } catch {
+        std.sys.IoError { .. } => Reply { code: 1, err: "Could not run ${cmd.program}. Check PATH and try vial doctor." },
+    }
+}
+
+fn valid_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { continue }
+        if i == 0 || (b != 45 && b != 95) { return false }
+    }
+    true
+}
+
+fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
+
+fn inventory() -> Reply needs { std.sys.Process } {
+    run(["limactl", "list", "--format", "{{.Name}}|{{.Status}}|{{.Arch}}|{{.CPUs}}|{{.Memory}}|{{.Disk}}|{{.Dir}}"], false)
+}
+
+fn profiles(rows: str) -> Vec<Profile> {
+    let list: Vec<Profile> = []
+    for line in rows.lines() {
+        let a = line.split("|")
+        if a.len() != 7 || !a[0].starts_with("vial-") { continue }
+        let name = a[0][5..a[0].len()].clone()
+        if !valid_name(name) { continue }
+        list.push(Profile {
+            name: name, state: a[1].clone(), arch: a[2].clone(),
+            cores: number(a[3]), memory: number(a[4]) / 1048576,
+            disk: number(a[5]) / 1048576, socket: "unix://${a[6]}/sock/docker.sock"
+        })
+    }
+    list
+}
+
+fn parse_containers(rows: str) -> Vec<Container> {
+    let items: Vec<Container> = []
+    for line in rows.lines() {
+        let a = line.split("|")
+        if a.len() != 4 { continue }
+        items.push(Container { id: a[0].clone(), name: a[1].clone(),
+            state: a[2].clone(), ports: a[3].clone() })
+    }
+    items
+}
+
+// Network-free sampling in the guest. Read the same CPU counters twice to
+// measure current load instead of the average since boot.
+fn sample_script() -> str {
+    r#"set -eu
+cpu() { awk '/^cpu / {print $2+$3+$4+$7+$8+$9, $5+$6; exit}' /proc/stat; }
+set -- $(cpu)
+sleep 0.2
+set -- "$@" $(cpu)
+busy=$(($3-$1))
+total=$((busy+$4-$2))
+echo $((100*busy/(total>0?total:1)))
+awk '/^MemTotal:/ {m=$2} /^MemAvailable:/ {print int((m-$2)/1024)}' /proc/meminfo
+df -Pm / | awk 'NR==2 {print $3}'
+cut -d. -f1 /proc/uptime"#
+}
+
+fn inspect(mut p: Profile) needs { std.sys.Process } {
+    if p.state != "Running" { return }
+    let stat = run(["limactl", "shell", "--workdir=/", "vial-${p.name}", "--", "sh", "-c", sample_script()], false)
+    let values = stat.out.lines()
+    if stat.code == 0 && values.len() == 4 {
+        p.cpu = number(values[0])
+        p.used = number(values[1])
+        p.storage = number(values[2])
+        p.uptime = number(values[3])
+        p.sampled = true
+    } else { p.warning = "Guest metrics unavailable. " }
+    let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
+    if ps.code == 0 { p.containers = parse_containers(ps.out) }
+    else { p.warning.push("Docker unavailable. Check the CLI and guest socket.") }
+}

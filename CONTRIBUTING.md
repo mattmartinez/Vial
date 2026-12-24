@@ -1,0 +1,45 @@
+# Contributing to Vial
+
+Follow these standards for code, docs, and commits in this repository.
+
+## Code and comments
+
+Keep code self-explanatory through names, types, and tests instead of prose.
+
+- Delete narration comments, section banners, commented-out code, and workaround excuses.
+- Keep comments only for license headers, public API contracts, or non-obvious behavior forced by Lima, Docker, WebKit, Blood, or the operating system.
+- When code in this repository feels surprising enough to need a comment, rename, extract, or type it instead.
+- Do not add lint suppressions that hide correctness or safety checks.
+- Write the command line, profile logic, and runtime controls in Blood. Keep native window code and the WebKit view thin.
+
+## Design and privacy
+
+- Keep the look you see in `docs/`. Compare your change with `./vial ui`.
+- Keep host mounts opt-in. Leave the active Docker context alone. Never put socket paths, private directory names, or private guest output in screenshots.
+
+## Agent instructions and rules
+
+Encode every enforceable constraint in Blood types, capability layers, unit tests, or `.gitignore` before writing prose.
+
+- Delete any doc or rule that restates source layout, flags, or `.gitignore` entries.
+- Keep `AGENTS.md` limited to short guardrails that the compiler cannot enforce on its own.
+
+## Documentation and commit messages
+
+Write docs and commit messages so a tired engineer understands them on the first read.
+
+- Use short, active sentences in present tense with one idea per sentence.
+- Write sentence-case headings, straight quotes, serial commas, and tab-indented code snippets.
+- Avoid em dashes, en dashes, slashes in prose, mid-sentence colons, vague hedging, and filler vocabulary.
+- Spell out abbreviations and arrows in prose, and write real symbol, file, and command names.
+- Verify every number, benchmark claim, and command at the commit that lands it.
+
+## Pre-push check
+
+Turn on the pre-push hook once per clone.
+
+	git config core.hooksPath .githooks
+
+The hook runs `tools/check.sh`, and CI runs the same script on every pull request. It needs `jq`. It runs `blood check`, `blood test`, and `blood lint`, then uses [Bandage](https://github.com/anveld-dev/bandage) to find dead code, repeated code, and overly complex functions. Bandage fails only on problems your change adds. Without a base commit, Bandage checks the whole project. The first run downloads and builds Bandage.
+
+Before you push a feature or doc change, also run a fresh review against `git diff main` to remove unnecessary comments and prune duplicate prose.

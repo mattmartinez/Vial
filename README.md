@@ -1,0 +1,79 @@
+# Vial
+
+Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line and runtime are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
+
+<img align="right" width="330" src="docs/serum.png" alt="Serum on Linux showing two running profiles, a stopped profile, and an nginx container on port 18081">
+
+## Serum
+
+Run `./vial ui` to open the menu bar panel on macOS or a desktop window on Linux.
+
+Each vial holds one profile. The red fill shows the share of allocated memory in use. A green light means the machine is running. Pick a vial to see CPU, memory, disk usage, containers, and published ports.
+
+Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Start, stop, or restart the machine, or use the button beside a container to control just that service.
+
+Closing the panel leaves the machines running. On macOS, right-click the menu bar icon to quit Vial.
+
+<br clear="right">
+
+## Build
+
+Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), a C toolchain, Lima 2 with its Docker template, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
+
+- **macOS on Apple silicon** requires Xcode Command Line Tools for the Swift menu bar host. Install Lima and the Docker CLI with `brew install lima docker`.
+- **Linux** requires QEMU and access to KVM. The optional panel uses Python 3, PyGObject, GTK 4, and WebKitGTK 6.0. On Arch Linux the panel packages are `python-gobject`, `gtk4`, and `webkitgtk-6.0`.
+
+Build both the command line and the panel.
+
+	git clone https://github.com/mattmartinez/Vial.git
+	cd Vial
+	export PATH="$HOME/.blood/bin:$PATH"
+	tools/build.sh
+	./vial doctor
+
+Keep the `panel` directory beside the executable. For the command line alone, run `blood build --release -o ./vial`.
+
+## Start a machine
+
+	./vial start
+	./vial docker run --rm hello-world
+	./vial docker run -d --name api -p 127.0.0.1:8080:80 nginx:alpine
+	./vial status
+	./vial ui
+
+The first start downloads a Linux image and installs Docker. Once port forwarding starts, open [localhost:8080](http://127.0.0.1:8080). Run `./vial stop` to shut down the default machine and keep its disk.
+
+## Work with profiles
+
+Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration.
+
+	./vial start build --cpu 2 --memory 4 --disk 30
+	./vial docker --profile build ps
+	./vial ssh build -- uname -a
+	./vial list --json
+	./vial restart build
+	./vial stop build
+
+Vial leaves your active Docker context alone. To point another client at one guest, use the socket for that command.
+
+	DOCKER_HOST="$(./vial socket)" docker ps
+
+Vial shares no host directories by default. For bind mounts, share a single project directory at creation. The guest can write to this directory at the same path.
+
+	./vial start dev --mount "$PWD"
+	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
+
+Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>`. Use `limactl list` to see the underlying machines.
+
+## Development
+
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks. The CLI integration tests use temporary stand-ins for Lima and Docker. The panel test uses a temporary executable and a virtual display.
+
+	tools/check.sh
+	tools/build.sh
+	tools/test-cli.sh
+	xvfb-run -a python3 tools/test-panel.py
+
+## License
+
+[MIT](LICENSE). The panel includes [Anton](panel/Anton-OFL.txt) under the SIL Open Font License.

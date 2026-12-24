@@ -1,0 +1,60 @@
+namespace vial
+
+test "profiles are safe Lima suffixes" {
+    assert valid_name("build-01_x")
+    assert valid_name("7")
+    for s in ["", "-all", "_", "..", "a/b", "$", "MyVM", "space here", "a\nb", "012345678901234567890123456789123"] {
+        assert !valid_name(s)
+    }
+}
+
+test "only Vial instances are returned and sizes are MiB" {
+    let rows = profiles("other|Running|arm64|2|9|7|/tmp/else\nvial-|Stopped|x|0|0|0|/no\nvial-bad\nvial-web|Running|aarch64|4|8589934592|64424509440|/home/a b/.lima/vial-web")
+    assert rows.len() == 1
+    let p = rows[0]
+    assert p.name == "web" && p.state == "Running"
+    assert p.cores == 4 && p.memory == 8192 && p.disk == 61440
+    assert p.socket == "unix:///home/a b/.lima/vial-web/sock/docker.sock"
+    assert !p.sampled && p.containers.is_empty()
+}
+
+test "creation is unshared by default and arguments stay separate" {
+    let args = create_args("build", Config {})
+    assert args.contains("--mount-none")
+    assert args.contains("--name=vial-build")
+    assert args.contains("--memory=8")
+    assert args.contains("--cpus=4")
+    assert args.contains("--disk=60")
+    assert args.contains("template:docker")
+    let options: Vec<str> = ["--mount", "/work/a b", "--cpu", "2", "--memory", "3", "--disk", "20"]
+    let cfg = configure(options.view_of()) ?? Config {}
+    let custom = create_args("qa", cfg)
+    assert custom.contains("--mount-only=/work/a b:w")
+    assert !custom.contains("--mount-none")
+    assert cfg.cpu == 2 && cfg.memory == 3 && cfg.disk == 20
+}
+
+test "invalid creation flags never become Lima arguments" {
+    for bad in ["--cpu 0", "--cpu 129", "--memory 1", "--memory 1025", "--disk 9", "--disk -2", "--mount /", "--mount ~/dev", "--mount /x,/y", "--mount /x:w", "--mount", "--foo bar"] {
+        let options = bad.split(" ")
+        assert configure(options.view_of()) is .None
+    }
+}
+
+test "Docker rows preserve stopped services and port bindings" {
+    let rows = parse_containers("aabb11223344|api|running|127.0.0.1:8080->80/tcp, [::1]:123->53/udp\nbad\n0123456789ab|jobs|exited|")
+    assert rows.len() == 2
+    assert rows[0].ports.contains("8080->80/tcp")
+    assert rows[1].state == "exited" && rows[1].ports.is_empty()
+    let p = Profile { name: "build", state: "Running", containers: rows }
+    assert describe(p).contains("1 running")
+    assert describe(p).contains("jobs")
+}
+
+test "panel accepts only short or full hexadecimal container IDs" {
+    assert container_id("aabb11223344")
+    assert container_id("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    assert !container_id("--help")
+    assert !container_id("zzzzzzzzzzzz")
+    assert !container_id("aabb11223344;")
+}

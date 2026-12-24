@@ -1,0 +1,50 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Blood 0.0.20
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.20/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.20
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+
+      - name: Check, test, lint, and audit
+        if: runner.os == 'Linux'
+        env:
+          BANDAGE_BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: tools/check.sh
+
+      - name: Build Vial and test CLI routing
+        run: |
+          tools/build.sh
+          tools/test-cli.sh
+          node --check panel/glass.js
+          node --check panel/panel.js
+
+      - name: Test Serum in WebKitGTK
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-gi gir1.2-webkit-6.0 xvfb xauth
+          xvfb-run -a /usr/bin/python3 tools/test-panel.py
