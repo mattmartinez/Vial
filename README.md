@@ -58,16 +58,23 @@ Each profile has a separate disk and Docker socket. The default profile gets 4 C
 
 `vial delete` removes the machine with its images, containers, and volumes.
 
-Vial leaves your active Docker context alone. To point another client at one guest, use the socket for that command.
-
-	DOCKER_HOST="$(./vial socket)" docker ps
-
 Vial shares no host directories by default. For bind mounts, share a single project directory. The guest can write to this directory at the same path.
 
 	./vial start dev --mount "$PWD"
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
 
 Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
+
+## Use plain docker commands
+
+Vial leaves your active Docker context alone until you run `vial use`. After that, plain `docker` commands and tools that follow the Docker context reach that machine.
+
+	./vial use build
+	docker ps
+
+`vial use` prints the command that switches back. Deleting the machine in use returns Docker to its default context. To reach a machine without switching, use its socket for one command.
+
+	DOCKER_HOST="$(./vial socket)" docker ps
 
 ## Development
 

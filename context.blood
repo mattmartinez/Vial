@@ -1,0 +1,41 @@
+namespace vial
+
+fn docker_context(args: [str]) -> Reply needs { std.sys.Process } {
+    let argv: Vec<str> = ["docker", "context"]
+    for a in args { argv.push(a.clone()) }
+    run(argv, false)
+}
+
+fn context_socket(name: str) -> str needs { std.sys.Process } {
+    let found = docker_context(["inspect", "vial-$name", "--format", "{{.Endpoints.docker.Host}}"])
+    if found.code == 0 { found.out } else { "" }
+}
+
+fn use_profile(p: Profile) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let context = "vial-${p.name}"
+    let before = docker_context(["show"])
+    if before.code != 0 { return finish(before) }
+    let known = context_socket(p.name)
+    if known != p.socket {
+        let action = if known.is_empty() { "create" } else { "update" }
+        let saved = docker_context([action, context.clone(), "--docker", "host=${p.socket}"])
+        if saved.code != 0 { return finish(saved) }
+    }
+    let switched = docker_context(["use", context.clone()])
+    if switched.code != 0 { return finish(switched) }
+    if docker_context(["show"]).out != context {
+        return error("DOCKER_HOST or DOCKER_CONTEXT is set in this shell and overrides ${p.name}. Unset it to use Vial.")
+    }
+    say("Docker now uses ${p.name}.")
+    if before.out != context { say("To go back, run docker context use ${before.out}.") }
+    if p.state != "Running" { say("${p.name} is not running. Run vial start ${p.name}.") }
+    0
+}
+
+fn forget_context(p: Profile) needs { std.sys.Process, std.sys.Stdio } {
+    if context_socket(p.name) != p.socket { return }
+    let active = docker_context(["show"]).out == "vial-${p.name}"
+    let removed = docker_context(["rm", "-f", "vial-${p.name}"])
+    if removed.code != 0 { let _ = finish(removed); return }
+    if active { say("Docker used ${p.name}. It now uses the default context.") }
+}

@@ -15,7 +15,7 @@ Keep code self-explanatory through names, types, and tests instead of prose.
 ## Design and privacy
 
 - Keep the look you see in `docs/`. Compare your change with `./vial ui`.
-- Keep host mounts opt-in. Leave the active Docker context alone. Never put socket paths, private directory names, or private guest output in screenshots.
+- Keep host mounts opt-in. Change the active Docker context only in `vial use`, or when `vial delete` removes the machine in use. Never put socket paths, private directory names, or private guest output in screenshots.
 
 ## Agent instructions and rules
 

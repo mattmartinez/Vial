@@ -71,6 +71,28 @@ LIMA
 cat > "$stub/docker" <<'DOCKER'
 #!/bin/sh
 set -eu
+if [ "$1" = compose ]; then test ! -e "$stub/no-compose"; exit; fi
+if [ "$1" = context ]; then
+	case "$2" in
+		show) echo "${DOCKER_CONTEXT:-$(cat "$stub/context")}" ;;
+		inspect) cat "$stub/context-$3" ;;
+		create)
+			test ! -e "$stub/context-$3"
+			echo "${5#host=}" > "$stub/context-$3" ;;
+		update)
+			test -e "$stub/context-$3"
+			echo "${5#host=}" > "$stub/context-$3" ;;
+		use)
+			test -e "$stub/context-$3"
+			echo "$3" > "$stub/context" ;;
+		rm)
+			test "$3" = -f
+			rm "$stub/context-$4"
+			if [ "$(cat "$stub/context")" = "$4" ]; then echo default > "$stub/context"; fi ;;
+		*) exit 1 ;;
+	esac
+	exit
+fi
 test "$1" = --host
 test "$2" = 'unix:///data dir/web/sock/docker.sock'
 shift 2
@@ -82,6 +104,7 @@ case "$1" in
 esac
 DOCKER
 chmod +x "$stub/limactl" "$stub/docker"
+echo colima > "$stub/context"
 
 reject() {
 	if ./vial "$@" 2>/dev/null; then
@@ -119,16 +142,33 @@ test "$code" = 42
 ./vial _panel stop web
 reject ssh web -- cat
 ./vial list --json | jq -e '.[0].state == "Stopped" and (.[0].sampled | not)' >/dev/null
+touch "$stub/no-compose"
+{ ./vial doctor || true; } 2>/dev/null | grep 'Docker Compose is missing' >/dev/null
+rm "$stub/no-compose"
+test "$(cat "$stub/context")" = colima
+reject use missing
+reject use web --force
+reject _panel use web
+test "$(cat "$stub/context")" = colima
+echo 'unix:///old/docker.sock' > "$stub/context-vial-web"
+./vial use web | grep 'docker context use colima' >/dev/null
+test "$(cat "$stub/context")" = vial-web
+test "$(cat "$stub/context-vial-web")" = "$(./vial socket web)"
+DOCKER_CONTEXT=colima reject use web
 reject start web --disk 10
 ./vial start web --memory 6
 reject delete web
 test -f "$stub/state"
 reject _panel delete web --force
 ./vial delete web --force
+test "$(cat "$stub/context")" = default
+test ! -e "$stub/context-vial-web"
 test "$(./vial list --json)" = '[]'
 ./vial start web --cpu 2 --memory 3 --disk 20
 test "$(wc -l < "$stub/builds" | tr -d ' ')" = 2
+echo 'unix:///mine.sock' > "$stub/context-vial-web"
 ./vial delete web --force
+test -e "$stub/context-vial-web"
 rm -r "$stub/vialbase-1"
 touch "$stub/no-pin"
 ./vial start web --cpu 2 --memory 3 --disk 20
