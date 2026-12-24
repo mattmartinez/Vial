@@ -14,6 +14,7 @@ from gi.repository import Gio, GLib
 # Starting that bus clears DISPLAY.
 BUS = Gio.TestDBus()
 BUS.up()
+os.environ.pop("HYPRLAND_INSTANCE_SIGNATURE", None)
 os.environ.update(DISPLAY=os.environ["DISPLAY"], GDK_BACKEND="x11")
 import linux as panel
 import tray
@@ -81,7 +82,8 @@ def test_tray(app, window, host):
     assert not on_main(window.get_visible)
     click()
     assert on_main(window.get_visible)
-    on_main(window.close)
+    view = window.get_child().get_child()
+    on_main(lambda: view.evaluate_javascript("document.querySelector('#close').click()", -1, None, None))
     eventually(lambda: not window.get_visible())
     _, (_, _, entries) = host.call(tray.MENU, menu, "GetLayout", "(iias)", 0, -1, [])
     assert [entry[1]["label"] for entry in entries] == ["Open Vial", "Quit Vial"]
@@ -106,7 +108,7 @@ def check_tray(app, window, host):
 def test_window(app, host):
     panel.activate(app)
     window = app.get_active_window()
-    view = window.get_child()
+    view = window.get_child().get_child()
     steps = iter([
         ("document.querySelector('#first')", "document.querySelector('#first').click()"),
         ("document.querySelector('dialog').open", "document.querySelector('form').requestSubmit()"),

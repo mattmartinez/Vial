@@ -3,6 +3,7 @@
 const $ = selector => document.querySelector(selector);
 const rack = $("#rack");
 const details = $("#details");
+const footer = $("footer");
 const dialog = $("dialog");
 const message = $("#message");
 const dot = '<i class="signal"></i>';
@@ -60,37 +61,39 @@ function service(c, index) {
 
 function profileDetails(p) {
   const on = p.state === "Running";
-  const action = on ? "stop" : "start";
-  const disabled = on ? "" : "disabled";
-  const info = on ? "" : `<small>${escapeText(p.state)} · ${Number(p.cores)} CPUs · ${p.memory / 1024} GiB RAM · ${p.disk / 1024} GiB disk</small>`;
-  return `<div class="meta">${icon("cube")}<strong title="${escapeText(p.name)}">${escapeText(p.name)}</strong>
-    <span class="dim">Docker · ${escapeText(p.arch)}</span></div>
-    ${info}
+  return `<div class="meta"><strong title="${escapeText(p.name)}">${escapeText(p.name)}</strong>
+    <small>${Number(p.cores)} CPUs · ${p.memory / 1024} GiB · ${escapeText(p.arch)}</small></div>
     ${stat("CPU", p.cpu, 100, p)}
     ${stat("Memory", p.used, p.memory, p)}
     ${stat("Disk", p.storage, p.disk, p)}
-    <div class="actions">
-      <button id="ssh" data-action="ssh" ${disabled}>${icon("terminal")} SSH</button>
-      <button id="power" class="${action}" data-action="${action}">${icon(action)} ${on ? "Stop" : "Start"}</button>
-      <button id="restart" class="restart" aria-label="Restart" title="Restart" data-action="restart" ${disabled}>${icon("reset")}</button>
-    </div>
     ${p.warning ? `<div class="warning">${escapeText(p.warning)}</div>` : ""}
     <div class="heading">Containers (${p.containers.length})<span>Port</span></div>
     ${p.containers.map(service).join("") || `<small>${on ? (p.warning ? "Waiting for Docker…" : "No containers yet.") : "Start the profile to see its containers."}</small>`}`;
+}
+
+function controls(p) {
+  const on = p.state === "Running";
+  const action = on ? "stop" : "start";
+  const disabled = on ? "" : "disabled";
+  return `<div class="controls">
+    <button id="ssh" data-action="ssh" ${disabled}>${icon("terminal")} SSH</button>
+    <button id="restart" aria-label="Restart" title="Restart" data-action="restart" ${disabled}>${icon("reset")}</button>
+    <button id="power" class="primary" data-action="${action}">${icon(action)} ${on ? "Stop" : "Start"}</button></div>`;
 }
 
 function render() {
   const focus = document.activeElement.id;
   const scroll = rack.scrollLeft;
   const count = profiles.filter(p => p.state === "Running").length;
-  $("#count").innerHTML = `${count ? dot : ""}${count} running`;
+  const total = `${profiles.length} profile${profiles.length === 1 ? "" : "s"}`;
+  $("#count").innerHTML = `<span class="${count ? "" : "off"}">${dot}</span><b>${count} running</b><i>/</i>${total}`;
   const current = profiles.find(p => p.name === selected) || profiles[0];
   selected = current?.name || "";
   rack.innerHTML = profiles.map((p, i) => {
     const label = p.sampled ? percent(p.used, p.memory) + "% RAM" : p.state;
     return `<button class="bottle ${p.state === "Running" ? "" : "off"}" id="vm-${i}"
       aria-pressed="${p.name === selected}" title="${escapeText(p.name)}" data-profile="${i}">
-      ${dot}${jar(p, i)}<strong>${escapeText(p.name)}</strong><small>${escapeText(label)}</small></button>`;
+      ${jar(p, i)}<span>${dot}<strong>${escapeText(p.name)}</strong></span><small>${escapeText(label)}</small></button>`;
   }).join("");
   rack.scrollLeft = scroll;
   if (revealSelection) {
@@ -98,8 +101,9 @@ function render() {
     revealSelection = false;
   }
   details.innerHTML = current ? profileDetails(current) :
-    `<div class="empty">${jar({}, 0)}<h2>No profiles yet</h2><small>Create a Linux VM to run Docker locally.</small>
-      <div class="actions"><button id="first">${icon("plus")} New profile</button></div></div>`;
+    `<div class="empty">${jar({}, 0)}<h2>No profiles yet</h2><small>Create a Linux VM to run Docker locally.</small></div>`;
+  footer.innerHTML = current ? controls(current) :
+    `<div class="controls"><button id="first" class="primary">${icon("plus")} New profile</button></div>`;
   if (focus && !dialog.open) document.getElementById(focus)?.focus({preventScroll: true});
   pour(profiles);
 }
@@ -117,6 +121,7 @@ function refresh() {
 function busy(state) {
   $("#new").disabled = state;
   $("main").inert = state;
+  footer.inert = state;
 }
 
 function act(args) {
@@ -183,7 +188,10 @@ function create() {
   dialog.showModal();
 }
 
+$("#new").innerHTML = icon("plus");
 $("#new").onclick = create;
+$("#close").innerHTML = icon("cross");
+$("#close").onclick = () => window.webkit.messageHandlers.vial.postMessage('["close"]');
 $("#cancel").onclick = () => dialog.close();
 dialog.onclose = () => { if (!pending) refresh(); };
 $("#profile").oninput = event => event.target.setCustomValidity("");
@@ -206,7 +214,7 @@ rack.onclick = event => {
   revealSelection = true;
   render();
 };
-details.onclick = event => {
+details.onclick = footer.onclick = event => {
   const button = event.target.closest("button");
   if (!button) return;
   if (button.id === "first") return create();

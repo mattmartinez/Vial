@@ -44,6 +44,7 @@ func invoke(_ args: [String]) throws -> [String] {
 final class Panel: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNavigationDelegate, NSPopoverDelegate {
     let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
     let popover = NSPopover()
+    let backdrop = NSBox()
     let view = WKWebView(frame: NSRect(x: 0, y: 0, width: 396, height: 648))
     let worker = DispatchQueue(label: "dev.mattmartinez.Vial")
 
@@ -81,7 +82,12 @@ final class Panel: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         controller.view = view
         popover.contentViewController = controller
         popover.behavior = .transient
+        popover.appearance = NSAppearance(named: .darkAqua)
         popover.delegate = self
+        backdrop.boxType = .custom
+        backdrop.borderWidth = 0
+        backdrop.fillColor = NSColor(srgbRed: 0.12, green: 0.06, blue: 0.08, alpha: 1)
+        backdrop.autoresizingMask = [.width, .height]
         showWhenPlaced(attempts: 40)
     }
 
@@ -117,6 +123,11 @@ final class Panel: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         let height = min(648, (button.window?.screen?.visibleFrame.height ?? 720) - 48)
         popover.contentSize = NSSize(width: 396, height: height)
         popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        // The page does not cover the popover's arrow, which is translucent.
+        if let content = view.window?.contentView, let frame = content.superview {
+            backdrop.frame = frame.bounds
+            frame.addSubview(backdrop, positioned: .below, relativeTo: content)
+        }
         if view.url == nil {
             view.loadFileURL(page, allowingReadAccessTo: folder)
         } else {

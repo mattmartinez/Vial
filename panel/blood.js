@@ -16,7 +16,7 @@ function approach(value, target, rate, dt) {
   return target + (value - target) * Math.exp(-rate * dt);
 }
 
-const clots = ["#200005", "#f0182c"].map(color => {
+const clots = ["#240008", "#fa2341"].map(color => {
   const image = Object.assign(document.createElement("canvas"), {width: 64, height: 64});
   const ctx = image.getContext("2d");
   const glow = ctx.createRadialGradient(32, 32, 0, 32, 32, 32);
@@ -119,13 +119,13 @@ function draw(canvas, vial) {
   const back = i => surface(vial, i, -1);
 
   outline(ctx, i => vial.stain[i], back);
-  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#6a030dd9", "#8f0a18a6", "#8f0a188c", "#5a020bd9"]);
+  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#6e0518d9", "#960c22a6", "#960c228c", "#5c0413d9"]);
   ctx.fill();
 
   outline(ctx, front, () => HEIGHT);
   ctx.save();
   ctx.clip();
-  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#3a0208", "#8d0613", "#b50c1c", "#800512", "#2c0106"]);
+  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#40040f", "#9c0a20", "#c81230", "#8c081c", "#30020b"]);
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
   vial.clots.forEach((clot, i) => {
     const x = WIDTH * (.5 + .42 * Math.sin(clot.turn + clot.x * 6));
@@ -133,7 +133,7 @@ function draw(canvas, vial) {
     const size = 15 + 13 * clot.size;
     ctx.drawImage(clots[i % 2], x - size, y - size, 2 * size, 2 * size);
   });
-  ctx.fillStyle = shade(ctx, 0, top, ["#ff3a4640", "#00000000", "#1a000499"]);
+  ctx.fillStyle = shade(ctx, 0, top, ["#ff3a5540", "#00000000", "#1a000699"]);
   ctx.fillRect(0, 0, WIDTH, HEIGHT);
   ctx.fillStyle = "#ff706e4d";
   for (const cell of vial.cells) {
@@ -144,7 +144,7 @@ function draw(canvas, vial) {
   ctx.restore();
 
   outline(ctx, back, front);
-  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#5e0410", "#ab0f20", "#cf2031", "#7e0715"]);
+  ctx.fillStyle = shade(ctx, WIDTH, 0, ["#680618", "#bd142e", "#e3263f", "#8a0a1f"]);
   ctx.fill();
   ctx.beginPath();
   for (let i = 4; i < COLUMNS * .7; i++) ctx.lineTo(i * WIDTH / COLUMNS, back(i) + 1.1);

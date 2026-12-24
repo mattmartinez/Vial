@@ -8,7 +8,7 @@ Run Docker in local Linux virtual machines on macOS and Linux. Vial manages prof
 
 Run `./vial ui` to open the panel and put the Vial flask in the bar at the top of your screen. Click the flask to show or hide the panel. The flask stays after you close the terminal or the panel.
 
-Each vial holds one profile. The blood level shows the share of allocated memory in use, and the blood sloshes harder as CPU load rises. A green light means the machine is running. Pick a vial to see CPU, memory, disk usage, containers, and published ports. Each running container has a stream of blood that speeds up with its CPU use. Hover over the stream to see the numbers.
+Each vial holds one profile. The blood level shows the share of allocated memory in use, and the blood sloshes harder as CPU load rises. A red light means the machine is running, and an empty ring means it is stopped. Pick a vial to see CPU, memory, disk usage, containers, and published ports. Each running container has a stream of blood that speeds up with its CPU use. Hover over the stream to see the numbers.
 
 Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Start, stop, or restart the machine, or use the button beside a container to control just that service.
 
@@ -89,4 +89,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks.
 
 ## License
 
-[MIT](LICENSE). The panel includes [Anton](panel/Anton-OFL.txt) under the SIL Open Font License.
+[MIT](LICENSE). The panel includes [Anton](panel/Anton-OFL.txt) and [OpenMono](panel/OpenMono-OFL.txt) under the SIL Open Font License.

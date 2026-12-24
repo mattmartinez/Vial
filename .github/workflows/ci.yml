@@ -39,6 +39,7 @@ jobs:
         run: |
           tools/build.sh
           tools/test-cli.sh
+          node --check panel/blood.js
           node --check panel/glass.js
           node --check panel/panel.js
 
