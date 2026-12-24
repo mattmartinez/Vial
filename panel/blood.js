@@ -1,6 +1,6 @@
 "use strict";
 
-const WIDTH = 58, HEIGHT = 115, COLUMNS = 40, DETAIL = 2;
+const WIDTH = 58, HEIGHT = 115, COLUMNS = 40;
 const still = matchMedia("(prefers-reduced-motion: reduce)");
 const pools = new Map();
 const streams = new Map();
@@ -83,6 +83,7 @@ function surface(vial, column, depth) {
 
 function step(vial, dt) {
   vial.level = approach(vial.level, vial.target, 1.3, dt);
+  if (!vial.target && vial.level < .004) vial.level = 0;
   vial.power = approach(vial.power, vial.load, .9, dt);
   vial.phase += dt * (1.1 + 5.5 * vial.power);
   for (let i = 0; i <= COLUMNS; i++) {
@@ -110,10 +111,13 @@ function shade(ctx, x, y, colors) {
 }
 
 function draw(canvas, vial) {
+  if (!vial.level && !canvas.wet) return;
+  canvas.wet = vial.level > 0;
   const ctx = canvas.getContext("2d");
-  ctx.setTransform(DETAIL, 0, 0, DETAIL, 0, 0);
+  const detail = canvas.width / WIDTH;
+  ctx.setTransform(detail, 0, 0, detail, 0, 0);
   ctx.clearRect(0, 0, WIDTH, HEIGHT);
-  if (vial.level < .004) return;
+  if (!vial.level) return;
   const top = HEIGHT * (1 - vial.level);
   const front = i => surface(vial, i, 1);
   const back = i => surface(vial, i, -1);
@@ -163,7 +167,7 @@ function paint() {
 }
 
 function tick(now) {
-  const idle = [...pools.values()].every(vial => !vial.target && vial.level < .004);
+  const idle = [...pools.values()].every(vial => !vial.target && !vial.level);
   if (!visible || still.matches || idle) {
     flowing = false;
     paint();

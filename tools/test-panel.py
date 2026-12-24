@@ -120,7 +120,12 @@ def test_window(app, host):
         """),
         ("document.querySelector('canvas').getContext('2d').getImageData(58, 200, 1, 1).data[3] === 255",
          "document.querySelector('#container-0').click()"),
-        ("document.body.innerText.includes('test failure')", ""),
+        ("document.body.innerText.includes('test failure')", "document.querySelector('#power').click()"),
+        ("document.querySelector('#rack.many')", """
+            const titles = Array.from(document.querySelectorAll('.bottle'), vial => vial.title);
+            if (titles.join() !== 'web · 25% RAM,default · Stopped,docs · Stopped,lab · Stopped' ||
+                document.querySelector('[aria-pressed=true]').title !== titles[1]) throw Error(titles.join());
+        """),
     ])
 
     def advance():
@@ -160,12 +165,20 @@ with tempfile.TemporaryDirectory() as tmp:
 cd "$(dirname "$0")"
 case "$*" in
     "_panel snapshot")
-        if test -f created; then
+        if test -f crowd; then
+            cat crowd
+        elif test -f created; then
             echo '[{"name":"default","state":"Running","arch":"arm64","memory":4096,"used":2048,"cpu":12,"disk":10240,"storage":1024,"sampled":true,"containers":[{"name":"<img>","id":"abcdef012345","state":"running","ports":"127.0.0.1:8080->80/tcp","cpu":7,"used":64}]}]'
         else
             echo '[]'
         fi ;;
     "_panel create default 4 8 60") touch created ;;
+    "_panel stop default")
+        for name in default docs lab; do
+            printf '%s{"name":"%s","state":"Stopped","memory":4096,"disk":10240,"containers":[]}' "${comma:-[}" "$name"
+            comma=,
+        done > crowd
+        echo ',{"name":"web","state":"Running","memory":4096,"used":1024,"cpu":3,"disk":10240,"storage":1024,"sampled":true,"containers":[]}]' >> crowd ;;
     "_panel container-stop default abcdef012345") echo 'test failure' >&2; exit 1 ;;
     *) echo "unexpected request $*" >&2; exit 2 ;;
 esac

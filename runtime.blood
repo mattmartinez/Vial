@@ -139,8 +139,9 @@ fn add_usage(mut items: Vec<Container>, rows: [str]) {
     }
 }
 
-fn inspect(mut p: Profile) needs { std.sys.Process } {
-    if p.state != "Running" { return }
+fn inspected(row: Profile) -> Profile needs { std.sys.Process } {
+    let p = row.clone()
+    if p.state != "Running" { return p }
     let probe = guest(p.name)
     for a in ["sh", "-c", sample_script()] { probe.push(a.clone()) }
     let stat = run(probe, false)
@@ -159,4 +160,5 @@ fn inspect(mut p: Profile) needs { std.sys.Process } {
         if sampled { add_usage(mut p.containers, values.slice(4, values.len()).view_of()) }
     }
     else { p.warning.push("Docker unavailable. Check the CLI and guest socket.") }
+    p
 }

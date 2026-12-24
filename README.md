@@ -2,21 +2,24 @@
 
 Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line and runtime are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
 
-<img align="right" width="330" src="docs/serum.png" alt="Serum on Linux showing blood at different levels in two running profiles, a stopped profile, and an nginx container on port 18082">
-
 ## Serum
+
+<p align="center">
+  <img width="330" src="docs/serum.png" alt="Serum on Linux showing blood at different levels in two running profiles, a stopped profile, and an nginx container on port 18082">
+  <img width="330" src="docs/serum-macos.webp" alt="Serum on macOS as a menu bar popover with two running profiles, a stopped profile, and a Postgres container on port 5432">
+</p>
 
 Run `./vial ui` to open the panel and put the Vial flask in the bar at the top of your screen. Click the flask to show or hide the panel. The flask stays after you close the terminal or the panel.
 
 Each vial holds one profile. The blood level shows the share of allocated memory in use, and the blood sloshes harder as CPU load rises. A red light means the machine is running, and an empty ring means it is stopped. Pick a vial to see CPU, memory, disk usage, containers, and published ports. Each running container has a stream of blood that speeds up with its CPU use. Hover over the stream to see the numbers.
+
+With more than three profiles, the vials shrink into rows, and running machines come first. Hover over a small vial to see its full name and memory use.
 
 Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Start, stop, or restart the machine, or use the button beside a container to control just that service.
 
 Right-click the flask to quit Vial. The machines keep running.
 
 On Linux, the flask needs a desktop bar that shows tray icons. GNOME needs the AppIndicator extension. Without a tray, closing the window quits the panel. The panel writes its log to `~/.local/state/vial/panel.log`.
-
-<br clear="right">
 
 ## Build
 

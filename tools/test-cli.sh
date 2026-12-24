@@ -18,7 +18,8 @@ case "$1" in
 		done
 		if [ -f "$stub/state" ]; then
 			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|/data dir/web"
-		fi ;;
+		fi
+		if [ -e "$stub/twin" ]; then echo 'vial-twin|Running|aarch64|2|3221225472|21474836480|/data dir/twin'; fi ;;
 	create)
 		test "$*" = "create -y --name=vialbase-draft --cpus=2 --memory=2 --disk=10 --mount-none -"
 		test ! -e "$stub/vialbase-draft"
@@ -58,7 +59,15 @@ case "$1" in
 		echo Stopped > "$stub/state" ;;
 	shell)
 		if [ "$3" = vialbase-draft ]; then exit 0; fi
-		test "$3" = vial-web
+		if [ -e "$stub/twin" ]; then
+			touch "$stub/asked-$3"
+			tries=0
+			until [ -e "$stub/asked-vial-web" ] && [ -e "$stub/asked-vial-twin" ]; do
+				tries=$((tries + 1))
+				test "$tries" -lt 50
+				sleep 0.1
+			done
+		elif [ "$3" != vial-web ]; then exit 1; fi
 		test "$4" = --
 		case "$5" in
 			sh) printf '12\n1024\n2048\n180\n123456789abc 7 64\nffffffffffff 9 9\n' ;;
@@ -132,6 +141,9 @@ test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
 	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and
 	(.containers | length == 1 and .[0].name == "api" and .[0].cpu == 7 and .[0].used == 64)))' >/dev/null
+touch "$stub/twin"
+./vial list --json | jq -e 'map(.name) == ["web", "twin"] and all(.sampled)' >/dev/null
+rm "$stub/twin"
 ./vial _panel container-stop web 123456789abc
 reject _panel container-stop web --help
 test "$(echo hello | ./vial ssh web -- cat)" = hello

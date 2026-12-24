@@ -83,19 +83,21 @@ function controls(p) {
 
 function render() {
   const focus = document.activeElement.id;
-  const scroll = rack.scrollLeft;
+  const scroll = [rack.scrollLeft, rack.scrollTop];
   const count = profiles.filter(p => p.state === "Running").length;
   const total = `${profiles.length} profile${profiles.length === 1 ? "" : "s"}`;
   $("#count").innerHTML = `<span class="${count ? "" : "off"}">${dot}</span><b>${count} running</b><i>/</i>${total}`;
   const current = profiles.find(p => p.name === selected) || profiles[0];
   selected = current?.name || "";
+  const many = profiles.length > 3;
+  rack.classList.toggle("many", many);
   rack.innerHTML = profiles.map((p, i) => {
     const label = p.sampled ? percent(p.used, p.memory) + "% RAM" : p.state;
-    return `<button class="bottle ${p.state === "Running" ? "" : "off"}" id="vm-${i}"
-      aria-pressed="${p.name === selected}" title="${escapeText(p.name)}" data-profile="${i}">
-      ${jar(p, i)}<span>${dot}<strong>${escapeText(p.name)}</strong></span><small>${escapeText(label)}</small></button>`;
+    return `<button class="bottle ${p.state === "Running" ? "" : "off"}" id="vm-${escapeText(p.name)}"
+      aria-pressed="${p.name === selected}" title="${escapeText(p.name)} · ${escapeText(label)}" data-profile="${i}">
+      ${jar(p, i, many ? 1 : 2)}<span>${dot}<strong>${escapeText(p.name)}</strong></span><small>${escapeText(label)}</small></button>`;
   }).join("");
-  rack.scrollLeft = scroll;
+  [rack.scrollLeft, rack.scrollTop] = scroll;
   if (revealSelection) {
     rack.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: "nearest", inline: "nearest"});
     revealSelection = false;
@@ -150,6 +152,7 @@ window.receive = (output, error) => {
     if (!error) {
       try {
         profiles = JSON.parse(output);
+        if (profiles.length > 3) profiles.sort((a, b) => (b.state === "Running") - (a.state === "Running"));
         render();
         if (!message.classList.contains("error") || message.dataset.poll) notice("");
       } catch {
@@ -163,7 +166,7 @@ window.receive = (output, error) => {
     busy(false);
     timer = setTimeout(refresh, 4000);
   } else {
-    if (!error && action === "create") {
+    if (!error && ["create", "start", "stop"].includes(action)) {
       selected = name;
       revealSelection = true;
     }

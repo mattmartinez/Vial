@@ -104,10 +104,9 @@ fn describe(p: Profile) -> str {
     msg
 }
 
-fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio } {
+fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     if json {
-        for row in mut rows { inspect(mut row) }
-        say(std.json.encode(rows))
+        say(std.json.encode(std.tasks.par_map(rows, inspected)))
     } else {
         if rows.is_empty() { say("No profiles yet. Run vial start.") }
         for p in rows { say("${p.name}  ·  ${p.state}  ·  ${p.cores} CPU  ·  ${p.memory / 1024} GiB RAM  ·  ${p.arch}") }
@@ -116,10 +115,8 @@ fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sy
 
 fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     if op == "status" {
-        let copy = p.clone()
-        inspect(mut copy)
         if std.sys.Stdio.is_tty(1) { say(banner()) }
-        say(describe(copy))
+        say(describe(inspected(p)))
         return 0
     }
     if op == "socket" { say(p.socket); return 0 }
@@ -180,7 +177,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
     finish(run(["python3", "$dir/panel/linux.py", exe], true))
 }
 
-fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
     let op = args[0]
     if op == "_panel" { return panel_request(args) }
@@ -211,7 +208,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     dispatch(op, name, args.slice(i, args.len()), json)
 }
 
-fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
     let result = inventory()
     if result.code != 0 { return finish(result) }
     let rows = profiles(result.out)
@@ -229,5 +226,5 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host } { cli(std.os.args()) }
+    provide { std.sys.Host, std.tasks.PoolTasks } { cli(std.os.args()) }
 }
