@@ -36,7 +36,7 @@ Build both the command line and the panel.
 	tools/build.sh
 	./vial doctor
 
-Keep the `panel` directory beside the executable. On Linux, `tools/build.sh` also builds the recorder as `vial-agent` and the panel as `vial-panel`. Keep both beside the executable too. For the command line alone, run `blood build vial.main --release -o ./vial`.
+Keep the `panel` directory beside the executable. On Linux, `tools/build.sh` also builds the recorder as `vial-agent` and the panel as `vial-panel`. Keep both beside the executable too. For the command line alone, run `blood pkg fetch` and then `blood build vial.main --release -o ./vial`.
 
 ## Start a machine
 

@@ -1,6 +1,7 @@
 #!/bin/sh
 set -eu
 cd "$(dirname "$0")/.."
+blood pkg fetch
 blood build vial.main --release -o ./vial
 if [ "$(uname -s)" = Darwin ]; then
 	mkdir -p panel/Vial.app/Contents/MacOS
