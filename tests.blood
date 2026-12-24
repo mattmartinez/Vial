@@ -63,6 +63,8 @@ test "Docker rows preserve stopped services and port bindings" {
     assert rows.len() == 2
     assert rows[0].ports.contains("8080->80/tcp")
     assert rows[1].state == "exited" && rows[1].ports.is_empty()
+    add_usage(mut rows, ["aabb11223344 7 64", "bad", "ffffffffffff 9 9"])
+    assert rows[0].cpu == 7 && rows[0].used == 64 && rows[1].cpu == 0
     let p = Profile { name: "build", state: "Running", containers: rows }
     assert describe(p).contains("1 running")
     assert describe(p).contains("jobs")

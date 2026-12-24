@@ -2,13 +2,13 @@
 
 Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line and runtime are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
 
-<img align="right" width="330" src="docs/serum.png" alt="Serum on Linux showing two running profiles, a stopped profile, and an nginx container on port 18081">
+<img align="right" width="330" src="docs/serum.png" alt="Serum on Linux showing blood at different levels in two running profiles, a stopped profile, and an nginx container on port 18082">
 
 ## Serum
 
 Run `./vial ui` to open the panel and put the Vial flask in the bar at the top of your screen. Click the flask to show or hide the panel. The flask stays after you close the terminal or the panel.
 
-Each vial holds one profile. The red fill shows the share of allocated memory in use. A green light means the machine is running. Pick a vial to see CPU, memory, disk usage, containers, and published ports.
+Each vial holds one profile. The blood level shows the share of allocated memory in use, and the blood sloshes harder as CPU load rises. A green light means the machine is running. Pick a vial to see CPU, memory, disk usage, containers, and published ports. Each running container has a stream of blood that speeds up with its CPU use. Hover over the stream to see the numbers.
 
 Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Start, stop, or restart the machine, or use the button beside a container to control just that service.
 

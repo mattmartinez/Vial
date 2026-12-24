@@ -61,7 +61,7 @@ case "$1" in
 		test "$3" = vial-web
 		test "$4" = --
 		case "$5" in
-			sh) printf '12\n1024\n2048\n180\n' ;;
+			sh) printf '12\n1024\n2048\n180\n123456789abc 7 64\nffffffffffff 9 9\n' ;;
 			cat) cat ;;
 			*) exit 42 ;;
 		esac ;;
@@ -130,7 +130,8 @@ rm "$stub/break-clone"
 reject start web --cpu 1
 test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
-	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and .containers[0].name == "api"))' >/dev/null
+	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and
+	(.containers | length == 1 and .[0].name == "api" and .[0].cpu == 7 and .[0].used == 64)))' >/dev/null
 ./vial _panel container-stop web 123456789abc
 reject _panel container-stop web --help
 test "$(echo hello | ./vial ssh web -- cat)" = hello

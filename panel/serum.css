@@ -30,8 +30,12 @@ h1 svg { width: 29px; height: 39px; color: #ff4758 }
 .bottle { position: relative; display: flex; flex-direction: column; align-items: center; padding: 13px 0 12px; gap: 5px; border: 1px solid transparent; border-radius: 15px; scroll-snap-align: start }
 .bottle[aria-pressed=true] { border-color: #ff5365a8; background: linear-gradient(#ff47520b,#fc304021) }
 .bottle .signal { position: absolute; top: 11px; right: 10px }
-.bottle svg { height: 145px; max-width: 95%; overflow: visible; transition: transform .25s }
-.bottle:hover svg { transform: translateY(-3px) }
+.glass { position: relative; display: inline-block; height: 145px; aspect-ratio: 94/170; transition: transform .25s }
+.glass svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible }
+.glass canvas { position: absolute; left: 19.1%; top: 21.8%; width: 61.8%; height: 67.6%; border-radius: 0 0 9px 9px }
+.glass::before { content: ""; position: absolute; inset: 40% -14% -5%; background: radial-gradient(closest-side,#e0061c8c,#e0061c00); opacity: 0; transition: opacity 1.5s }
+.glass.full::before { opacity: 1 }
+.bottle:hover .glass { transform: translateY(-3px) }
 strong { min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
 .bottle strong { letter-spacing: -.015em; width: 94%; font-size: 17px }
 small,.dim,.heading,code { color: var(--muted); font-size: 14px }
@@ -41,9 +45,11 @@ small,.dim,.heading,code { color: var(--muted); font-size: 14px }
 .dim,code,.heading span { margin-left: auto; white-space: nowrap }
 .stat { font-size: 15px; line-height: 1.95 }
 .stat span { color: #d5cacd; width: 72px }
-.bar { flex: 1; border-radius: 6px; overflow: hidden; background: #ffffff1c; height: 6px }
-.bar div { height: 100%; background: #d7cbd0; border-radius: inherit }
-.memory .bar div { background: #ff5062 }
+.bar { flex: 1; height: 9px }
+.vein { flex: none; width: 58px; height: 7px; margin-left: auto }
+.bar,.vein { border-radius: 6px; overflow: hidden; background: #0a030673; box-shadow: inset 0 0 0 1px #ffffff24 }
+.bar div,.vein div { height: 100%; border-radius: inherit; overflow: hidden }
+.bar i,.vein i { display: block; height: 100%; width: calc(100% + 96px); will-change: transform; background: linear-gradient(#ffb0a84d,#ffffff00 45%,#1a000466), linear-gradient(90deg,#8a0614,#c20f22 22%,#d81e31 34%,#9c0818 55%,#b80d1f 72%,#7d0512 88%,#8a0614); background-size: 100% 100%, 96px 100% }
 .stat b { font-weight: 500; text-align: right; min-width: 105px }
 .actions { margin: 17px 0 15px }
 .actions button { justify-content: center; flex: 1; border: 1px solid #ffffff17; background: #ffffff0f; border-radius: 11px; height: 45px; font-weight: 600 }
@@ -53,6 +59,7 @@ small,.dim,.heading,code { color: var(--muted); font-size: 14px }
 .heading { font-weight: 600; margin-bottom: 6px; padding-right: 31px }
 .service { gap: 10px; font-size: 15px; line-height: 30px }
 .service strong { font-weight: 400 }
+.service code { margin-left: 0; min-width: 62px }
 .service button { display: grid; place-items: center; flex: none; width: 26px; height: 28px; font-size: 14px; color: #e0d5d6 }
 .service .signal { width: 7px; height: 7px }
 code { max-width: 55%; white-space: normal; overflow-wrap: anywhere; line-height: 1.4; text-align: right; user-select: text; -webkit-user-select: text }
@@ -60,7 +67,7 @@ code { max-width: 55%; white-space: normal; overflow-wrap: anywhere; line-height
 #message.error,.warning { color: #ffc5ca }
 #message button { float: right; padding: 0 5px }
 .empty { text-align: center; margin: 42px auto; max-width: 280px }
-.empty svg { height: 158px; display: block; margin: auto }
+.empty .glass { height: 158px }
 h2 { font-size: 21px; margin: 14px 0 6px }
 dialog { background: #2b2126; color: inherit; border: var(--line); border-radius: 16px; width: 350px; padding: 22px }
 dialog::backdrop { background: #10070caa }
@@ -69,8 +76,4 @@ dialog small,section small { display: block; line-height: 1.5; margin: 9px 0 }
 label { margin: 14px 0; justify-content: space-between }
 input { background: #160e13; border: var(--line); padding: 8px; border-radius: 6px; width: 52% }
 form .actions { margin-bottom: 0; font-size: 14px }
-@media (prefers-reduced-motion: no-preference) {
-  .bubble { animation: rise 3s infinite }
-  @keyframes rise { 0% { transform: translateY(5px); opacity: 0 } 35% { opacity: .84 } 100% { transform: translateY(-9px); opacity: 0 } }
-}
-@media (max-height: 620px) { .bottle svg { height: 108px } body { padding-top: 12px } }
+@media (max-height: 620px) { .bottle .glass { height: 108px } body { padding-top: 12px } }

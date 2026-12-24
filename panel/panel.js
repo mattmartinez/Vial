@@ -36,11 +36,11 @@ function percent(value, max) {
   return Math.max(0, Math.min(100, Math.round(100 * value / Math.max(1, max))));
 }
 
-function stat(label, value, max, sampled) {
+function stat(label, value, max, {sampled, cpu}) {
   const size = n => Math.round(n / 102.4) / 10;
   const display = label === "CPU" ? `${value}%` : `${size(value)} / ${size(max)} GiB`;
-  return `<div class="stat ${label.toLowerCase()}"><span>${label}</span>
-    <div class="bar"><div style="width:${sampled ? percent(value, max) : 0}%"></div></div>
+  return `<div class="stat"><span>${label}</span>
+    <div class="bar"><div style="width:${sampled ? percent(value, max) : 0}%"><i data-stream="${label}" data-cpu="${Number(cpu)}"></i></div></div>
     <b>${sampled ? escapeText(display) : "—"}</b></div>`;
 }
 
@@ -49,8 +49,10 @@ function service(c, index) {
   const action = running ? "stop" : "start";
   const ports = Array.from(c.ports.matchAll(/:(\d+(?:-\d+)?)->/g), match => ":" + match[1]);
   const published = [...new Set(ports)].join(", ") || "—";
+  const usage = running ? `${Number(c.cpu)}% CPU · ${Number(c.used)} MiB` : escapeText(c.state);
   return `<div class="service ${running ? "" : "off"}">${dot}
     <strong title="${escapeText(c.name)} · ${escapeText(c.state)}">${escapeText(c.name)}</strong>
+    <div class="vein" title="${usage}">${running ? `<div><i data-stream="${escapeText(c.id)}" data-cpu="${Number(c.cpu)}"></i></div>` : ""}</div>
     <code title="${escapeText(c.ports)}">${published}</code>
     <button id="container-${index}" data-action="container-${action}" data-index="${index}"
       aria-label="${action} ${escapeText(c.name)}" title="${action} ${escapeText(c.name)}">${icon(action)}</button></div>`;
@@ -64,9 +66,9 @@ function profileDetails(p) {
   return `<div class="meta">${icon("cube")}<strong title="${escapeText(p.name)}">${escapeText(p.name)}</strong>
     <span class="dim">Docker · ${escapeText(p.arch)}</span></div>
     ${info}
-    ${stat("CPU", p.cpu, 100, p.sampled)}
-    ${stat("Memory", p.used, p.memory, p.sampled)}
-    ${stat("Disk", p.storage, p.disk, p.sampled)}
+    ${stat("CPU", p.cpu, 100, p)}
+    ${stat("Memory", p.used, p.memory, p)}
+    ${stat("Disk", p.storage, p.disk, p)}
     <div class="actions">
       <button id="ssh" data-action="ssh" ${disabled}>${icon("terminal")} SSH</button>
       <button id="power" class="${action}" data-action="${action}">${icon(action)} ${on ? "Stop" : "Start"}</button>
@@ -99,6 +101,7 @@ function render() {
     `<div class="empty">${jar({}, 0)}<h2>No profiles yet</h2><small>Create a Linux VM to run Docker locally.</small>
       <div class="actions"><button id="first">${icon("plus")} New profile</button></div></div>`;
   if (focus && !dialog.open) document.getElementById(focus)?.focus({preventScroll: true});
+  pour(profiles);
 }
 
 function send(args) {
@@ -166,7 +169,10 @@ window.receive = (output, error) => {
 
 window.setVisible = state => {
   visible = state;
-  if (state) refresh();
+  if (state) {
+    pour(profiles);
+    refresh();
+  }
   else clearTimeout(timer);
 };
 

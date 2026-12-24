@@ -113,9 +113,11 @@ def test_window(app, host):
         ("document.querySelector('.bottle')", """
             if (!document.body.innerText.includes('50% RAM') ||
                 !document.body.innerText.includes(':8080') ||
+                document.querySelector('.vein').title !== '7% CPU · 64 MiB' ||
                 document.querySelector('#details img')) throw Error('Invalid snapshot');
-            document.querySelector('#container-0').click()
         """),
+        ("document.querySelector('canvas').getContext('2d').getImageData(58, 200, 1, 1).data[3] === 255",
+         "document.querySelector('#container-0').click()"),
         ("document.body.innerText.includes('test failure')", ""),
     ])
 
@@ -157,7 +159,7 @@ cd "$(dirname "$0")"
 case "$*" in
     "_panel snapshot")
         if test -f created; then
-            echo '[{"name":"default","state":"Running","arch":"arm64","memory":4096,"used":2048,"cpu":12,"disk":10240,"storage":1024,"sampled":true,"containers":[{"name":"<img>","id":"abcdef012345","state":"running","ports":"127.0.0.1:8080->80/tcp"}]}]'
+            echo '[{"name":"default","state":"Running","arch":"arm64","memory":4096,"used":2048,"cpu":12,"disk":10240,"storage":1024,"sampled":true,"containers":[{"name":"<img>","id":"abcdef012345","state":"running","ports":"127.0.0.1:8080->80/tcp","cpu":7,"used":64}]}]'
         else
             echo '[]'
         fi ;;

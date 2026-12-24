@@ -6,6 +6,8 @@ struct Container {
     name: str
     state: str
     ports: str
+    cpu: u64 = 0
+    used: u64 = 0
 }
 
 @derive(std.Json)
@@ -101,15 +103,40 @@ fn parse_containers(rows: str) -> Vec<Container> {
 fn sample_script() -> str {
     r#"set -eu
 cpu() { awk '/^cpu / {print $2+$3+$4+$7+$8+$9, $5+$6; exit}' /proc/stat; }
+usage() {
+    cd /sys/fs/cgroup/system.slice
+    grep -HE '^(usage_usec|inactive_file) |^[0-9]+$' docker-*.scope/cpu.stat \
+        docker-*.scope/memory.current docker-*.scope/memory.stat 2>/dev/null || true
+}
+before=$(usage)
 set -- $(cpu)
 sleep 0.2
 set -- "$@" $(cpu)
+after=$(usage)
 busy=$(($3-$1))
 total=$((busy+$4-$2))
 echo $((100*busy/(total>0?total:1)))
 awk '/^MemTotal:/ {m=$2} /^MemAvailable:/ {print int((m-$2)/1024)}' /proc/meminfo
 df -Pm / | awk 'NR==2 {print $3}'
-cut -d. -f1 /proc/uptime"#
+cut -d. -f1 /proc/uptime
+printf '%s\n' "$before" "$after" | awk -F '[-.:/ ]' -v ticks=$((total>0?total:1)) '
+    /usage_usec/ {if ($2 in start) busy[$2] = $7-start[$2]; else start[$2] = $7}
+    /memory.current/ {used[$2] = $6}
+    /inactive_file/ {cache[$2] = $7}
+    END {for (id in busy) printf "%s %d %d\n", substr(id, 1, 12), busy[id]/ticks/100, (used[id]-cache[id])/1048576}'"#
+}
+
+fn add_usage(mut items: Vec<Container>, rows: [str]) {
+    for row in rows {
+        let a = row.split(" ")
+        if a.len() != 3 { continue }
+        for item in mut items {
+            if item.id == a[0] {
+                item.cpu = number(a[1])
+                item.used = number(a[2])
+            }
+        }
+    }
 }
 
 fn inspect(mut p: Profile) needs { std.sys.Process } {
@@ -118,7 +145,8 @@ fn inspect(mut p: Profile) needs { std.sys.Process } {
     for a in ["sh", "-c", sample_script()] { probe.push(a.clone()) }
     let stat = run(probe, false)
     let values = stat.out.lines()
-    if stat.code == 0 && values.len() == 4 {
+    let sampled = stat.code == 0 && values.len() >= 4
+    if sampled {
         p.cpu = number(values[0])
         p.used = number(values[1])
         p.storage = number(values[2])
@@ -126,6 +154,9 @@ fn inspect(mut p: Profile) needs { std.sys.Process } {
         p.sampled = true
     } else { p.warning = "Guest metrics unavailable. " }
     let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
-    if ps.code == 0 { p.containers = parse_containers(ps.out) }
+    if ps.code == 0 {
+        p.containers = parse_containers(ps.out)
+        if sampled { add_usage(mut p.containers, values.slice(4, values.len()).view_of()) }
+    }
     else { p.warning.push("Docker unavailable. Check the CLI and guest socket.") }
 }
