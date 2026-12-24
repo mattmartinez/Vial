@@ -5,6 +5,10 @@ let executable = CommandLine.arguments[1]
 let page = URL(fileURLWithPath: executable).deletingLastPathComponent()
     .appendingPathComponent("panel/index.html")
 
+// macOS starts apps outside a shell with a bare PATH that omits Homebrew.
+let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
+setenv("PATH", path + ":/opt/homebrew/bin:/usr/local/bin", 1)
+
 func invoke(_ args: [String]) throws -> [String] {
     let process = Process()
     if args.first == "ssh", args.count == 2,
