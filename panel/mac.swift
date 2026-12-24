@@ -1,9 +1,9 @@
 import AppKit
 import WebKit
 
-let executable = CommandLine.arguments[1]
-let page = URL(fileURLWithPath: executable).deletingLastPathComponent()
-    .appendingPathComponent("panel/index.html")
+let folder = Bundle.main.bundleURL.deletingLastPathComponent()
+let executable = folder.deletingLastPathComponent().appendingPathComponent("vial").path
+let page = folder.appendingPathComponent("index.html")
 
 // macOS starts apps outside a shell with a bare PATH that omits Homebrew.
 let path = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin"
@@ -82,7 +82,21 @@ final class Panel: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         popover.contentViewController = controller
         popover.behavior = .transient
         popover.delegate = self
-        toggle()
+        showWhenPlaced(attempts: 40)
+    }
+
+    // macOS places a new menu bar icon and activates the app after launch. A popover opened before that closes.
+    func showWhenPlaced(attempts: Int) {
+        if attempts == 0 || (NSApp.isActive && item.button?.window?.occlusionState.contains(.visible) == true) {
+            show()
+        } else {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) { self.showWhenPlaced(attempts: attempts - 1) }
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows: Bool) -> Bool {
+        show()
+        return false
     }
 
     @objc func toggle() {
@@ -94,14 +108,19 @@ final class Panel: NSObject, NSApplicationDelegate, WKScriptMessageHandler, WKNa
         } else if popover.isShown {
             popover.performClose(nil)
         } else {
-            let height = min(648, (button.window?.screen?.visibleFrame.height ?? 720) - 48)
-            popover.contentSize = NSSize(width: 396, height: height)
-            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-            if view.url == nil {
-                view.loadFileURL(page, allowingReadAccessTo: page.deletingLastPathComponent())
-            } else {
-                view.evaluateJavaScript("window.setVisible(true)", completionHandler: nil)
-            }
+            show()
+        }
+    }
+
+    func show() {
+        guard let button = item.button, !popover.isShown else { return }
+        let height = min(648, (button.window?.screen?.visibleFrame.height ?? 720) - 48)
+        popover.contentSize = NSSize(width: 396, height: height)
+        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        if view.url == nil {
+            view.loadFileURL(page, allowingReadAccessTo: folder)
+        } else {
+            view.evaluateJavaScript("window.setVisible(true)", completionHandler: nil)
         }
     }
 

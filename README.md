@@ -6,13 +6,15 @@ Run Docker in local Linux virtual machines on macOS and Linux. Vial manages prof
 
 ## Serum
 
-Run `./vial ui` to open the menu bar panel on macOS or a desktop window on Linux.
+Run `./vial ui` to open the panel and put the Vial flask in the bar at the top of your screen. Click the flask to show or hide the panel. The flask stays after you close the terminal or the panel.
 
 Each vial holds one profile. The red fill shows the share of allocated memory in use. A green light means the machine is running. Pick a vial to see CPU, memory, disk usage, containers, and published ports.
 
 Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Start, stop, or restart the machine, or use the button beside a container to control just that service.
 
-Closing the panel leaves the machines running. On macOS, right-click the menu bar icon to quit Vial.
+Right-click the flask to quit Vial. The machines keep running.
+
+On Linux, the flask needs a desktop bar that shows tray icons. GNOME needs the AppIndicator extension. Without a tray, closing the window quits the panel. The panel writes its log to `~/.local/state/vial/panel.log`.
 
 <br clear="right">
 

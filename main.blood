@@ -175,7 +175,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
     let exe = std.sys.Process.self_path() ?? ""
     let dir = std.path.parent(exe) ?? "."
     if run(["uname", "-s"], false).out == "Darwin" {
-        return finish(run(["$dir/panel/VialPanel", exe], true))
+        return finish(run(["open", "$dir/panel/Vial.app"], true))
     }
     finish(run(["python3", "$dir/panel/linux.py", exe], true))
 }

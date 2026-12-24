@@ -1,5 +1,5 @@
 .blood/
 /vial
-/panel/VialPanel
+/panel/Vial.app/
 __pycache__/
 .DS_Store

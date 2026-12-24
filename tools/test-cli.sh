@@ -172,4 +172,9 @@ test -e "$stub/context-vial-web"
 rm -r "$stub/vialbase-1"
 touch "$stub/no-pin"
 ./vial start web --cpu 2 --memory 3 --disk 20
+printf '#!/bin/sh\necho Darwin\n' > "$stub/uname"
+printf '#!/bin/sh\necho "$*" > "$stub/opened"\n' > "$stub/open"
+chmod +x "$stub/uname" "$stub/open"
+./vial ui
+test "$(cat "$stub/opened")" = "$PWD/panel/Vial.app"
 echo "ok: CLI and panel commands"
