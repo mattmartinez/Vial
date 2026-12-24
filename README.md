@@ -18,7 +18,7 @@ Closing the panel leaves the machines running. On macOS, right-click the menu ba
 
 ## Build
 
-Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), a C toolchain, Lima 2 with its Docker template, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
+Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
 
 - **macOS on Apple silicon** requires Xcode Command Line Tools for the Swift menu bar host. Install Lima and the Docker CLI with `brew install lima docker`.
 - **Linux** requires QEMU and access to KVM. The optional panel uses Python 3, PyGObject, GTK 4, and WebKitGTK 6.0. On Arch Linux the panel packages are `python-gobject`, `gtk4`, and `webkitgtk-6.0`.
@@ -41,11 +41,11 @@ Keep the `panel` directory beside the executable. For the command line alone, ru
 	./vial status
 	./vial ui
 
-The first start downloads a Linux image and installs Docker. Once port forwarding starts, open [localhost:8080](http://127.0.0.1:8080). Run `./vial stop` to shut down the default machine and keep its disk.
+The first start builds a base disk on your computer. It downloads the official Ubuntu image, then installs Docker from Docker's signed package repository. Each new profile clones that disk and gets its own SSH keys. Once port forwarding starts, open [localhost:8080](http://127.0.0.1:8080). Run `./vial stop` to shut down the default machine and keep its disk.
 
 ## Work with profiles
 
-Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration.
+Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration. To change a stopped profile, pass new options to `vial start`. Disks only grow.
 
 	./vial start build --cpu 2 --memory 4 --disk 30
 	./vial docker --profile build ps
@@ -53,17 +53,21 @@ Each profile has a separate disk and Docker socket. The default profile gets 4 C
 	./vial list --json
 	./vial restart build
 	./vial stop build
+	./vial start build --cpu 4 --memory 8
+	./vial delete build --force
+
+`vial delete` removes the machine with its images, containers, and volumes.
 
 Vial leaves your active Docker context alone. To point another client at one guest, use the socket for that command.
 
 	DOCKER_HOST="$(./vial socket)" docker ps
 
-Vial shares no host directories by default. For bind mounts, share a single project directory at creation. The guest can write to this directory at the same path.
+Vial shares no host directories by default. For bind mounts, share a single project directory. The guest can write to this directory at the same path.
 
 	./vial start dev --mount "$PWD"
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
 
-Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>`. Use `limactl list` to see the underlying machines.
+Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
 
 ## Development
 

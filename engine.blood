@@ -1,0 +1,205 @@
+namespace vial
+
+const BASE: str = "vialbase-1"
+const DRAFT: str = "vialbase-draft"
+
+struct Config {
+    cpu: u64 = 0
+    memory: u64 = 0
+    disk: u64 = 0
+    mount: str = ""
+}
+
+fn engine_tools(os: str, machine: str) -> Vec<str> {
+    if os == "Linux" { ["limactl", "qemu-img", "qemu-system-$machine"] } else { ["limactl"] }
+}
+
+fn supported(version: str) -> bool {
+    let words = version.split(" ")
+    let parts = words[words.len() - 1].split(".")
+    parts.len() >= 2 && (number(parts[0]) > 2 || (number(parts[0]) == 2 && number(parts[1]) >= 2))
+}
+
+fn inventory() -> Reply needs { std.sys.Process } {
+    run(["limactl", "list", "--format", "{{.Name}}|{{.Status}}|{{.Arch}}|{{.CPUs}}|{{.Memory}}|{{.Disk}}|{{.Dir}}"], false)
+}
+
+fn profiles(rows: str) -> Vec<Profile> {
+    let list: Vec<Profile> = []
+    for line in rows.lines() {
+        let a = line.split("|")
+        if a.len() != 7 || !a[0].starts_with("vial-") { continue }
+        let name = a[0][5..a[0].len()].clone()
+        if !valid_name(name) { continue }
+        list.push(Profile {
+            name: name, state: a[1].clone(), arch: a[2].clone(),
+            cores: number(a[3]), memory: number(a[4]) / 1048576,
+            disk: number(a[5]) / 1048576, socket: "unix://${a[6]}/sock/docker.sock"
+        })
+    }
+    list
+}
+
+fn instance_dir(rows: str, instance: str) -> Option<str> {
+    for line in rows.lines() {
+        let a = line.split("|")
+        if a.len() == 7 && a[0] == instance { return .Some(a[6].clone()) }
+    }
+    .None
+}
+
+fn guest(name: str) -> Vec<str> { ["limactl", "shell", "--workdir=/", "vial-$name", "--"] }
+
+fn resource_args(c: Config) -> Vec<str> {
+    let args: Vec<str> = []
+    if c.cpu > 0 { args.push("--cpus=${c.cpu}") }
+    if c.memory > 0 { args.push("--memory=${c.memory}") }
+    if c.disk > 0 { args.push("--disk=${c.disk}") }
+    if !c.mount.is_empty() { args.push("--mount-only=${c.mount}:w") }
+    args
+}
+
+fn clone_args(name: str, c: Config) -> Vec<str> {
+    let full = Config {
+        cpu: if c.cpu > 0 { c.cpu } else { 4 }
+        memory: if c.memory > 0 { c.memory } else { 8 }
+        disk: if c.disk > 0 { c.disk } else { 60 }
+        mount: c.mount.clone()
+    }
+    let args: Vec<str> = ["limactl", "clone", "--tty=false", BASE, "vial-$name"]
+    for a in resource_args(full) { args.push(a.clone()) }
+    args
+}
+
+fn edit_args(name: str, c: Config) -> Vec<str> {
+    let args: Vec<str> = ["limactl", "edit", "--tty=false", "vial-$name"]
+    for a in resource_args(c) { args.push(a.clone()) }
+    args
+}
+
+fn boot(name: str) -> Reply needs { std.sys.Process } { run(["limactl", "start", "-y", "vial-$name"], true) }
+
+fn halt(name: str) -> Reply needs { std.sys.Process } { run(["limactl", "stop", "vial-$name"], true) }
+
+fn destroy(name: str) -> Reply needs { std.sys.Process } { run(["limactl", "delete", "-f", "vial-$name"], true) }
+
+fn resize(name: str, c: Config) -> Reply needs { std.sys.Process } { run(edit_args(name, c), true) }
+
+fn create(name: str, c: Config) -> Reply needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let cache = std.sys.cache_dir() ?? "/tmp"
+    try {
+        std.sys.Fs.make_dir_all(cache)?
+        let fd = std.sys.Fs.open(std.path.join(cache, "vial-base.lock"), .ReadWriteCreate)?
+        defer std.sys.close_quiet(move fd)
+        let free = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !free {
+            say("Waiting for another vial start to finish.")
+            std.sys.Fs.lock(fd, .Exclusive)?
+        }
+        create_locked(name, c)
+    } catch {
+        std.sys.IoError { path, .. } => Reply { code: 1, err: "Could not lock the base disk at $path" },
+    }
+}
+
+// The lock makes it safe to delete a leftover draft or a half-made clone.
+fn create_locked(name: str, c: Config) -> Reply needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let found = inventory()
+    if found.code != 0 { return found }
+    if instance_dir(found.out, "vial-$name") is .Some(_) { return Reply { code: 1, err: "Another vial start already created $name." } }
+    if instance_dir(found.out, BASE) is .None {
+        let version = run(["limactl", "--version"], false)
+        if !supported(version.out) { return Reply { code: 1, err: "Vial needs Lima 2.2 or newer. Found ${version.out}." } }
+        say("Building the base disk from Ubuntu and Docker packages. This happens once.")
+        let built = build_base()
+        if built.code != 0 {
+            let _ = run(["limactl", "delete", "-f", DRAFT], false)
+            return built
+        }
+    }
+    let cloned = run(clone_args(name, c), true)
+    if cloned.code != 0 { let _ = destroy(name) }
+    cloned
+}
+
+fn build_base() -> Reply needs { std.sys.Process, std.sys.Fs } {
+    let _ = run(["limactl", "delete", "-f", DRAFT], false)
+    let steps: Vec<Vec<str>> = [
+        ["limactl", "start", "-y", DRAFT],
+        ["limactl", "shell", "--workdir=/", DRAFT, "--", "sudo", "sh", "-c", seal_script()],
+        ["limactl", "stop", DRAFT],
+    ]
+    let made = feed(["limactl", "create", "-y", "--name=$DRAFT", "--cpus=2", "--memory=2", "--disk=10", "--mount-none", "-"], machine_template())
+    if made.code != 0 { return made }
+    for step in steps {
+        let r = run(step.clone(), true)
+        if r.code != 0 { return r }
+    }
+    let rows = inventory()
+    let .Some(dir) = instance_dir(rows.out, DRAFT) else { return Reply { code: 1, err: "The base disk disappeared while Vial was building it." } }
+    try {
+        let pin = "$dir/ssh.known_hosts"
+        if std.sys.Fs.exists(pin)? { std.sys.Fs.remove(pin)? }
+        // Before 2.3.2, Lima rename and clone strip every permission from this directory.
+        std.sys.Fs.remove_tree("$dir/sock")?
+    } catch {
+        std.sys.IoError { path, .. } => return Reply { code: 1, err: "Could not remove $path from the base disk." },
+    }
+    run(["limactl", "rename", "--tty=false", DRAFT, BASE], true)
+}
+
+// Clones must not share an identity. Lima pins the SSH host key, so build_base drops that pin too.
+fn seal_script() -> str {
+    r#"set -eu
+systemctl stop docker.socket docker.service containerd.service
+rm -f /var/lib/docker/engine-id /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
+truncate -s 0 /etc/machine-id
+apt-get clean
+fstrim / || true
+sync"#
+}
+
+fn machine_template() -> str {
+    r#"minimumLimaVersion: 2.2.0
+base: template:_images/ubuntu-lts
+mounts: []
+containerd:
+  system: false
+  user: false
+provision:
+- mode: system
+  script: |
+    #!/bin/bash
+    set -eu -o pipefail
+    command -v dockerd >/dev/null && exit 0
+    export DEBIAN_FRONTEND=noninteractive
+    key=/etc/apt/keyrings/docker.asc
+    install -d -m 0755 /etc/apt/keyrings
+    curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$key"
+    fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" {print $10; exit}')
+    if [ "$fingerprint" != 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]; then
+      rm -f "$key"
+      echo "Unexpected Docker signing key $fingerprint" >&2
+      exit 1
+    fi
+    . /etc/os-release
+    echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+    apt-get update
+    apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+- mode: yq
+  path: /etc/systemd/system/docker.socket.d/override.conf
+  format: ini
+  expression: .Socket.SocketUser="{{.User}}"
+probes:
+- script: |
+    #!/bin/bash
+    timeout 300 bash -c 'until sudo docker version >/dev/null 2>&1; do sleep 1; done'
+  hint: See /var/log/cloud-init-output.log in the guest
+hostResolver:
+  hosts:
+    host.docker.internal: host.lima.internal
+portForwards:
+- guestSocket: /var/run/docker.sock
+  hostSocket: "{{.Dir}}/sock/docker.sock"
+"#
+}

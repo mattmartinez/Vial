@@ -4,28 +4,60 @@ cd "$(dirname "$0")/.."
 export stub
 stub=$(mktemp -d)
 trap 'rm -rf -- "$stub"' EXIT
-export PATH="$stub:$PATH"
+export PATH="$stub:$PATH" XDG_CACHE_HOME="$stub/cache"
 
 cat > "$stub/limactl" <<'LIMA'
 #!/bin/sh
 set -eu
 case "$1" in
+	--version) echo 'limactl version 2.2.0' ;;
 	list)
 		echo 'external|Running|aarch64|1|1|1|/other'
+		for name in vialbase-draft vialbase-1; do
+			if [ -d "$stub/$name" ]; then echo "$name|Stopped|aarch64|2|2147483648|10737418240|$stub/$name"; fi
+		done
 		if [ -f "$stub/state" ]; then
 			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|/data dir/web"
 		fi ;;
 	create)
-		test "$*" = "create -y --name=vial-web --cpus=2 --memory=3 --disk=20 --mount-none template:docker"
-		echo Stopped > "$stub/state" ;;
+		test "$*" = "create -y --name=vialbase-draft --cpus=2 --memory=2 --disk=10 --mount-none -"
+		test ! -e "$stub/vialbase-draft"
+		grep -q download.docker.com
+		mkdir -p "$stub/vialbase-draft/sock"
+		if [ ! -e "$stub/no-pin" ]; then touch "$stub/vialbase-draft/ssh.known_hosts"; fi
+		echo built >> "$stub/builds" ;;
+	rename)
+		test "$*" = "rename --tty=false vialbase-draft vialbase-1"
+		test -z "$(ls "$stub/vialbase-draft")"
+		mv "$stub/vialbase-draft" "$stub/vialbase-1" ;;
+	clone)
+		test "$*" = "clone --tty=false vialbase-1 vial-web --cpus=2 --memory=3 --disk=20"
+		test -d "$stub/vialbase-1"
+		echo Stopped > "$stub/state"
+		test ! -e "$stub/break-clone" ;;
+	edit)
+		test "$*" = "edit --tty=false vial-web --memory=6"
+		test "$(cat "$stub/state")" = Stopped ;;
+	delete)
+		case "$3" in
+			vialbase-draft) rm -rf -- "$stub/vialbase-draft" ;;
+			vial-web) rm "$stub/state" ;;
+			*) exit 1 ;;
+		esac ;;
 	start)
+		if [ "$3" = vialbase-draft ]; then
+			test ! -e "$stub/break-build"
+			exit 0
+		fi
 		test "$*" = "start -y vial-web"
 		test "$(cat "$stub/state")" = Stopped
 		echo Running > "$stub/state" ;;
 	stop)
+		if [ "$2" = vialbase-draft ]; then exit 0; fi
 		test "$*" = "stop vial-web"
 		echo Stopped > "$stub/state" ;;
 	shell)
+		if [ "$3" = vialbase-draft ]; then exit 0; fi
 		test "$3" = vial-web
 		test "$4" = --
 		case "$5" in
@@ -63,6 +95,14 @@ reject stop external
 reject start ../bad
 reject _panel create web 2 3 20 --mount /tmp
 reject _panel docker web ps
+touch "$stub/break-build"
+reject _panel create web 2 3 20
+test ! -e "$stub/vialbase-draft"
+test ! -e "$stub/state"
+mv "$stub/break-build" "$stub/break-clone"
+reject _panel create web 2 3 20
+test ! -e "$stub/state"
+rm "$stub/break-clone"
 ./vial _panel create web 2 3 20
 reject start web --cpu 1
 test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
@@ -79,4 +119,17 @@ test "$code" = 42
 ./vial _panel stop web
 reject ssh web -- cat
 ./vial list --json | jq -e '.[0].state == "Stopped" and (.[0].sampled | not)' >/dev/null
+reject start web --disk 10
+./vial start web --memory 6
+reject delete web
+test -f "$stub/state"
+reject _panel delete web --force
+./vial delete web --force
+test "$(./vial list --json)" = '[]'
+./vial start web --cpu 2 --memory 3 --disk 20
+test "$(wc -l < "$stub/builds" | tr -d ' ')" = 2
+./vial delete web --force
+rm -r "$stub/vialbase-1"
+touch "$stub/no-pin"
+./vial start web --cpu 2 --memory 3 --disk 20
 echo "ok: CLI and panel commands"

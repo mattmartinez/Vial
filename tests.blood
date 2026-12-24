@@ -18,20 +18,37 @@ test "only Vial instances are returned and sizes are MiB" {
     assert !p.sampled && p.containers.is_empty()
 }
 
-test "creation is unshared by default and arguments stay separate" {
-    let args = create_args("build", Config {})
-    assert args.contains("--mount-none")
-    assert args.contains("--name=vial-build")
-    assert args.contains("--memory=8")
-    assert args.contains("--cpus=4")
-    assert args.contains("--disk=60")
-    assert args.contains("template:docker")
+test "new profiles clone the base with defaults and no mount" {
+    let args = clone_args("build", Config {})
+    assert args == ["limactl", "clone", "--tty=false", BASE, "vial-build", "--cpus=4", "--memory=8", "--disk=60"]
     let options: Vec<str> = ["--mount", "/work/a b", "--cpu", "2", "--memory", "3", "--disk", "20"]
     let cfg = configure(options.view_of()) ?? Config {}
-    let custom = create_args("qa", cfg)
-    assert custom.contains("--mount-only=/work/a b:w")
-    assert !custom.contains("--mount-none")
-    assert cfg.cpu == 2 && cfg.memory == 3 && cfg.disk == 20
+    assert clone_args("qa", cfg) == ["limactl", "clone", "--tty=false", BASE, "vial-qa", "--cpus=2", "--memory=3", "--disk=20", "--mount-only=/work/a b:w"]
+}
+
+test "changing a profile touches only the options given" {
+    let options: Vec<str> = ["--memory", "6"]
+    let cfg = configure(options.view_of()) ?? Config {}
+    assert edit_args("web", cfg) == ["limactl", "edit", "--tty=false", "vial-web", "--memory=6"]
+}
+
+test "the base disk stays out of the profile list" {
+    let rows = "$BASE|Stopped|x86_64|2|2147483648|10737418240|/l/base\n$DRAFT|Running|x86_64|2|2147483648|10737418240|/l/draft"
+    assert profiles(rows).is_empty()
+    assert instance_dir(rows, BASE) == .Some("/l/base")
+    assert instance_dir(rows, "vial-web") is .None
+}
+
+test "Lima older than 2.2 is refused" {
+    for v in ["limactl version 2.2.0", "limactl version 2.3.2", "limactl version 2.10.0-5-gabc", "limactl version 3.0.0"] { assert supported(v) }
+    for v in ["limactl version 2.0.0", "limactl version 1.9.1", "limactl version HEAD", ""] { assert !supported(v) }
+}
+
+test "the base installs Docker from a pinned signing key" {
+    let t = machine_template()
+    assert t.contains("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
+    assert t.contains("signed-by=")
+    assert !t.contains("get.docker.com")
 }
 
 test "invalid creation flags never become Lima arguments" {
