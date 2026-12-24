@@ -1,0 +1,7 @@
+Package {
+    name: "agent"
+    version: "0.1.0"
+    entry: "agent.main"
+    caps: [.Env, .Stdio, .Process, .Fs, .Clock]
+    ffi: .Some { value: Ffi { symbols: ["statvfs"] } }
+}

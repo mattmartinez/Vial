@@ -59,14 +59,14 @@ fn run(move argv: Vec<str>, live: bool) -> Reply needs { std.sys.Process } {
     }
 }
 
-fn feed(move argv: Vec<str>, input: str) -> Reply needs { std.sys.Process } {
+fn feed(move argv: Vec<str>, input: [u8]) -> Reply needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
     try {
         let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Inherit, stderr: .Inherit,
             own_group: false, reset_sigpipe: true
         })?
-        let sent = try { child.write_all(std.bytes.of_str(input))?; true } catch { std.sys.IoError { .. } => false }
+        let sent = try { child.write_all(input)?; true } catch { std.sys.IoError { .. } => false }
         child.close_stdin()
         let status = std.sys.IoChild.wait(move child)?
         Reply { code: match status { .Code { code } => if sent { code } else { 1 }, _ => 1 } }
@@ -98,10 +98,11 @@ fn parse_containers(rows: str) -> Vec<Container> {
     items
 }
 
-// Network-free sampling in the guest. Read the same CPU counters twice to
-// measure current load instead of the average since boot.
+// Network-free sampling in the guest. The recorder already knows the answer. Without
+// one, read the same CPU counters twice to measure current load instead of the average since boot.
 fn sample_script() -> str {
-    r#"set -eu
+    r#"/usr/local/bin/vial-agent latest 2>/dev/null && exit
+set -eu
 cpu() { awk '/^cpu / {print $2+$3+$4+$7+$8+$9, $5+$6; exit}' /proc/stat; }
 usage() {
     cd /sys/fs/cgroup/system.slice

@@ -1,0 +1,36 @@
+namespace vial
+
+const RECORDER: str = "/usr/local/bin/vial-agent"
+
+fn beside(file: str) -> str needs { std.sys.Process } {
+    std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? ".", file)
+}
+
+// A build without a recorder for this machine still works. The guest probe covers the live numbers.
+fn install_recorder(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let file = beside("vial-agent")
+    if !(std.sys.Fs.exists(file) ?? false) { return }
+    let argv = guest(name)
+    for a in ["sudo", "sh", "-c", "cat > $RECORDER.new && chmod 755 $RECORDER.new && $RECORDER.new install"] { argv.push(a.clone()) }
+    let r = feed(argv, (std.sys.Fs.read(file) ?? []).view_of())
+    if r.code != 0 { let _ = error("The recorder is not running in $name, so vial history has no new readings. ${r.err}") }
+}
+
+fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+    let minutes = "10"
+    let format = "${std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0}"
+    let i: u64 = 0
+    while i < args.len {
+        if args[i] == "--json" { format = "json" }
+        else if args[i] == "--minutes" && i + 1 < args.len && number(args[i + 1]) >= 1 && number(args[i + 1]) <= 1440 {
+            i += 1
+            minutes = "${number(args[i])}"
+        } else { return error("Invalid options. Use --minutes 1..1440 or --json.") }
+        i += 1
+    }
+    let argv = guest(name)
+    for a in [RECORDER, "history", minutes, format] { argv.push(a.clone()) }
+    let r = run(argv, true)
+    if r.code == 127 { return error("$name has no recorder. On Linux, vial start $name installs it.") }
+    finish(r)
+}

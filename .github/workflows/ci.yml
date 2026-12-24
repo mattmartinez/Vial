@@ -23,10 +23,10 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Blood 0.0.20
+      - name: Install Blood 0.0.22
         run: |
-          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.20/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
-          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.20
+          curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/v0.0.22/tools/install/install.sh -o "$RUNNER_TEMP/blood-install.sh"
+          sh "$RUNNER_TEMP/blood-install.sh" --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, lint, and audit

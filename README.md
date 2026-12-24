@@ -23,7 +23,7 @@ On Linux, the flask needs a desktop bar that shows tray icons. GNOME needs the A
 
 ## Build
 
-Install [Blood 0.0.20](https://github.com/anomalyco/blood/releases/tag/v0.0.20), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
 
 - **macOS on Apple silicon** requires Xcode Command Line Tools for the Swift menu bar host. Install Lima and the Docker CLI with `brew install lima docker`.
 - **Linux** requires QEMU and access to KVM. The optional panel uses Python 3, PyGObject, GTK 4, and WebKitGTK 6.0. On Arch Linux the panel packages are `python-gobject`, `gtk4`, and `webkitgtk-6.0`.
@@ -36,7 +36,7 @@ Build both the command line and the panel.
 	tools/build.sh
 	./vial doctor
 
-Keep the `panel` directory beside the executable. For the command line alone, run `blood build --release -o ./vial`.
+Keep the `panel` directory beside the executable. `tools/build.sh` also builds the recorder on Linux as `vial-agent`. Keep it beside the executable too. For the command line alone, run `blood build vial.main --release -o ./vial`.
 
 ## Start a machine
 
@@ -69,6 +69,18 @@ Vial shares no host directories by default. For bind mounts, share a single proj
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
 
 Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
+
+## See what a machine recorded
+
+Each machine keeps a recording of itself, like the black box in an aircraft. Every second, a small recorder called `vial-agent` saves CPU, memory, disk, and per-container use to the machine's own disk. The recording survives a crash. Start the machine again and read it back.
+
+	./vial history build
+	./vial history build --minutes 60
+	./vial history build --json
+
+`vial history` shows the last 10 minutes of readings unless you pass `--minutes`. It marks crashes, clean shutdowns, gaps, and the moment Linux kills a process because memory ran out. Times are in your local time zone.
+
+`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. A recording uses at most 64 MiB, and `vial delete` removes it. On macOS, Vial does not install the recorder yet. The live numbers work without it.
 
 ## Use plain docker commands
 

@@ -27,12 +27,7 @@ blood check --all-errors
 echo "==> blood test"
 blood test
 echo "==> blood lint"
-findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | startswith("vial.")) | "\(.def_name): \(.rule): \(.message)"')
-if [ -n "$findings" ]; then
-	echo "$findings"
-	exit 1
-fi
-echo "ok: lint"
+blood lint
 echo "==> bandage"
 base=${BANDAGE_BASE:-origin/main}
 if git rev-parse --verify --quiet "$base^{commit}" >/dev/null; then

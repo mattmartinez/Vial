@@ -70,6 +70,11 @@ case "$1" in
 		elif [ "$3" != vial-web ]; then exit 1; fi
 		test "$4" = --
 		case "$5" in
+			sudo)
+				test "$6 $7" = "sh -c"
+				cat > "$stub/recorder"
+				test ! -e "$stub/break-recorder" ;;
+			/usr/local/bin/vial-agent) test -e "$stub/recorder" || exit 127; echo "$6 $7 $8" ;;
 			sh) printf '12\n1024\n2048\n180\n123456789abc 7 64\nffffffffffff 9 9\n' ;;
 			cat) cat ;;
 			*) exit 42 ;;
@@ -151,9 +156,26 @@ test "$(echo data | ./vial docker --profile web run 'a b')" = data
 code=0
 ./vial ssh web -- fail || code=$?
 test "$code" = 42
+rm -f "$stub/recorder"
+reject history web
+if [ -e vial-agent ]; then
+	test "$(./vial start web)" = 'web is running'
+	cmp vial-agent "$stub/recorder"
+	touch "$stub/break-recorder"
+	./vial start web 2>&1 | grep 'The recorder is not running in web' >/dev/null
+	rm "$stub/break-recorder"
+fi
+touch "$stub/recorder"
+test "$(TZ=UTC ./vial history web)" = 'history 10 0'
+test "$(TZ=America/Regina ./vial history web --minutes 60)" = 'history 60 -21600'
+test "$(./vial history web --json --minutes 5)" = 'history 5 json'
+reject history web --minutes 0
+reject history web --minutes
+reject _panel history web
 ./vial _panel restart web
 ./vial _panel stop web
 reject ssh web -- cat
+reject history web
 ./vial list --json | jq -e '.[0].state == "Stopped" and (.[0].sampled | not)' >/dev/null
 touch "$stub/no-compose"
 { ./vial doctor || true; } 2>/dev/null | grep 'Docker Compose is missing' >/dev/null

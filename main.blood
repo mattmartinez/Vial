@@ -9,6 +9,8 @@ fn usage() -> str {
   vial delete [name] --force
                          Remove the VM with its images, containers and volumes
   vial status [name]     Show live usage, socket and containers
+  vial history [name] [--minutes N] [--json]
+                         Show what the machine recorded, also before a crash
   vial list [--json]     List profiles or return full snapshots as JSON
   vial ssh [name] [-- command ...]
   vial use [name]        Point plain docker commands at this VM
@@ -73,9 +75,10 @@ fn configure(options: [str]) -> Option<Config> {
     .Some(c)
 }
 
-fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let result = boot(name)
     if result.code != 0 { return finish(result) }
+    install_recorder(name)
     say("Vial · $name started. Try vial docker --profile $name ps")
     0
 }
@@ -113,7 +116,7 @@ fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sy
     }
 }
 
-fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
     if op == "status" {
         if std.sys.Stdio.is_tty(1) { say(banner()) }
         say(describe(inspected(p)))
@@ -131,7 +134,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     }
     if op == "start" {
         if !args.is_empty() { return reconfigure(p, args) }
-        if p.state == "Running" { say("${p.name} is running"); return 0 }
+        if p.state == "Running" { install_recorder(p.name); say("${p.name} is running"); return 0 }
         return start(p.name)
     }
     if op == "delete" {
@@ -145,8 +148,9 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     attach(p, op, args)
 }
 
-fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
+    if op == "history" { return history(p.name, args) }
     let argv: Vec<str> = if op == "ssh" {
         guest(p.name)
     } else { ["docker", "--host", p.socket.clone()] }
@@ -157,7 +161,7 @@ fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.s
     finish(run(argv, true))
 }
 
-fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let .Some(cfg) = configure(args) else { return error(option_help()) }
     if p.state != "Stopped" { return error("Run vial stop ${p.name} before changing its resources.") }
     if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }
@@ -169,22 +173,20 @@ fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.S
 fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path." }
 
 fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
-    let exe = std.sys.Process.self_path() ?? ""
-    let dir = std.path.parent(exe) ?? "."
     if run(["uname", "-s"], false).out == "Darwin" {
-        return finish(run(["open", "$dir/panel/Vial.app"], true))
+        return finish(run(["open", beside("panel/Vial.app")], true))
     }
-    finish(run(["python3", "$dir/panel/linux.py", exe], true))
+    finish(run(["python3", beside("panel/linux.py"), std.sys.Process.self_path() ?? ""], true))
 }
 
-fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
     let op = args[0]
     if op == "_panel" { return panel_request(args) }
     if op == "--version" { say("vial 0.1.0"); return 0 }
     if op == "doctor" { return doctor() }
     if op == "ui" { return launch_panel() }
-    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use"]
+    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history"]
     if !commands.contains(op) {
         return error("Unknown command. Run vial --help.")
     }
@@ -202,13 +204,13 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     }
     if !valid_name(name) { return error("Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit.") }
     let json = op == "list" && args.len() == 2 && args[1] == "--json"
-    if !json && op != "start" && op != "ssh" && op != "docker" && op != "delete" && i < args.len() {
+    if !json && op != "start" && op != "ssh" && op != "docker" && op != "delete" && op != "history" && i < args.len() {
         return error("Unexpected options for $op")
     }
     dispatch(op, name, args.slice(i, args.len()), json)
 }
 
-fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     let result = inventory()
     if result.code != 0 { return finish(result) }
     let rows = profiles(result.out)

@@ -10,7 +10,7 @@ fn container_id(s: str) -> bool {
 }
 
 // The web view cannot supply arbitrary CLI options, mount paths or Docker commands.
-fn panel_request(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.tasks.Tasks } {
+fn panel_request(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {
     if args.len() == 2 && args[1] == "snapshot" { return cli(["list", "--json"]) }
     if args.len() < 3 || !valid_name(args[2]) { return error("Invalid profile") }
     let op = args[1]

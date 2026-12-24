@@ -129,7 +129,7 @@ fn build_base() -> Reply needs { std.sys.Process, std.sys.Fs } {
         ["limactl", "shell", "--workdir=/", DRAFT, "--", "sudo", "sh", "-c", seal_script()],
         ["limactl", "stop", DRAFT],
     ]
-    let made = feed(["limactl", "create", "-y", "--name=$DRAFT", "--cpus=2", "--memory=2", "--disk=10", "--mount-none", "-"], machine_template())
+    let made = feed(["limactl", "create", "-y", "--name=$DRAFT", "--cpus=2", "--memory=2", "--disk=10", "--mount-none", "-"], std.bytes.of_str(machine_template()).view_of())
     if made.code != 0 { return made }
     for step in steps {
         let r = run(step.clone(), true)

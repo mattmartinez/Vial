@@ -1,0 +1,106 @@
+namespace agent
+
+fn at(second: u64) -> Reading {
+    Reading { at: 1_798_145_000 + second, uptime: second, cpu: 5, memory: 2000, used: 500, storage: 2448, moved: 0, stalled: 0, kills: 0 }
+}
+
+fn put(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError, std.NotFound } {
+    std.sys.Fs.make_dir_all(std.path.parent(path)?)?
+    std.sys.write_text(path, text)?
+}
+
+test "kernel counters become whole-machine shares" {
+    let (busy, total) = processor("cpu  10 1 9 60 20 3 4 5 0 0\ncpu0 1 1 1 1 1 1 1 1 1 1")
+    assert busy == 32 && total == 112
+    assert processor("garbage") == (0, 0)
+    let id = "a".repeat(64)
+    let before = Counters { busy: 100, total: 1000, moved: 1048576, containers: [Usage { id: id.clone(), name: "api", busy: 1_000_000, used: 1 }] }
+    let now = Counters { busy: 150, total: 1200, moved: 9437184, containers: [Usage { id: id.clone(), name: "api", busy: 1_500_000, used: 64 }] }
+    let r = compare(before, now)
+    assert r.cpu == 25 && r.moved == 8
+    assert r.containers.len() == 1 && r.containers[0].cpu == 25 && r.containers[0].used == 64
+    assert r.containers[0].id == "aaaaaaaaaaaa"
+}
+
+test "fields, pressure, and disk traffic come from kernel text" {
+    assert field("MemTotal:        2003248 kB\nMemFree: 7 kB", "MemTotal:") == 2003248
+    assert field("usage_usec 42\nuser_usec 7", "user_usec ") == 7
+    assert field("", "x") == 0
+    assert pressure("some avg10=9.99 avg60=1.00\nfull avg10=14.72 avg60=2.00 total=9") == 14
+    assert traffic(" 253       1 vda1 1 0 99 0 1 0 99 0\n 253       0 vda 10 0 2000 5 20 0 4000 6 0 1 2") == 3072000
+}
+
+test "containers are found under both system and user Docker" {
+    provide { std.sys.MemFs } {
+        let web = "b".repeat(64)
+        let own = "c".repeat(64)
+        let user = "$CGROUPS/user.slice/user-1000.slice/user@1000.service/user.slice"
+        put("$CGROUPS/system.slice/docker-$web.scope/cpu.stat", "usage_usec 900\n")?
+        put("$CGROUPS/system.slice/docker-$web.scope/memory.current", "5242880\n")?
+        put("$CGROUPS/system.slice/docker-$web.scope/memory.stat", "anon 1\ninactive_file 2097152\n")?
+        put("$CGROUPS/system.slice/docker.service/cpu.stat", "usage_usec 1\n")?
+        put("$user/docker-$own.scope/cpu.stat", "usage_usec 7\n")?
+        put("/var/lib/docker/containers/$web/config.v2.json", "{\"ID\":\"x\",\"Name\":\"/web\"}")?
+        let found = containers([])
+        assert found.len() == 2
+        assert found[0].name == "web" && found[0].busy == 900 && found[0].used == 3
+        assert found[1].name == "cccccccccccc" && found[1].busy == 7
+        assert containers([Usage { id: own.clone(), name: "kept", busy: 0, used: 0 }])[1].name == "kept"
+    }
+}
+
+test "the recording rolls over at its size limit" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/var/lib/vial")?
+        append("x".repeat(LIMIT), false)?
+        assert std.sys.Fs.exists("$RECORD.old")? && !std.sys.Fs.exists(RECORD)?
+        append("${std.json.encode(at(3))}\n", false)?
+        assert [r.uptime for r in readings(1)] == [3]
+    }
+}
+
+test "history reads across the rollover and skips torn lines" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/var/lib/vial")?
+        let old = ""
+        for i in 0..100 { old.push("${std.json.encode(at(i))}\n") }
+        std.sys.write_text("$RECORD.old", old)?
+        std.sys.write_text(RECORD, "${std.json.encode(at(100))}\n{\"at\":17981\0\0\n\n${std.json.encode(at(1))}\n")?
+        let list = readings(1)
+        assert list.len() == 60
+        assert list[0].uptime == 42 && list[58].uptime == 100 && list[59].uptime == 1
+    }
+}
+
+test "history names a crash, a clean stop, a gap, and a kill" {
+    let clean = at(50)
+    clean.stopped = true
+    let killed = at(51)
+    killed.kills = 2
+    assert event(at(50), at(4)).starts_with("The machine died")
+    assert event(clean, at(4)).starts_with("The machine shut down")
+    assert event(at(50), at(62)) == "No readings for 12 seconds."
+    assert event(at(50), killed) == "Memory ran out. Processes killed by Linux: 2."
+    assert event(at(50), at(51)).is_empty() && event(clean, at(90)).is_empty()
+}
+
+test "history rows show peaks and stop at events" {
+    let list = [at(i) for i in 0..20]
+    list[3].cpu = 80
+    list[4].containers.push(Load { id: "b", name: "web", cpu: 9, used: 70 })
+    list[5].containers.push(Load { id: "c", name: "spin", cpu: 40, used: 1 })
+    for i in 12..20 { list[i].uptime = i - 12 }
+    let lines = table(list.view_of(), 10, -21600).lines()
+    assert lines.len() == 6
+    assert lines[2].contains("2026-12-24 14:43:20   80%") && lines[2].ends_with("spin 40% 1 MiB, web 9% 70 MiB")
+    assert lines[4].trim().starts_with("The machine died")
+    assert lines[5].starts_with("2026-12-24 14:43:32")
+}
+
+test "flushes reach the disk when trouble starts" {
+    let busy = at(1)
+    busy.cpu = 95
+    let full = at(1)
+    full.used = 1800
+    assert urgent(at(0), busy) && urgent(at(0), full) && !urgent(at(0), at(1))
+}

@@ -1,0 +1,105 @@
+namespace agent
+
+fn newest(bytes: [u8], wanted: u64) -> Vec<Reading> {
+    let found: Vec<Reading> = []
+    let end = bytes.len
+    while end > 0 && found.len() < wanted {
+        let start = end
+        while start > 0 && bytes[start - 1] != 10 { start -= 1 }
+        // A crash can tear the last line it wrote.
+        if (try std.json.decode_bytes<Reading>(bytes[start..end])).ok() is .Some(reading) { found.push(reading.clone()) }
+        end = less(start, 1)
+    }
+    found
+}
+
+fn readings(minutes: u64) -> Vec<Reading> needs { std.sys.Fs } {
+    let list: Vec<Reading> = []
+    for path in [RECORD, "$RECORD.old"] {
+        let found = newest((std.sys.Fs.read(path) ?? []).view_of(), minutes * 60 - list.len())
+        for item in found { list.push(item.clone()) }
+    }
+    [list[list.len() - 1 - i].clone() for i in 0..list.len()]
+}
+
+fn clock(at: u64, offset: i64) -> str {
+    let local = std.time.Timestamp { ns: (at.to_i64() + offset) * 1_000_000_000 }
+    let text = std.time.format_rfc3339(local)
+    "${text[0..10]} ${text[11..19]}"
+}
+
+fn event(before: Reading, now: Reading) -> str {
+    if now.uptime < before.uptime {
+        if before.stopped { return "The machine shut down and started again." }
+        return "The machine died without shutting down, then started again."
+    }
+    if now.kills > before.kills { return "Memory ran out. Processes killed by Linux: ${now.kills - before.kills}." }
+    if !before.stopped && now.uptime > before.uptime + 5 { return "No readings for ${now.uptime - before.uptime} seconds." }
+    ""
+}
+
+fn peak(group: [Reading]) -> Reading {
+    let top = group[0].clone()
+    for now in group {
+        top.cpu = std.num.max(top.cpu, now.cpu)
+        top.used = std.num.max(top.used, now.used)
+        top.storage = std.num.max(top.storage, now.storage)
+        top.moved = std.num.max(top.moved, now.moved)
+        top.stalled = std.num.max(top.stalled, now.stalled)
+        for item in now.containers {
+            let known = false
+            for old in mut top.containers {
+                if old.id != item.id { continue }
+                known = true
+                old.cpu = std.num.max(old.cpu, item.cpu)
+                old.used = std.num.max(old.used, item.used)
+            }
+            if !known { top.containers.push(item.clone()) }
+        }
+    }
+    top
+}
+
+fn right(value: str, width: u64) -> str {
+    let text = ""
+    for _ in 0..less(width, value.len()) { text.push(" ") }
+    text.push(value)
+    text
+}
+
+// The larger of a container's processor and memory shares, in percent.
+fn weight(load: Load, memory: u64) -> u64 { std.num.max(load.cpu, load.used * 100 / std.num.max(memory, 1)) }
+
+fn row(top: Reading, offset: i64) -> str {
+    let loads = top.containers.clone()
+    loads.sort_by { a, b => weight(b, top.memory).cmp(weight(a, top.memory)) }
+    let parts = ["${loads[i].name} ${loads[i].cpu}% ${loads[i].used} MiB" for i in 0..std.num.min(loads.len(), 3)]
+    if loads.len() > 3 { parts.push("${loads.len() - 3} more") }
+    let cells: Vec<str> = [clock(top.at, offset), right("${top.cpu}%", 5), right("${top.used} / ${top.memory}", 15),
+        right("${top.storage}", 9), right("${top.moved}", 11), right("${top.stalled}%", 8), " ${std.text.join(parts, ", ")}\n"]
+    std.text.join(cells, " ")
+}
+
+fn table(list: [Reading], minutes: u64, offset: i64) -> str {
+    let span = if minutes == 1 { "one second" } else { "the peak of $minutes seconds" }
+    let text = "Each row is $span. Stalled is the time when everything waited for memory.\n"
+    text.push("time                  CPU      memory MiB  disk MiB  disk MiB/s  stalled  containers\n")
+    let start: u64 = 0
+    for i in 1..list.len + 1 {
+        let note = if i == list.len { "" } else { event(list[i - 1], list[i]) }
+        if i < list.len && i - start < minutes && note.is_empty() { continue }
+        text.push(row(peak(list[start..i]), offset))
+        if !note.is_empty() { text.push("                    $note\n") }
+        start = i
+    }
+    text
+}
+
+fn history(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let minutes = number(args[0])
+    if minutes < 1 || minutes > 1440 { log("history covers 1 to 1440 minutes"); return 2 }
+    let list = readings(minutes)
+    if args[1] == "json" { return print("${std.json.encode(list)}\n") }
+    if list.is_empty() { log("nothing is recorded yet"); return 1 }
+    print(table(list, minutes, std.num.parse_i64(args[1]) ?? 0))
+}

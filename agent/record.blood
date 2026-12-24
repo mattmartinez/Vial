@@ -1,0 +1,84 @@
+namespace agent
+
+const RECORD: str = "/var/lib/vial/record"
+const LATEST: str = "/run/vial/latest"
+const LIMIT: u64 = 33_554_432
+const SECOND: u64 = 1_000_000_000
+
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vial-agent: $text") }
+
+fn append(line: str, flush: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(RECORD, .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
+    if flush { std.sys.Fs.sync(fd, .Ordered)? }
+    if std.sys.Fs.size(fd)? >= LIMIT { std.sys.Fs.rename(RECORD, "$RECORD.old")? }
+}
+
+// A flush reaches the disk, so the last seconds before a crash survive when they matter most.
+fn urgent(before: Reading, now: Reading) -> bool {
+    now.cpu >= 90 || now.stalled > 0 || now.used * 10 >= now.memory * 9 || now.kills > before.kills
+}
+
+fn keep(reading: Reading, flush: bool) -> str needs { std.sys.Fs } {
+    let text = std.json.encode(reading)
+    try {
+        std.sys.Fs.write_atomic(LATEST, std.bytes.of_str(text))?
+        append("$text\n", flush)?
+        ""
+    } catch {
+        std.sys.IoError { kind, path } => "${std.sys.IoKind.message(kind)} at $path",
+    }
+}
+
+fn record() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, DiskSys } {
+    try {
+        let watch = std.sys.Signals.open([.Term, .Int])?
+        defer watch.close()?
+        // A crash can leave half a line behind.
+        append("\n", true)?
+        log("recording every second to $RECORD")
+        watch_machine(watch)?
+        log("stopped")
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { log("cannot record: ${std.sys.IoKind.message(kind)} at $path"); 1 },
+    }
+}
+
+fn watch_machine(watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, DiskSys } fails { std.sys.IoError } {
+    let before = count([])
+    let last = compare(before, before)
+    let failure = ""
+    let turn: u64 = 0
+    let next = std.sys.Clock.now() + SECOND
+    loop {
+        let signal = std.sys.Signals.wait(watch, .Some(less(next, std.sys.Clock.now())))?
+        let now = count(before.containers)
+        let reading = compare(before, now)
+        reading.stopped = signal.is_some()
+        turn += 1
+        let problem = keep(reading, reading.stopped || turn % 5 == 0 || urgent(last, reading))
+        if problem != failure {
+            log(if problem.is_empty() { "recording again" } else { "cannot save a reading: $problem" })
+            failure = problem
+        }
+        if reading.stopped { return }
+        before = now
+        last = reading
+        next = std.num.max(next + SECOND, std.sys.Clock.now())
+    }
+}
+
+fn latest() -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let reading = try { std.json.decode<Reading>(read(LATEST))? } catch { std.json.Bad { .. } => { log("no reading yet"); return 1 } }
+    let age = less(number(read("/proc/uptime").split(".")[0]), reading.uptime)
+    if age > 5 { log("the newest reading is $age seconds old"); return 1 }
+    let text = "${reading.cpu}\n${reading.used}\n${reading.storage}\n${reading.uptime}\n"
+    for item in reading.containers { text.push("${item.id} ${item.cpu} ${item.used}\n") }
+    print(text)
+}
+
+fn print(text: str) -> u8 needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))?; 0 } catch { std.sys.IoError { .. } => 1 }
+}

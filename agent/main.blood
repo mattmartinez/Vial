@@ -1,0 +1,72 @@
+namespace agent
+
+const PROGRAM: str = "/usr/local/bin/vial-agent"
+const SERVICE: str = "/etc/systemd/system/vial-agent.service"
+
+fn unit() -> str {
+    r#"[Unit]
+Description=Vial recorder
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/bin/vial-agent record
+Restart=always
+RestartSec=2
+RuntimeDirectory=vial
+StateDirectory=vial
+Nice=-10
+OOMScoreAdjust=-900
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH
+NoNewPrivileges=yes
+PrivateNetwork=yes
+ProtectHome=read-only
+ProtectSystem=strict
+
+[Install]
+WantedBy=multi-user.target
+"#
+}
+
+fn systemctl(args: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = ["systemctl", "--quiet"]
+    for a in args { argv.push(a.clone()) }
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    try {
+        let result = std.sys.Process.run_status(cmd)?
+        if result.status is .Code { code: 0 } { return true }
+        log("systemctl ${args[0]} failed: ${result.stderr.trim()}")
+        false
+    } catch { std.sys.IoError { .. } => { log("could not run systemctl"); false } }
+}
+
+// Vial sends this program to PROGRAM.new and runs it there as root.
+fn install() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let fresh = "$PROGRAM.new"
+    try {
+        let same = std.sys.Fs.exists(PROGRAM)? && std.sys.Fs.read(PROGRAM)? == std.sys.Fs.read(fresh)? && read(SERVICE) == unit()
+        if same { std.sys.Fs.remove(fresh)? }
+        else {
+            std.sys.Fs.rename(fresh, PROGRAM)?
+            std.sys.write_text(SERVICE, unit())?
+        }
+        let action = if same { "start" } else { "restart" }
+        let ready = systemctl(["daemon-reload"]) && systemctl(["enable", "vial-agent"]) && systemctl([action.clone(), "vial-agent"])
+        if ready { log("$action done"); 0 } else { 1 }
+    } catch {
+        std.sys.IoError { kind, path } => { log("cannot install: ${std.sys.IoKind.message(kind)} at $path"); 1 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, DiskSys } {
+        let args = std.os.args()
+        let op = if args.is_empty() { "" } else { args[0].clone() }
+        if op == "install" { return install() }
+        if op == "record" { return record() }
+        if op == "latest" { return latest() }
+        if op == "history" && args.len() == 3 { return history(args[1..3]) }
+        std.sys.Stdio.eprintln("usage: vial-agent install | record | latest | history MINUTES json|OFFSET")
+        2
+    }
+}
