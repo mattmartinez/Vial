@@ -1,0 +1,542 @@
+/// Uses the panel without a window: snapshots go in, and commands and pixels come out.
+namespace serum
+
+priv const WEB: str = """
+{"name":"web","state":"Running","arch":"x86_64","cores":4,"memory":8192,"used":4096,"cpu":40,"disk":61440,"storage":9000,"sampled":true,"containers":[{"name":"api","id":"0123456789ab","state":"running","ports":"127.0.0.1:8080->80/tcp","cpu":7,"used":64},{"name":"job","id":"ba9876543210","state":"exited","ports":"","cpu":0,"used":0}]}
+"""
+priv const LAB: str = """
+{"name":"lab","state":"Stopped","arch":"x86_64","cores":2,"memory":4096,"used":0,"cpu":0,"disk":20480,"storage":0,"sampled":false,"containers":[]}
+"""
+
+priv fn list(machines: Vec<str>) -> str { "[${std.text.join(machines, ",")}]" }
+
+/// A visible panel that has read its first list.
+priv fn opened(machines: Vec<str>) -> Panel {
+    let p = Panel {}
+    p.set_visible(true, 0.0)
+    assert p.sent() == [["snapshot"]]
+    p.receive(list(machines), "", 0.0)
+    p
+}
+
+priv fn Panel.sent(mut p: Panel) -> Vec<Vec<str>> { std.mem.take(mut p.outbox) }
+
+priv fn canvas() -> Stage needs { std.sys.Fs } fails { FontError, image.Error, std.sys.IoError } { Stage.of(Easel.load("panel")?) }
+
+priv fn Panel.spot(p: Panel, t: Target) -> Rect {
+    for s in p.spots { if s.target == t { return s.at } }
+    Rect { x: -9.0, y: -9.0, w: 0.0, h: 0.0 }
+}
+
+priv fn Panel.point(mut p: Panel, mut s: Stage, t: Target) {
+    s.draw(mut p)
+    let at = p.spot(t)
+    p.motion(at.cx(), at.cy(), p.clock())
+    s.draw(mut p)
+}
+
+priv fn Panel.click(mut p: Panel, mut s: Stage, t: Target) -> Effect {
+    p.point(mut s, t)
+    let _ = p.press(p.spot(t).cx(), p.clock())
+    p.release(p.clock())
+}
+
+priv fn Panel.write(mut p: Panel, text: str) { for c: u32 in text.chars() { p.text(c, p.clock()) } }
+priv fn Panel.tap(mut p: Panel, sym: u32) { let _ = p.key(sym, false, p.clock()) }
+
+test "the dialog refuses bad values and creates a machine from good ones" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([])
+        assert p.click(mut s, .First) == .Nothing
+        assert p.form.fields[0].text == "default"
+        p.write("My box")
+        assert p.form.fields[0].text == "Mybox"
+        p.tap(0xff0d)
+        assert p.form.wrong == 0 && p.form.problem.starts_with("Use lowercase")
+        let _ = p.key('a', true, 0.0)
+        p.write("web")
+        assert p.form.problem.is_empty()
+        s.draw(mut p)
+        p.tap(0xff09)
+        p.write("2x00")
+        p.tap(0xff0d)
+        assert p.form.wrong == 1 && p.form.problem == "CPUs must be from 1 to 128."
+        p.tap(0xff08)
+        p.tap(0xff08)
+        p.tap(0xff52)
+        let _ = p.click(mut s, .Create)
+        assert p.sent() == [["create", "web", "3", "8", "60"]]
+        assert !p.form.open && p.busy && p.notice == "Creating web…"
+        let _ = p.click(mut s, .New)
+        assert !p.form.open
+        p.receive("", "", 1.0)
+        assert p.sent() == [["snapshot"]]
+        p.receive(list([WEB]), "", 2.0)
+        assert !p.busy && p.selected == "web" && p.notice.is_empty()
+        let _ = p.click(mut s, .New)
+        p.write("web")
+        p.tap(0xff0d)
+        assert p.form.problem == "That profile already exists."
+        p.tap(0xff1b)
+        assert !p.form.open
+    }
+}
+
+test "a click in a long name keeps the letters in view, and the arrows stay within the limits" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([])
+        let _ = p.click(mut s, .New)
+        p.write("abcdefghijklmnopqrstuvwxyz")
+        p.point(mut s, Target.Input { index: 0 })
+        let left = p.spot(Target.Input { index: 0 }).x + INPUT_PAD
+        for _ in 0..2 {
+            let _ = p.press(left + 3.0 * INPUT_ADVANCE, 0.0)
+            let _ = p.release(0.0)
+            s.draw(mut p)
+            assert p.form.fields[0].caret == 26 - INPUT_ROOM + 3 && p.form.fields[0].from == 26 - INPUT_ROOM
+        }
+        p.tap(0xff50)
+        assert p.form.fields[0].from == 0
+        p.tap(0xff57)
+        for _ in 0..9 { p.tap(0xff08) }
+        assert p.form.fields[0].text.len() == 17 && p.form.fields[0].from == 1
+        p.tap(0xff09)
+        // A name that has no focus shows its start.
+        let _ = p.click(mut s, Target.Input { index: 1 })
+        p.point(mut s, Target.Input { index: 0 })
+        let _ = p.press(left + 3.0 * INPUT_ADVANCE, 0.0)
+        assert p.form.fields[0].caret == 3
+        for f in [(1u64, "128", "1"), (2u64, "1024", "2"), (3u64, "65536", "10")] {
+            p.focus = .Input { index: f.0 }
+            p.form.fields[f.0] = Field.of("99999", 5)
+            p.tap(0xff52)
+            assert p.form.fields[f.0].text == f.1
+            p.form.fields[f.0] = Field.of("", 5)
+            p.tap(0xff54)
+            assert p.form.fields[f.0].text == f.2
+        }
+    }
+}
+
+test "every button sends its own command, and a slow list never swallows one" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        let wanted: [(Target, Vec<str>); 5] = [
+            (.Ssh, ["ssh", "web"]),
+            (.Restart, ["restart", "web"]),
+            (.Power, ["stop", "web"]),
+            (Target.Container { index: 0 }, ["container-stop", "web", "0123456789ab"]),
+            (Target.Container { index: 1 }, ["container-start", "web", "ba9876543210"]),
+        ]
+        for w in wanted {
+            let _ = p.click(mut s, w.0)
+            assert p.sent() == [w.1.clone()]
+            p.receive("", "", 0.0)
+            assert p.sent() == [["snapshot"]]
+            p.receive(list([WEB, LAB]), "", 0.0)
+        }
+        p.tick(3999.0)
+        assert p.sent().is_empty()
+        p.tick(4000.0)
+        assert p.sent() == [["snapshot"]]
+        let _ = p.click(mut s, .Power)
+        assert p.sent().is_empty()
+        p.receive(list([WEB, LAB]), "", 4100.0)
+        assert p.sent() == [["stop", "web"]]
+        assert p.click(mut s, .Close) == .Close
+        p.motion(100.0, 60.0, 4200.0)
+        assert p.press(100.0, 4200.0) == .Move
+    }
+}
+
+test "a stopped machine only offers to start" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        let _ = p.click(mut s, Target.Vial { index: 1 })
+        assert p.selected == "lab"
+        let _ = p.click(mut s, .Ssh)
+        let _ = p.click(mut s, .Restart)
+        assert p.sent().is_empty()
+        let _ = p.click(mut s, .Power)
+        assert p.sent() == [["start", "lab"]]
+    }
+}
+
+test "a press counts only when it ends where it began" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        p.point(mut s, .Power)
+        let _ = p.press(0.0, 0.0)
+        p.motion(200.0, 700.0, 0.0)
+        assert p.release(0.0) == .Nothing
+        p.point(mut s, .Power)
+        assert p.release(0.0) == .Nothing
+        assert p.sent().is_empty()
+    }
+}
+
+test "a click never lands on something that a refresh put in its place" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let refreshes: [(Target, str, bool); 4] = [
+            (Target.Container { index: 0 }, WEB, true),
+            (Target.Container { index: 0 }, WEB.replace("0123456789ab", "ffff56789abc"), false),
+            (Target.Container { index: 0 }, WEB.replace("\"state\":\"running\"", "\"state\":\"exited\""), false),
+            (.Power, WEB.replace("Running", "Stopped"), false),
+        ]
+        for r in refreshes {
+            let p = opened([WEB, LAB])
+            p.point(mut s, r.0)
+            p.tick(4000.0)
+            let _ = p.press(0.0, 4000.0)
+            p.receive(list([r.1.clone(), LAB]), "", 4000.0)
+            s.draw(mut p)
+            let _ = p.release(4000.0)
+            assert p.busy == r.2
+        }
+        let p = opened([WEB, LAB])
+        p.point(mut s, Target.Vial { index: 1 })
+        p.tick(4000.0)
+        p.receive(list([WEB, LAB.replace("lab", "new")]), "", 4000.0)
+        // The new list is not drawn yet, so the click aims at the old one.
+        p.motion(p.spot(Target.Vial { index: 1 }).cx() + 1.0, p.spot(Target.Vial { index: 1 }).cy(), 4000.0)
+        let _ = p.press(0.0, 4000.0)
+        s.draw(mut p)
+        let _ = p.release(4000.0)
+        assert p.selected == "web"
+    }
+}
+
+test "the keyboard stays on a container that moved and leaves one that is gone" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        let _ = p.click(mut s, Target.Container { index: 1 })
+        assert p.sent() == [["container-start", "web", "ba9876543210"]]
+        p.receive("", "", 0.0)
+        let moved = WEB.replace("0123456789ab", "x").replace("ba9876543210", "0123456789ab").replace("\"x\"", "\"ba9876543210\"")
+        p.receive(list([moved]), "", 0.0)
+        assert p.focus == (Target.Container { index: 0 })
+        p.tick(4000.0)
+        p.receive(list([WEB.replace("ba9876543210", "ffffffffffff")]), "", 4000.0)
+        let _ = p.sent()
+        s.draw(mut p)
+        p.tap(' ')
+        assert p.focus == .Nothing && p.sent().is_empty()
+    }
+}
+
+test "buttons act on the machine in view while the chosen one is not listed yet" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        p.selected = "new"
+        let _ = p.click(mut s, .Power)
+        assert p.sent() == [["stop", "web"]]
+    }
+}
+
+test "a machine that a command moved out of view scrolls back into view" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let many: Vec<str> = []
+        let service = "{\"name\":\"api\",\"id\":\"0123456789ab\",\"state\":\"exited\",\"ports\":\"\",\"cpu\":0,\"used\":0}"
+        let services = std.text.join(Vec.filled<str>(20, service), ",")
+        for i in 0..15 { many.push(LAB.replace("lab", "lab-$i").replace("[]", "[$services]")) }
+        let p = opened(many)
+        s.draw(mut p)
+        p.main_scroll = p.main_room
+        assert p.main_room > 200.0
+        let _ = p.click(mut s, .Power)
+        assert p.sent() == [["start", "lab-0"]]
+        p.receive("", "", 1.0)
+        many.push(many.remove(0)?)
+        p.receive(list(many), "", 2.0)
+        s.draw(mut p)
+        let at = p.spot(Target.Vial { index: 14 })
+        assert p.selected == "lab-0" && p.rack_scroll > 0.0
+        assert at.y >= p.rack.y - 0.1 && at.bottom() <= p.rack.bottom() + 0.1
+        assert at.y >= MAIN.y - 0.1 && at.bottom() <= MAIN.bottom() + 0.1
+    }
+}
+
+test "closing waits for the last command but not for a list" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        p.tick(4000.0)
+        assert p.sent() == [["snapshot"]] && p.is_waiting() && !p.must_finish()
+        let _ = p.click(mut s, .Power)
+        assert p.sent().is_empty() && p.must_finish()
+        p.send_queued()
+        assert p.sent() == [["stop", "web"]]
+        p.send_queued()
+        assert p.sent().is_empty() && !p.must_finish()
+        p.receive(list([WEB]), "", 1.0)
+        let _ = p.click(mut s, .Power)
+        assert p.must_finish()
+        p.receive("", "", 2.0)
+        assert p.sent().len() == 2 && p.is_waiting() && !p.must_finish()
+    }
+}
+
+test "errors stay until dismissed, except when the next list arrives after a failed one" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        let _ = p.click(mut s, Target.Container { index: 0 })
+        p.receive("", "no such container", 0.0)
+        p.receive(list([WEB]), "", 0.0)
+        assert p.error == "no such container"
+        p.tick(4000.0)
+        p.receive("", "Lima is\n  missing\n", 0.0)
+        assert p.error == "Lima is missing"
+        let _ = p.click(mut s, Target.Container { index: 0 })
+        p.receive("", "no such container", 0.0)
+        p.receive(list([WEB]), "", 0.0)
+        assert p.error == "no such container"
+        let _ = p.click(mut s, .Dismiss)
+        assert p.error.is_empty()
+        p.tick(4000.0)
+        p.receive("", "Lima is missing", 4001.0)
+        assert p.error == "Lima is missing" && p.profiles.len() == 1
+        p.tick(8001.0)
+        p.receive(list([WEB]), "", 8002.0)
+        assert p.error.is_empty()
+        p.tick(12002.0)
+        p.receive("[{\"name\":", "", 12003.0)
+        assert p.error.starts_with("Could not read")
+        p.tap(0xff1b)
+        assert p.error.is_empty()
+    }
+}
+
+test "the keyboard reaches every button and stays on its machine when the order changes" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        s.draw(mut p)
+        let reached: Vec<Target> = []
+        for _ in 0..9 {
+            p.tap(0xff09)
+            reached.push(p.focus)
+        }
+        assert reached == [Target.Vial { index: 0 }, Target.Vial { index: 1 }, Target.Container { index: 0 }, Target.Container { index: 1 }, .New, .Close, .Ssh, .Restart, .Power]
+        assert p.ring
+        p.tap(0xff09)
+        p.tap(0xff09)
+        assert p.focus == (Target.Vial { index: 1 })
+        p.receive("", "", 0.0)
+        p.tick(4000.0)
+        p.receive(list([LAB, WEB]), "", 4000.0)
+        assert p.focus == (Target.Vial { index: 0 }) && p.selected == "web"
+        s.draw(mut p)
+        p.tap(' ')
+        assert p.selected == "lab"
+        let _ = p.key(0xfe20, false, 4000.0)
+        assert p.focus == .Power
+    }
+}
+
+test "the wheel moves the list under the pointer, and the rest of the window after it" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let many: Vec<str> = [WEB]
+        for i in 0..15 { many.push(LAB.replace("lab", "lab-$i")) }
+        let p = opened(many)
+        p.point(mut s, Target.Vial { index: 0 })
+        assert p.over == .Rack && p.rack_room > 0.0
+        p.wheel(10000.0)
+        assert p.rack_scroll == p.rack_room && p.main_scroll == 0.0
+        s.draw(mut p)
+        p.wheel(10000.0)
+        assert p.main_scroll == p.main_room
+        p.set_visible(true, 0.0)
+        p.focus = .Close
+        for _ in 0..12 {
+            s.draw(mut p)
+            p.tap(0xff09)
+        }
+        p.rack_scroll = 0.0
+        p.main_scroll = 0.0
+        let _ = p.key(0xfe20, false, 0.0)
+        s.draw(mut p)
+        let shown = false
+        for spot in p.spots { if spot.target == p.focus && spot.at.y >= spot.clip.y - 0.1 && spot.at.bottom() <= spot.clip.bottom() + 0.1 { shown = true } }
+        assert shown
+    }
+}
+
+test "tooltips wait for the pointer to rest and leave with a click" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        p.point(mut s, Target.Container { index: 0 })
+        assert p.tip_text() == "stop api"
+        p.tick(599.0)
+        assert p.tip.is_none()
+        p.tick(600.0)
+        assert p.tip.is_some()
+        let _ = p.press(0.0, 700.0)
+        let _ = p.release(700.0)
+        s.draw(mut p)
+        p.receive("", "no such container", 800.0)
+        p.receive(list([WEB]), "", 900.0)
+        s.draw(mut p)
+        p.tick(2000.0)
+        assert p.tip_text() == "stop api" && p.tip.is_none()
+        p.point(mut s, .Ssh)
+        p.point(mut s, Target.Container { index: 0 })
+        p.tick(2600.0)
+        assert p.tip.is_some()
+    }
+}
+
+/// How many pixels differ between two frames of one size.
+priv fn differences(a: Canvas, b: Canvas) -> u64 {
+    assert a.px.len() == b.px.len()
+    let n: u64 = 0
+    for i in 0..a.px.len() { if a.px[i] != b.px[i] { n += 1 } }
+    n
+}
+
+test "a frame that redraws only what moved equals a full drawing" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let fresh = canvas()?
+        s.e.scale = 1.25
+        fresh.e.scale = 1.25
+        let p = opened([WEB, WEB.replace("web", "build"), LAB])
+        for _ in 0..40 { p.flow(50.0) }
+        p.receive("", "", 0.0)
+        p.tick(4000.0)
+        p.receive(list([WEB, LAB.replace("lab", "build"), LAB]), "", 4000.0)
+        p.error = "The bridge failed. This text needs more than one line to say what went wrong."
+        p.point(mut s, Target.Container { index: 0 })
+        p.tick(5000.0)
+        s.draw(mut p)
+        for _ in 0..5 {
+            p.flow(50.0)
+            assert !p.dirty && p.is_flowing()
+            s.draw(mut p)
+        }
+        assert s.damage.len() > 4
+        let q = p.clone()
+        q.dirty = true
+        fresh.draw(mut q)
+        assert differences(s.e.c, fresh.e.c) == 0
+        // A drained vial stops moving after one last full drawing.
+        let last = false
+        for _ in 0..200 {
+            p.flow(50.0)
+            if p.dirty { last = true }
+            s.draw(mut p)
+        }
+        assert last && p.vats[1].pool.is_still() && !p.vats[0].pool.is_still()
+    }
+}
+
+test "blood fills running vials to their memory use and leaves the window without motion when asked" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = Panel { still: true }
+        p.set_visible(true, 0.0)
+        p.receive(list([WEB, LAB]), "", 0.0)
+        assert !p.is_flowing()
+        assert std.f64.abs(p.vats[0].pool.level - 0.49) < 0.001 && p.vats[1].pool.level == 0.0
+        s.draw(mut p)
+        let red = [0u64, 0u64]
+        for i in 0..2 {
+            let r = p.vials[i].at
+            for y in 0..r.h.to_i64() {
+                let c = s.e.c.px[((r.y.to_i64() + y) * s.e.c.w + (r.cx() - 8.0).to_i64()).to_u64()]
+                if ((c >> 16u32) & 255u32) > 120u32 && (c & 255u32) < 90u32 && ((c >> 8u32) & 255u32) < 90u32 { red[i] += 1 }
+            }
+        }
+        assert red[0] > 20 && red[0] < 60 && red[1] == 0
+    }
+}
+
+test "guest text is shown and never read as markup" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB.replace("\"api\"", "\"<b>\\u0007 \\ud83e\\ude78 naïve</b>\"")])
+        s.draw(mut p)
+        assert p.profiles[0].containers[0].name.starts_with("<b>")
+    }
+}
+
+test "absurd values from a guest neither trap nor slow the panel" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let huge = "92233720368547759"
+        let long = "x${"é".repeat(60000)}"
+        let web = WEB.replace("4096", huge).replace(":7,", ":$huge,").replace("9000", huge).replace("\"api\"", "\"$long\"").replace("127.0.0.1:8080->80/tcp", long)
+        let p = opened([web])
+        p.point(mut s, Target.Container { index: 0 })
+        p.tick(p.clock() + 1000.0)
+        s.draw(mut p)
+        p.flow(50.0)
+        assert p.tip.is_some() && p.tip_text().len() < 1000
+        assert p.profiles[0].containers[0].name == "x${"é".repeat(199)}"
+        assert p.profiles[0].containers[0].id == "0123456789ab"
+    }
+}
+
+test "a field edits at the caret and stays within its limit" {
+    let f = Field.of("abc", 5)
+    f.left()
+    assert f.caret == 0 && !f.all
+    f.insert('x')
+    f.end()
+    f.insert('y')
+    f.insert('z')
+    assert f.text == "xabcy"
+    f.home()
+    f.delete()
+    f.right()
+    f.backspace()
+    assert f.text == "bcy" && f.caret == 0
+    f.point(99.0)
+    assert f.caret == 3
+    f.select_all()
+    f.insert(' ')
+    assert f.text == "bcy"
+    f.insert('q')
+    assert f.text == "q"
+    f.select_all()
+    f.backspace()
+    f.delete()
+    f.backspace()
+    assert f.text.is_empty()
+}
+
+test "numbers and ports read the way people write them" {
+    assert gib(8192) == "8" && gib(4300) == "4.2" && gib(0) == "0"
+    assert gib(18446744073709551615).len() > 10 && percent(92233720368547759, 4096) == 100
+    assert percent(0, 0) == 0 && percent(50, 200) == 25 && percent(300, 200) == 100
+    assert published("127.0.0.1:8080->80/tcp, 127.0.0.1:8443->443/tcp") == ":8080, :8443"
+    assert published("") == "—"
+    assert read_profiles("{}").is_none() && read_profiles("[]") is .Some(none) && none.is_empty()
+    for bad in ["", "-a", "Web", "a b", "a/b", "x".repeat(33)] { assert !is_profile_name(bad) }
+    for good in ["a", "0web", "my_box-2", "x".repeat(32)] { assert is_profile_name(good) }
+}
+
+test "commands reach the vial program as plain arguments, and failures explain themselves" {
+    provide { std.sys.Host } {
+        let e = Errands { vial: "/bin/echo", path: "" }
+        assert e.run(["stop", "web; true"]).out == "_panel stop web; true\n"
+        let broken = Errands { vial: "/bin/false", path: "" }
+        assert broken.run(["snapshot"]).err == "Vial command failed."
+        let missing = Errands { vial: "/nonexistent/vial", path: "" }
+        assert missing.run(["snapshot"]).err.starts_with("Could not run /nonexistent/vial")
+        assert e.run(["ssh", "--help"]).err == "Invalid profile name."
+        assert e.run(["ssh", "web"]).err == "No terminal found. Run vial ssh web."
+        assert tail("é".repeat(400)).len() == 500 && tail("  ") == "Vial command failed."
+    }
+}

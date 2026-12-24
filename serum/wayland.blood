@@ -1,0 +1,951 @@
+/// The panel's window, pointer and keyboard, spoken to the compositor over the Wayland socket.
+/// The window has one size, so compositors that tile leave it floating.
+namespace serum
+
+pub const APP_ID: str = "dev.mattmartinez.Vial"
+
+priv const DISPLAY: u32 = 1
+priv const REGISTRY: u32 = 2
+
+priv const DISPLAY_SYNC: u32 = 0
+priv const DISPLAY_GET_REGISTRY: u32 = 1
+priv const REGISTRY_BIND: u32 = 0
+priv const COMPOSITOR_CREATE_SURFACE: u32 = 0
+priv const SHM_CREATE_POOL: u32 = 0
+priv const POOL_CREATE_BUFFER: u32 = 0
+priv const POOL_DESTROY: u32 = 1
+priv const BUFFER_DESTROY: u32 = 0
+priv const SURFACE_DESTROY: u32 = 0
+priv const SURFACE_ATTACH: u32 = 1
+priv const SURFACE_FRAME: u32 = 3
+priv const SURFACE_COMMIT: u32 = 6
+priv const SURFACE_DAMAGE_BUFFER: u32 = 9
+priv const SEAT_GET_POINTER: u32 = 0
+priv const SEAT_GET_KEYBOARD: u32 = 1
+priv const POINTER_RELEASE: u32 = 1
+priv const KEYBOARD_RELEASE: u32 = 0
+priv const WM_GET_XDG_SURFACE: u32 = 2
+priv const WM_PONG: u32 = 3
+priv const XDG_SURFACE_DESTROY: u32 = 0
+priv const XDG_SURFACE_GET_TOPLEVEL: u32 = 1
+priv const XDG_SURFACE_ACK_CONFIGURE: u32 = 4
+priv const TOPLEVEL_DESTROY: u32 = 0
+priv const TOPLEVEL_SET_TITLE: u32 = 2
+priv const TOPLEVEL_SET_APP_ID: u32 = 3
+priv const TOPLEVEL_MOVE: u32 = 5
+priv const TOPLEVEL_SET_MAX_SIZE: u32 = 7
+priv const TOPLEVEL_SET_MIN_SIZE: u32 = 8
+priv const VIEWPORTER_GET_VIEWPORT: u32 = 1
+priv const VIEWPORT_DESTROY: u32 = 0
+priv const VIEWPORT_SET_DESTINATION: u32 = 2
+priv const FRACTIONAL_GET_SCALE: u32 = 1
+priv const FRACTIONAL_SCALE_DESTROY: u32 = 0
+priv const SHAPES_GET_POINTER: u32 = 1
+priv const SHAPE_DEVICE_DESTROY: u32 = 0
+priv const SHAPE_DEVICE_SET_SHAPE: u32 = 1
+
+priv const SHM_ARGB8888: u32 = 0
+priv const KEYMAP_XKB_V1: u32 = 1
+priv const TOPLEVEL_ACTIVATED: u32 = 4
+priv const SEAT_POINTER: u32 = 1
+priv const SEAT_KEYBOARD: u32 = 2
+priv const AXIS_SOURCE_WHEEL: u32 = 0
+/// Compositors report 15 pixels for a step of the wheel, which is half a row.
+priv const WHEEL_SPEED: f64 = 4.0
+priv const BUTTON_LEFT: u32 = 0x110
+
+priv const PROT_READ: i32 = 1
+priv const PROT_WRITE: i32 = 2
+priv const MAP_SHARED: i32 = 1
+priv const MAP_PRIVATE: i32 = 2
+priv const MFD_CLOEXEC: u32 = 1
+
+priv const BUFFERS: u64 = 3
+priv const MAX_FDS: u64 = 28
+priv const FDS_CMSG_CAP: u64 = 256
+priv const HANDSHAKE_MS: u64 = 5000
+/// Linux defines 767 key codes.
+priv const MAX_KEY: u32 = 1024
+priv const MAX_KEYMAP_BYTES: u64 = 16777216
+/// Repeats per second. A faster keyboard would keep the panel busy.
+priv const MAX_REPEAT_RATE: i32 = 1000
+priv const MAX_SCALE: f64 = 8.0
+priv const SEEK_END: i32 = 2
+
+/// What the compositor told the panel. Positions are CSS pixels.
+@derive(Copy, Eq)
+pub enum WinEvent {
+    /// The connection is gone.
+    Lost
+    /// The window may be drawn.
+    Ready
+    Closed
+    Moved { x: f64, y: f64 }
+    Pressed { x: f64 }
+    Released
+    Left
+    Scrolled { by: f64 }
+    Key { sym: u32, ctrl: bool }
+    Text { cp: u32 }
+    /// The last frame is on screen.
+    Shown
+    Scaled { scale: f64 }
+}
+
+@derive(Copy, Eq)
+pub enum Cursor { Arrow, Hand, Caret }
+
+pub shareable extern service WayOs {
+    fn mmap(addr: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(addr: std.ffi.MutPtr<u8>, len: u64) -> i32 = "munmap"
+    fn memfd_create(name: std.ffi.CStr, flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn copy_pixels(to: std.ffi.MutPtr<u8>, @ptr from: [u32], len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_in(to: std.ffi.MutPtr<u8>, @ptr from: [u8], len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+    fn copy_out(@ptr mut to: [u8], from: std.ffi.MutPtr<u8>, len: u64) -> std.ffi.MutPtr<u8> = "memcpy"
+}
+
+/// What a live object ID stands for, so its events reach the right place.
+@derive(Copy, Eq)
+priv enum Obj {
+    /// Sends nothing the panel acts on.
+    Quiet
+    Sync
+    Seat
+    Pointer
+    Keyboard
+    /// Released, but keymap file descriptors may still be on their way.
+    OldKeyboard
+    WmBase
+    Buffer { slot: u64 }
+    Frame
+    FractionalScale
+    XdgSurface
+    Toplevel
+}
+
+@derive(Copy)
+priv struct OutFd {
+    fd: i32
+    /// Offset in the outgoing bytes of the message that carries it.
+    at: u64
+}
+
+/// IDs of the bound globals. 0 means the compositor lacks one.
+@derive(Copy)
+priv struct Globals {
+    compositor: u32 = 0
+    shm: u32 = 0
+    seat: u32 = 0
+    seat_version: u32 = 0
+    wm: u32 = 0
+    viewporter: u32 = 0
+    fractional: u32 = 0
+    shapes: u32 = 0
+}
+
+@derive(Copy)
+priv struct ShmBuffer {
+    id: u32
+    map: std.ffi.MutPtr<u8>
+    size: u64
+    busy: bool
+}
+
+priv struct Surface {
+    id: u32
+    viewport: u32
+    fractional: u32
+    frame: u32
+    buffers: Vec<ShmBuffer>
+    pw: i32
+    ph: i32
+    scale: u32
+    configured: bool
+}
+
+priv fn Surface.closed() -> Surface {
+    Surface { id: 0, viewport: 0, fractional: 0, frame: 0, buffers: [], pw: 0, ph: 0, scale: 0, configured: false }
+}
+
+/// One key held down. It fires again at `at` milliseconds.
+@derive(Copy)
+priv struct Repeat {
+    code: u32
+    at: f64
+}
+
+/// A live connection to the compositor.
+pub linear struct Wayland {
+    sock: std.os.Fd
+    io_buf: std.ffi.MutPtr<u8>
+    cmsg_buf: std.ffi.MutPtr<u8>
+    iov_buf: std.ffi.MutPtr<u8>
+    rx: std.bytes.Bytes
+    rx_fds: Vec<i32>
+    tx: Vec<u8>
+    tx_fds: Vec<OutFd>
+    next_id: u32
+    free_ids: Vec<u32>
+    objects: Map<u32, Obj>
+    globals: Globals
+    synced: bool
+    surface: Surface
+    xdg: u32
+    toplevel: u32
+    focused: bool
+    pointer: u32
+    keyboard: u32
+    shape_device: u32
+    hover: bool
+    scroll: f64
+    is_wheel: bool
+    x: f64
+    y: f64
+    enter_serial: u32
+    press_serial: u32
+    cursor: Cursor
+    keymap: Option<XkbKeymap>
+    mods: u32
+    layout: u32
+    repeat: Option<Repeat>
+    repeat_rate: i32
+    repeat_delay: i32
+    now: f64
+    events: Vec<WinEvent>
+    closed: bool
+}
+
+/// The same 32 bits, unsigned.
+priv fn bits(v: i32) -> u32 { (v.to_i64() & 0xffffffff).to_u32() }
+
+/// The same 32 bits, signed.
+priv fn signed(v: u32) -> i32 { if v >= 0x80000000 { (v.to_i64() - 0x100000000).to_i32() } else { v.to_i64().to_i32() } }
+
+/// Connects to the compositor the environment names. The handshake waits for its globals and input devices.
+pub fn Wayland.open() -> Option<Wayland> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    let display = std.sys.Env.var_non_empty("WAYLAND_DISPLAY") ?? "wayland-0"
+    Wayland.connect(dir, display)
+}
+
+priv fn Wayland.connect(runtime_dir: str, display: str) -> Option<Wayland> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let path = if display.starts_with("/") { display.clone() } else { std.path.join(runtime_dir, display) }
+    log("Wayland connects to $path")
+    let conn = try std.sys.Unix.connect(path)
+    match move conn {
+        .Ok(sock) => Wayland.connect_fd(move sock),
+        .Err(err) => {
+            log("no Wayland display at $path: ${err.kind.message()}")
+            .None
+        },
+    }
+}
+
+/// Runs the handshake on a connected socket.
+pub fn Wayland.connect_fd(move sock: std.os.Fd) -> Option<Wayland> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let io_buf = WireOs.malloc(IO_BUF_CAP)
+    let cmsg_buf = WireOs.malloc(FDS_CMSG_CAP)
+    let iov_buf = WireOs.malloc(16)
+    if io_buf.is_null() || cmsg_buf.is_null() || iov_buf.is_null() {
+        WireOs.free(io_buf)
+        WireOs.free(cmsg_buf)
+        WireOs.free(iov_buf)
+        std.sys.Net.close(move sock) ?? ()
+        log("cannot allocate Wayland socket buffers")
+        return .None
+    }
+    let w = Wayland {
+        sock: move sock,
+        io_buf,
+        cmsg_buf,
+        iov_buf,
+        rx: std.bytes.Bytes.new(),
+        rx_fds: [],
+        tx: [],
+        tx_fds: [],
+        next_id: 3,
+        free_ids: [],
+        objects: Map.new<u32, Obj>(),
+        globals: Globals {},
+        synced: false,
+        surface: Surface.closed(),
+        xdg: 0,
+        toplevel: 0,
+        focused: false,
+        pointer: 0,
+        keyboard: 0,
+        shape_device: 0,
+        hover: false,
+        scroll: 0.0,
+        is_wheel: false,
+        x: 0.0,
+        y: 0.0,
+        enter_serial: 0,
+        press_serial: 0,
+        cursor: .Arrow,
+        keymap: .None,
+        mods: 0,
+        layout: 0,
+        repeat: .None,
+        repeat_rate: 25,
+        repeat_delay: 400,
+        now: now_ms(),
+        events: [],
+        closed: false,
+    }
+    w.request(DISPLAY, DISPLAY_GET_REGISTRY, [REGISTRY])
+    let g = if w.roundtrip() { w.globals } else { Globals {} }
+    if g.compositor == 0 || g.shm == 0 || g.wm == 0 || g.seat == 0 {
+        log("the compositor lacks a basic Wayland interface")
+        w.close()
+        return .None
+    }
+    if !w.roundtrip() {
+        log("the compositor did not finish the Wayland handshake")
+        w.close()
+        return .None
+    }
+    log("Wayland connected, pointer ${w.pointer != 0}, keyboard ${w.keyboard != 0}")
+    .Some(move w)
+}
+
+pub fn Wayland.fd(w: Wayland) -> i32 { w.sock.borrow().raw_fd() }
+pub fn Wayland.is_open(w: Wayland) -> bool { !w.closed }
+
+pub fn Wayland.has_window(w: Wayland) -> bool { w.toplevel != 0 }
+pub fn Wayland.is_focused(w: Wayland) -> bool { w.focused }
+
+/// True while the socket is full. Poll it for writing, then call `pump`.
+pub fn Wayland.has_pending_writes(w: Wayland) -> bool { !w.closed && !w.tx.is_empty() }
+
+/// Milliseconds until a held key fires again.
+pub fn Wayland.next_repeat_ms(w: Wayland, now_ms: f64) -> Option<f64> {
+    if w.repeat is .Some(r) { .Some(std.f64.max(0.0, r.at - now_ms)) } else { .None }
+}
+
+pub fn Wayland.close(move w: Wayland) needs { std.sys.Net, std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    w.win_close()
+    let Wayland { sock, io_buf, cmsg_buf, iov_buf, rx_fds, tx_fds, .. } = move w
+    for fd in rx_fds { let _ = WireOs.close_fd(fd) }
+    for f in tx_fds { let _ = WireOs.close_fd(f.fd) }
+    WireOs.free(io_buf)
+    WireOs.free(cmsg_buf)
+    WireOs.free(iov_buf)
+    std.sys.Net.close(move sock) ?? ()
+}
+
+/// Reads what the compositor sent, repeats a held key, and sends what is queued. Call it after every poll, and whenever
+/// `next_repeat_ms` runs out.
+pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<WinEvent> needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    w.now = now_ms
+    w.receive()
+    w.repeat_due()
+    w.flush()
+    std.mem.take(mut w.events)
+}
+
+/// Ends the connection. The panel hears about it once.
+priv fn Wayland.lose(mut w: Wayland, why: str) needs { std.sys.Stdio } {
+    if w.closed { return }
+    log("Wayland connection lost: $why")
+    w.closed = true
+    w.repeat = .None
+    w.events.push(.Lost)
+}
+
+/// The compositor keeps a table of object IDs, so a freed one goes back into use.
+priv fn Wayland.new_id(mut w: Wayland, what: Obj) -> u32 {
+    let id = w.free_ids.pop() ?? 0
+    if id == 0 {
+        id = w.next_id
+        w.next_id += 1
+    }
+    w.objects.insert(id, what)
+    id
+}
+
+/// Sends a destructor. The ID stays reserved until the compositor confirms.
+priv fn Wayland.destroy(mut w: Wayland, id: u32, opcode: u32) {
+    if id == 0 { return }
+    w.request(id, opcode, [])
+    w.objects.insert(id, .Quiet)
+}
+
+priv fn Wayland.request(mut w: Wayland, id: u32, opcode: u32, args: [u32]) {
+    if w.closed { return }
+    w.tx.push_u32_le(id)
+    w.tx.push_u32_le(((8 + args.len().to_u32() * 4) << 16) | opcode)
+    for a in args { w.tx.push_u32_le(a) }
+}
+
+priv fn Wayland.queue(mut w: Wayland, move m: WlMsg) {
+    if w.closed { return }
+    w.tx.push_bytes(m.finish())
+}
+
+/// Queues a request that hands over `fd`. The connection closes the descriptor once it is sent.
+priv fn Wayland.request_fd(mut w: Wayland, id: u32, opcode: u32, args: [u32], fd: i32) needs { WireOs } {
+    if w.closed {
+        let _ = WireOs.close_fd(fd)
+        return
+    }
+    w.tx_fds.push(OutFd { fd, at: w.tx.len() })
+    w.request(id, opcode, args)
+}
+
+/// Sends as much as the socket takes. A descriptor travels with or before the message that names it.
+priv fn Wayland.flush(mut w: Wayland) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    while !w.closed && !w.tx.is_empty() {
+        let n = std.num.min(w.tx.len(), IO_BUF_CAP)
+        let count: u64 = 0
+        for f in w.tx_fds {
+            if f.at >= n { break }
+            if count == MAX_FDS {
+                n = f.at
+                break
+            }
+            wl_put_u32_ptr(w.cmsg_buf, 16 + count * 4, bits(f.fd))
+            count += 1
+        }
+        let _ = WayOs.copy_in(w.io_buf, w.tx, n)
+        wl_put_u64_ptr(w.iov_buf, 0, w.io_buf.raw())
+        wl_put_u64_ptr(w.iov_buf, 8, n)
+        wl_put_u64_ptr(w.cmsg_buf, 0, 16 + count * 4)
+        wl_put_u32_ptr(w.cmsg_buf, 8, bits(SOL_SOCKET))
+        wl_put_u32_ptr(w.cmsg_buf, 12, bits(SCM_RIGHTS))
+        let hdr = MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: w.iov_buf.raw(),
+            iovlen: 1,
+            control: if count > 0 { w.cmsg_buf.raw() } else { 0 },
+            controllen: if count > 0 { 16 + (count * 4 + 7) / 8 * 8 } else { 0 },
+            flags: 0,
+            _pad1: 0,
+        }
+        let res = try WireOs.sendmsg(w.fd(), hdr, MSG_NOSIGNAL | MSG_DONTWAIT)
+        match res {
+            .Ok(sent) => w.sent(sent.to_u64(), count),
+            .Err(err) if err.code == std.os.EINTR => (),
+            .Err(err) if err.code == std.os.EAGAIN => return,
+            .Err(err) => {
+                // The compositor's reason may still wait to be read.
+                w.receive()
+                w.lose("cannot send, error ${err.code}")
+            },
+        }
+    }
+}
+
+priv fn Wayland.sent(mut w: Wayland, bytes: u64, fds: u64) needs { WireOs } {
+    w.tx.consume(bytes)
+    let rest: Vec<OutFd> = []
+    for i in 0..w.tx_fds.len() {
+        let f = w.tx_fds[i]
+        if i < fds { let _ = WireOs.close_fd(f.fd) } else { rest.push(OutFd { fd: f.fd, at: f.at - bytes }) }
+    }
+    w.tx_fds = move rest
+}
+
+/// Reads and handles everything the socket holds.
+priv fn Wayland.receive(mut w: Wayland) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    while !w.closed {
+        wl_put_u64_ptr(w.iov_buf, 0, w.io_buf.raw())
+        wl_put_u64_ptr(w.iov_buf, 8, IO_BUF_CAP)
+        let hdr = MsgHdr {
+            name: 0,
+            namelen: 0,
+            _pad0: 0,
+            iov: w.iov_buf.raw(),
+            iovlen: 1,
+            control: w.cmsg_buf.raw(),
+            controllen: FDS_CMSG_CAP,
+            flags: 0,
+            _pad1: 0,
+        }
+        let res = try WireOs.recvmsg(w.fd(), mut hdr, MSG_CMSG_CLOEXEC | MSG_DONTWAIT)
+        match res {
+            .Ok(n) if n > 0 => {
+                let had = w.rx.len()
+                let got = n.to_u64()
+                w.rx.resize(had + got, 0u8)
+                let _ = WayOs.copy_out(mut w.rx.slice_mut(had, had + got), w.io_buf, got)
+                w.collect_fds(hdr.controllen)
+                w.dispatch()
+            },
+            .Ok(_) => w.lose("the compositor closed it"),
+            .Err(err) if err.code == std.os.EINTR => (),
+            .Err(err) if err.code == std.os.EAGAIN => return,
+            .Err(err) => w.lose("cannot read, error ${err.code}"),
+        }
+    }
+}
+
+priv fn Wayland.collect_fds(mut w: Wayland, len: u64) needs { std.Unsafe } {
+    let off: u64 = 0
+    while off + 16 <= len {
+        let clen = wl_get_u64_ptr(w.cmsg_buf, off)
+        if clen < 16 || off + clen > len { return }
+        let level = signed(wl_get_u32_ptr(w.cmsg_buf, off + 8))
+        let kind = signed(wl_get_u32_ptr(w.cmsg_buf, off + 12))
+        if level == SOL_SOCKET && kind == SCM_RIGHTS {
+            let pos = off + 16
+            while pos + 4 <= off + clen {
+                w.rx_fds.push(signed(wl_get_u32_ptr(w.cmsg_buf, pos)))
+                pos += 4
+            }
+        }
+        off += (clen + 7) / 8 * 8
+    }
+}
+
+priv fn Wayland.dispatch(mut w: Wayland) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let rx = std.mem.replace(mut w.rx, std.bytes.Bytes.new())
+    let at: u64 = 0
+    while at + 8 <= rx.len() && !w.closed {
+        let word = wl_u32(rx, at + 4)
+        let size = (word >> 16).to_u64()
+        if size < 8 || size % 4 != 0 {
+            w.lose("malformed message of $size bytes")
+            break
+        }
+        if at + size > rx.len() { break }
+        w.handle(wl_u32(rx, at), word & 0xffff, rx.view_range(at + 8, at + size))
+        at += size
+    }
+    rx.consume(at)
+    w.rx = move rx
+}
+
+/// Waits for the compositor to answer everything sent so far.
+priv fn Wayland.roundtrip(mut w: Wayland) -> bool needs { std.sys.Poll, std.sys.Clock, std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let id = w.new_id(.Sync)
+    w.synced = false
+    w.request(DISPLAY, DISPLAY_SYNC, [id])
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(poller) = move opened else { return false }
+    let deadline = std.sys.Clock.now() + HANDSHAKE_MS * 1000000
+    let ready: Vec<std.sys.PollEvent> = []
+    if (try std.sys.Poll.register(mut poller, w.fd(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_ok() {
+        loop {
+            w.flush()
+            w.receive()
+            let now = std.sys.Clock.now()
+            if w.synced || w.closed || now >= deadline { break }
+            ready.clear()
+            if (try std.sys.Poll.wait(mut poller, mut ready, .Some(deadline - now))).is_err() { break }
+        }
+    }
+    std.sys.Poll.close(mut poller) ?? ()
+    w.flush()
+    w.synced && !w.closed
+}
+
+priv fn arg(data: [u8], index: u64) -> u32 { if index * 4 + 4 <= data.len() { wl_u32(data, index * 4) } else { 0 } }
+
+priv fn Wayland.handle(mut w: Wayland, id: u32, opcode: u32, data: [u8]) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if id == DISPLAY {
+        w.on_display(opcode, data)
+        return
+    }
+    if id == REGISTRY {
+        if opcode == 0 { w.on_global(data) }
+        return
+    }
+    let .Some(what) = w.objects.get_cloned(id) else { return }
+    match what {
+        .Quiet => (),
+        .Sync => w.synced = true,
+        .Seat => { if opcode == 0 { w.on_capabilities(arg(data, 0)) } },
+        .Pointer => w.on_pointer(opcode, data),
+        .Keyboard => w.on_keyboard(opcode, data),
+        .OldKeyboard => { if opcode == 0 { w.drop_fd() } },
+        .WmBase => { if opcode == 0 { w.request(id, WM_PONG, [arg(data, 0)]) } },
+        .Buffer { slot } => { if opcode == 0 && slot < w.surface.buffers.len() { w.surface.buffers[slot].busy = false } },
+        .Frame => {
+            if w.surface.frame == id { w.surface.frame = 0 }
+            w.objects.insert(id, .Quiet)
+            w.events.push(.Shown)
+        },
+        .FractionalScale => {
+            let scale = arg(data, 0)
+            if opcode == 0 && w.surface.scale != scale {
+                w.surface.scale = scale
+                w.events.push(.Scaled { scale: std.f64.min(std.f64.max(scale.to_f64() / 120.0, 0.5), MAX_SCALE) })
+            }
+        },
+        .XdgSurface => {
+            if opcode == 0 {
+                w.request(id, XDG_SURFACE_ACK_CONFIGURE, [arg(data, 0)])
+                w.surface.configured = true
+                w.events.push(.Ready)
+            }
+        },
+        .Toplevel => {
+            if opcode == 0 { w.on_toplevel_configure(data) } else if opcode == 1 { w.events.push(.Closed) }
+        },
+    }
+}
+
+priv fn Wayland.on_display(mut w: Wayland, opcode: u32, data: [u8]) needs { std.sys.Stdio } {
+    if opcode == 0 {
+        let at: u64 = 8
+        let why = wl_str(data, mut at) ?? ""
+        w.lose("protocol error ${arg(data, 1)} on object ${arg(data, 0)}, $why")
+    } else if opcode == 1 {
+        let id = arg(data, 0)
+        if w.objects.remove(id).is_some() { w.free_ids.push(id) }
+    }
+}
+
+priv fn Wayland.on_global(mut w: Wayland, data: [u8]) {
+    let name = arg(data, 0)
+    let at: u64 = 4
+    let .Some(iface) = wl_str(data, mut at) else { return }
+    if at + 4 > data.len() { return }
+    let version = wl_u32(data, at)
+    match iface {
+        "wl_compositor" => { if w.globals.compositor == 0 { w.globals.compositor = w.bind(name, iface, version, 4, .Quiet) } },
+        "wl_shm" => { if w.globals.shm == 0 { w.globals.shm = w.bind(name, iface, version, 1, .Quiet) } },
+        "wl_seat" => {
+            if w.globals.seat == 0 {
+                w.globals.seat = w.bind(name, iface, version, 7, .Seat)
+                w.globals.seat_version = std.num.min(version, 7)
+            }
+        },
+        "xdg_wm_base" => { if w.globals.wm == 0 { w.globals.wm = w.bind(name, iface, version, 5, .WmBase) } },
+        "wp_viewporter" => { if w.globals.viewporter == 0 { w.globals.viewporter = w.bind(name, iface, version, 1, .Quiet) } },
+        "wp_fractional_scale_manager_v1" => { if w.globals.fractional == 0 { w.globals.fractional = w.bind(name, iface, version, 1, .Quiet) } },
+        "wp_cursor_shape_manager_v1" => { if w.globals.shapes == 0 { w.globals.shapes = w.bind(name, iface, version, 1, .Quiet) } },
+        _ => (),
+    }
+}
+
+priv fn Wayland.bind(mut w: Wayland, name: u32, iface: str, offered: u32, newest: u32, what: Obj) -> u32 {
+    let id = w.new_id(what)
+    let m = WlMsg.new(REGISTRY, REGISTRY_BIND.to_u16())
+    m.put_u32(name)
+    m.put_str(iface)
+    m.put_u32(std.num.min(offered, newest))
+    m.put_u32(id)
+    w.queue(move m)
+    id
+}
+
+priv fn Wayland.surface_open(mut w: Wayland) -> u32 {
+    let s = Surface.closed()
+    s.id = w.new_id(.Quiet)
+    w.request(w.globals.compositor, COMPOSITOR_CREATE_SURFACE, [s.id])
+    if w.globals.viewporter != 0 && w.globals.fractional != 0 {
+        s.viewport = w.new_id(.Quiet)
+        w.request(w.globals.viewporter, VIEWPORTER_GET_VIEWPORT, [s.viewport, s.id])
+        s.fractional = w.new_id(.FractionalScale)
+        w.request(w.globals.fractional, FRACTIONAL_GET_SCALE, [s.fractional, s.id])
+    }
+    let id = s.id
+    w.surface = move s
+    id
+}
+
+priv fn Wayland.surface_drop(mut w: Wayland) needs { WayOs } {
+    w.buffers_drop()
+    let s = std.mem.replace(mut w.surface, Surface.closed())
+    // The compositor frees a waiting frame callback along with its surface.
+    if s.frame != 0 { w.objects.insert(s.frame, .Quiet) }
+    w.destroy(s.fractional, FRACTIONAL_SCALE_DESTROY)
+    w.destroy(s.viewport, VIEWPORT_DESTROY)
+    w.destroy(s.id, SURFACE_DESTROY)
+    w.hover = false
+}
+
+priv fn Wayland.buffers_drop(mut w: Wayland) needs { WayOs } {
+    let old = std.mem.take(mut w.surface.buffers)
+    for b in old {
+        w.destroy(b.id, BUFFER_DESTROY)
+        let _ = WayOs.munmap(b.map, b.size)
+    }
+}
+
+/// Finds a buffer the compositor has let go of, or makes one while there is room.
+priv fn Wayland.free_buffer(mut w: Wayland) -> Option<u64> needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    let count = w.surface.buffers.len()
+    for slot in 0..count { if !w.surface.buffers[slot].busy { return .Some(slot) } }
+    if count == BUFFERS { return .None }
+    let made = try w.make_buffer(count)
+    match made {
+        .Ok(b) => {
+            w.surface.buffers.push(b)
+            .Some(count)
+        },
+        .Err(err) => {
+            log("cannot allocate a ${w.surface.pw}x${w.surface.ph} buffer, error ${err.code}")
+            .None
+        },
+    }
+}
+
+priv fn Wayland.make_buffer(mut w: Wayland, slot: u64) -> ShmBuffer needs { WireOs, WayOs, std.Unsafe } fails { std.os.Errno } {
+    let pw = bits(w.surface.pw)
+    let ph = bits(w.surface.ph)
+    let size = pw.to_u64() * ph.to_u64() * 4
+    let fd = WayOs.memfd_create(c"vial-shm", MFD_CLOEXEC)?
+    let mapped = try {
+        let _ = WayOs.ftruncate(fd, size.to_i64())?
+        WayOs.mmap(0, size, PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0)?
+    }
+    if mapped.is_err() { let _ = WireOs.close_fd(fd) }
+    let map = std.ffi.MutPtr.from_raw<u8>(mapped?.to_u64())
+    let pool = w.new_id(.Quiet)
+    w.request_fd(w.globals.shm, SHM_CREATE_POOL, [pool, size.to_u32()], fd)
+    let id = w.new_id(.Buffer { slot })
+    w.request(pool, POOL_CREATE_BUFFER, [id, 0, pw, ph, pw * 4, SHM_ARGB8888])
+    w.destroy(pool, POOL_DESTROY)
+    ShmBuffer { id, map, size, busy: false }
+}
+
+/// Whether the last frame still waits to be shown. A window out of sight waits until it comes back.
+pub fn Wayland.is_waiting(w: Wayland) -> bool { w.surface.frame != 0 }
+
+/// Shows premultiplied ARGB pixels, `pw` by `ph` in the buffer and `lw` by `lh` on the desktop. `damage` lists what
+/// changed since the last frame. Returns false when the window is not ready or every buffer is in use.
+pub fn Wayland.present(mut w: Wayland, px: [u32], pw: i32, ph: i32, lw: i32, lh: i32, damage: [Clip]) -> bool needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if w.closed || !w.surface.configured || pw <= 0 || ph <= 0 { return false }
+    let count = pw.to_u64() * ph.to_u64()
+    if count > px.len() || count > 0x1fffffff { return false }
+    if w.surface.pw != pw || w.surface.ph != ph {
+        w.buffers_drop()
+        w.surface.pw = pw
+        w.surface.ph = ph
+    }
+    let .Some(slot) = w.free_buffer() else { return false }
+    let buffer = w.surface.buffers[slot]
+    let _ = WayOs.copy_pixels(buffer.map, px, buffer.size)
+    let id = w.surface.id
+    let viewport = w.surface.viewport
+    if viewport != 0 { w.request(viewport, VIEWPORT_SET_DESTINATION, [bits(lw), bits(lh)]) }
+    w.request(id, SURFACE_ATTACH, [buffer.id, 0, 0])
+    for d in damage {
+        if d.x1 > d.x0 && d.y1 > d.y0 { w.request(id, SURFACE_DAMAGE_BUFFER, [d.x0.to_u32(), d.y0.to_u32(), (d.x1 - d.x0).to_u32(), (d.y1 - d.y0).to_u32()]) }
+    }
+    if w.surface.frame == 0 {
+        let frame = w.new_id(.Frame)
+        w.surface.frame = frame
+        w.request(id, SURFACE_FRAME, [frame])
+    }
+    w.surface.buffers[slot].busy = true
+    w.request(id, SURFACE_COMMIT, [])
+    w.flush()
+    true
+}
+
+pub fn Wayland.win_open(mut w: Wayland, width: i32, height: i32) -> bool needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if w.closed { return false }
+    if w.toplevel != 0 { return true }
+    let surface = w.surface_open()
+    w.focused = false
+    w.xdg = w.new_id(.XdgSurface)
+    w.request(w.globals.wm, WM_GET_XDG_SURFACE, [w.xdg, surface])
+    w.toplevel = w.new_id(.Toplevel)
+    w.request(w.xdg, XDG_SURFACE_GET_TOPLEVEL, [w.toplevel])
+    let title = WlMsg.new(w.toplevel, TOPLEVEL_SET_TITLE.to_u16())
+    title.put_str("Vial")
+    w.queue(move title)
+    let app_id = WlMsg.new(w.toplevel, TOPLEVEL_SET_APP_ID.to_u16())
+    app_id.put_str(APP_ID)
+    w.queue(move app_id)
+    w.request(w.toplevel, TOPLEVEL_SET_MIN_SIZE, [bits(width), bits(height)])
+    w.request(w.toplevel, TOPLEVEL_SET_MAX_SIZE, [bits(width), bits(height)])
+    w.request(surface, SURFACE_COMMIT, [])
+    w.flush()
+    !w.closed
+}
+
+pub fn Wayland.win_close(mut w: Wayland) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if w.toplevel == 0 { return }
+    w.destroy(w.toplevel, TOPLEVEL_DESTROY)
+    w.destroy(w.xdg, XDG_SURFACE_DESTROY)
+    w.toplevel = 0
+    w.xdg = 0
+    w.surface_drop()
+    w.flush()
+}
+
+pub fn Wayland.win_move(mut w: Wayland) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if w.toplevel == 0 { return }
+    w.request(w.toplevel, TOPLEVEL_MOVE, [w.globals.seat, w.press_serial])
+    w.flush()
+}
+
+priv fn Wayland.on_toplevel_configure(mut w: Wayland, data: [u8]) {
+    w.focused = false
+    let states = std.num.min(arg(data, 2).to_u64(), data.len()) / 4
+    for i in 0..states { if arg(data, 3 + i) == TOPLEVEL_ACTIVATED { w.focused = true } }
+}
+
+/// A device that disconnects leaves a dead object. Drop it, so its return gets a live one.
+priv fn Wayland.on_capabilities(mut w: Wayland, caps: u32) {
+    let seat = w.globals.seat
+    let can_release = w.globals.seat_version >= 3
+    if (caps & SEAT_POINTER) == 0 && w.pointer != 0 {
+        w.destroy(w.shape_device, SHAPE_DEVICE_DESTROY)
+        w.shape_device = 0
+        if can_release { w.destroy(w.pointer, POINTER_RELEASE) } else { w.objects.insert(w.pointer, .Quiet) }
+        w.pointer = 0
+    }
+    if (caps & SEAT_KEYBOARD) == 0 && w.keyboard != 0 {
+        w.repeat = .None
+        if can_release { w.request(w.keyboard, KEYBOARD_RELEASE, []) }
+        w.objects.insert(w.keyboard, .OldKeyboard)
+        w.keyboard = 0
+    }
+    if (caps & SEAT_POINTER) != 0 && w.pointer == 0 {
+        w.pointer = w.new_id(.Pointer)
+        w.request(seat, SEAT_GET_POINTER, [w.pointer])
+        if w.globals.shapes != 0 {
+            w.shape_device = w.new_id(.Quiet)
+            w.request(w.globals.shapes, SHAPES_GET_POINTER, [w.shape_device, w.pointer])
+        }
+    }
+    if (caps & SEAT_KEYBOARD) != 0 && w.keyboard == 0 {
+        w.keyboard = w.new_id(.Keyboard)
+        w.request(seat, SEAT_GET_KEYBOARD, [w.keyboard])
+    }
+}
+
+pub fn Wayland.set_cursor(mut w: Wayland, kind: Cursor) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    if w.cursor == kind { return }
+    w.cursor = kind
+    w.apply_cursor()
+    w.flush()
+}
+
+priv fn Wayland.apply_cursor(mut w: Wayland) {
+    if w.shape_device == 0 { return }
+    let shape: u32 = match w.cursor { .Arrow => 1, .Hand => 4, .Caret => 9 }
+    w.request(w.shape_device, SHAPE_DEVICE_SET_SHAPE, [w.enter_serial, shape])
+}
+
+/// Wayland counts 256 steps in a pixel.
+priv fn pixels(fixed: u32) -> f64 { signed(fixed).to_f64() / 256.0 }
+
+priv fn Wayland.on_pointer(mut w: Wayland, opcode: u32, data: [u8]) {
+    match opcode {
+        0 => {
+            w.enter_serial = arg(data, 0)
+            w.hover = arg(data, 1) == w.surface.id && w.surface.id != 0
+            w.point_at(arg(data, 2), arg(data, 3))
+            w.apply_cursor()
+        },
+        1 => {
+            if w.hover { w.events.push(.Left) }
+            w.hover = false
+        },
+        2 => w.point_at(arg(data, 1), arg(data, 2)),
+        3 => {
+            if arg(data, 2) != BUTTON_LEFT || !w.hover { return }
+            if arg(data, 3) == 1 {
+                w.press_serial = arg(data, 0)
+                w.events.push(.Pressed { x: w.x })
+            } else {
+                w.events.push(.Released)
+            }
+        },
+        4 => {
+            if arg(data, 1) == 0 { w.scroll += pixels(arg(data, 2)) }
+            if w.globals.seat_version < 5 { w.end_scroll() }
+        },
+        5 => w.end_scroll(),
+        6 => w.is_wheel = arg(data, 0) == AXIS_SOURCE_WHEEL,
+        _ => (),
+    }
+}
+
+/// Reports what one group of pointer events scrolled. A touchpad moves the list by its own distance.
+priv fn Wayland.end_scroll(mut w: Wayland) {
+    let by = if w.is_wheel { w.scroll * WHEEL_SPEED } else { w.scroll }
+    w.scroll = 0.0
+    w.is_wheel = false
+    if by != 0.0 && w.hover { w.events.push(.Scrolled { by }) }
+}
+
+priv fn Wayland.point_at(mut w: Wayland, x: u32, y: u32) {
+    w.x = pixels(x)
+    w.y = pixels(y)
+    if w.hover { w.events.push(.Moved { x: w.x, y: w.y }) }
+}
+
+priv fn Wayland.drop_fd(mut w: Wayland) needs { WireOs } {
+    let fd = w.rx_fds.try_remove(0) ?? -1
+    if fd >= 0 { let _ = WireOs.close_fd(fd) }
+}
+
+priv fn Wayland.on_keyboard(mut w: Wayland, opcode: u32, data: [u8]) needs { std.sys.Stdio, WireOs, WayOs, std.Unsafe } {
+    match opcode {
+        0 => {
+            if w.rx_fds.is_empty() { return }
+            if arg(data, 0) == KEYMAP_XKB_V1 { w.read_keymap(w.rx_fds[0], arg(data, 1).to_u64()) }
+            w.drop_fd()
+        },
+        2 => w.repeat = .None,
+        3 => { if arg(data, 2) < MAX_KEY { w.on_key(arg(data, 2) + 8, arg(data, 3) == 1) } },
+        4 => {
+            w.mods = arg(data, 1) | arg(data, 2) | arg(data, 3)
+            w.layout = arg(data, 4)
+        },
+        5 => {
+            w.repeat_rate = std.num.min(signed(arg(data, 0)), MAX_REPEAT_RATE)
+            w.repeat_delay = std.num.max(signed(arg(data, 1)), 0)
+            if w.repeat_rate <= 0 { w.repeat = .None }
+        },
+        _ => (),
+    }
+}
+
+priv fn Wayland.read_keymap(mut w: Wayland, fd: i32, size: u64) needs { std.sys.Stdio, WayOs, std.Unsafe } {
+    // Reading past the end of the file would end the panel with a bus error.
+    let held = try WayOs.lseek(fd, 0, SEEK_END)
+    if size == 0 || size > MAX_KEYMAP_BYTES || (held.ok() ?? 0) < size.to_i64() { return }
+    let mapped = try WayOs.mmap(0, size, PROT_READ, MAP_PRIVATE, fd, 0)
+    match mapped {
+        .Ok(addr) => {
+            let map = std.ffi.MutPtr.from_raw<u8>(addr.to_u64())
+            let text = Vec.filled<u8>(size, 0u8)
+            let _ = WayOs.copy_out(mut text, map, size)
+            let _ = WayOs.munmap(map, size)
+            let parsed = XkbKeymap.parse(text)
+            if parsed.is_some() { w.keymap = move parsed } else { log("cannot read the compositor's keymap") }
+        },
+        .Err(err) => log("cannot map the compositor's keymap, error ${err.code}"),
+    }
+}
+
+priv fn Wayland.on_key(mut w: Wayland, code: u32, pressed: bool) {
+    if !pressed {
+        if w.repeat is .Some(r) && r.code == code { w.repeat = .None }
+        return
+    }
+    w.type_key(code)
+    let repeats = if w.keymap is .Some(m) { m.repeats(code) } else { false }
+    if repeats && w.repeat_rate > 0 { w.repeat = .Some(Repeat { code, at: w.now + w.repeat_delay.to_f64() }) }
+}
+
+/// Reports what a key means. Text comes without Ctrl only, so a shortcut never types.
+priv fn Wayland.type_key(mut w: Wayland, code: u32) {
+    let k = KeyMeaning { sym: 0, cp: 0, ctrl: false }
+    if w.keymap is .Some(m) { k = m.meaning(code, w.mods, w.layout) } else { return }
+    w.events.push(.Key { sym: k.sym, ctrl: k.ctrl })
+    if k.cp >= 32 && k.cp != 127 && !k.ctrl { w.events.push(.Text { cp: k.cp }) }
+}
+
+/// Fires a held key once, even after a long stall, and keeps its rhythm.
+priv fn Wayland.repeat_due(mut w: Wayland) {
+    let .Some(r) = w.repeat else { return }
+    if w.closed || w.now < r.at { return }
+    w.type_key(r.code)
+    let gap = 1000.0 / w.repeat_rate.to_f64()
+    let missed = std.f64.floor((w.now - r.at) / gap)
+    w.repeat = .Some(Repeat { code: r.code, at: r.at + (missed + 1.0) * gap })
+}

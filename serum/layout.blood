@@ -1,0 +1,495 @@
+/// Draws the panel. Everything that stays put goes first, then what moves, then what floats on top.
+namespace serum
+
+pub const INPUT_PAD: f64 = 11.0
+/// One letter of OpenMono at 14 pixels.
+pub const INPUT_ADVANCE: f64 = 8.4
+/// Letters that fit in an input of the dialog.
+pub const INPUT_ROOM: u64 = 16
+
+priv const TITLE: Type = Type { face: .Title, size: 54.0 }
+priv const HEADING: Type = Type { face: .Title, size: 27.0 }
+priv const BODY: Type = Type { face: .Mono, size: 14.0 }
+priv const ROW: Type = Type { face: .Mono, size: 13.0 }
+priv const NOTE: Type = Type { face: .Mono, size: 12.5 }
+priv const SMALL: Type = Type { face: .Mono, size: 12.0 }
+priv const TINY: Type = Type { face: .Mono, size: 11.0 }
+
+priv const RED: u32 = 0xfa2341ff
+priv const HOT: u32 = 0xff495cff
+priv const TEXT: u32 = 0xfff3ecff
+priv const SOFT: u32 = 0xd6bfc1ff
+priv const MUTED: u32 = 0xa99499ff
+priv const DIM: u32 = 0x97868bff
+priv const ALERT: u32 = 0xf2d2d6ff
+priv const RING: u32 = 0xff2946ff
+priv const ROW_LINE: u32 = 0x302023ff
+priv const RULE_LINE: u32 = 0x45242cff
+priv const FIELD_LINE: u32 = 0x54313aff
+priv const CHIP: u32 = 0x190d12ff
+priv const FRAME: u32 = 0x7c3941ff
+priv const THUMB: u32 = 0x61323eff
+
+/// The columns of text and rows inside the frame.
+priv const LEFT: f64 = 23.0
+priv const RIGHT: f64 = 373.0
+pub const MAIN: Rect = Rect { x: 1.0, y: 115.0, w: 394.0, h: 469.0 }
+priv const WINDOW: Rect = Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H }
+
+/// The canvases behind the window: the fixed background, what stays put, and the frame on screen.
+pub struct Stage {
+    pub e: Easel
+    backdrop: Canvas
+    /// The scale that `backdrop` was drawn for.
+    drawn_for: f64
+    base: Canvas
+    /// Device pixels that changed since the last frame.
+    pub damage: Vec<Clip>
+}
+
+pub fn Stage.of(move e: Easel) -> Stage { Stage { e: move e, backdrop: Canvas.new(0, 0), drawn_for: 0.0, base: Canvas.new(0, 0), damage: [] } }
+
+/// Draws the next frame into `s.e.c`. Only a change in the panel costs a full drawing.
+pub fn Stage.draw(mut s: Stage, mut p: Panel) {
+    s.damage.clear()
+    if !p.dirty {
+        for r in p.moving() {
+            let d = s.e.c.span(s.e.device(r))
+            s.e.c.restore(s.base, d)
+            s.damage.push(d)
+        }
+        p.draw_moving(mut s.e)
+        p.draw_floating(mut s.e)
+        return
+    }
+    if s.drawn_for != s.e.scale {
+        s.backdrop = s.e.backdrop(PANEL_W, PANEL_H)
+        s.drawn_for = s.e.scale
+    }
+    p.draw_base(mut s)
+    if p.scroll_to_reveal() { p.draw_base(mut s) }
+    p.settle_hover()
+    if p.dirty { p.draw_base(mut s) }
+    s.e.draw_frame()
+    // Nothing moves behind the dialog.
+    if !p.form.open {
+        s.base = s.e.c.clone()
+        p.draw_moving(mut s.e)
+        p.draw_floating(mut s.e)
+    }
+    s.damage.push(Clip { x0: 0, y0: 0, x1: s.e.c.w, y1: s.e.c.h })
+}
+
+priv fn Easel.draw_frame(mut e: Easel) {
+    e.outline(WINDOW, 18.0, FRAME)
+    let d = e.device(WINDOW)
+    e.c.round_off(d, 18.0 * e.scale)
+}
+
+/// The parts of the window that every frame draws again.
+priv fn Panel.moving(p: Panel) -> Vec<Rect> {
+    let out = p.floats.clone()
+    for v in p.vials { if p.is_moving(v) { out.push(glow_box(v.at).grow(1.0)) } }
+    for b in p.bars { out.push(b.at.grow(1.0)) }
+    out
+}
+
+/// A stopped machine's vial still moves until its blood has drained.
+priv fn Panel.is_moving(p: Panel, v: VialView) -> bool { if v.vat is .Some(i) { !p.vats[i].pool.is_still() } else { false } }
+
+/// The light that a running machine's vial throws around it.
+priv fn glow_box(r: Rect) -> Rect { Rect { x: r.x - r.w * 0.14, y: r.y, w: r.w * 1.28, h: r.h * 1.05 } }
+
+priv fn Panel.draw_moving(p: Panel, mut e: Easel) {
+    for v in p.vials { if p.is_moving(v) { p.draw_vial(mut e, v) } }
+    e.clip(MAIN)
+    for b in p.bars {
+        draw_stream(mut e.c, e.device(b.at).snap(), b.radius * e.scale, p.streams[b.stream].offset, e.scale)
+    }
+    e.c.unclip()
+}
+
+priv fn Panel.draw_vial(p: Panel, mut e: Easel, v: VialView) {
+    e.clip(v.clip)
+    let d = e.vial_box(v.at)
+    if v.lit {
+        let g = e.device(glow_box(v.at))
+        e.c.wash(g.cx(), d.y + d.h * 0.725, g.w * 0.5, d.h * 0.325, 0xfa234166)
+    }
+    e.vial(v.at, .Back)
+    if v.vat is .Some(i) {
+        let well = Rect { x: d.x + d.w * 0.191, y: d.y + d.h * 0.218, w: d.w * 0.618, h: d.h * 0.676 }
+        p.vats[i].pool.draw(mut e.c, well, 9.0 * e.scale)
+    }
+    e.vial(v.at, if v.lit { .LitFront } else { .Front })
+}
+
+priv fn Panel.draw_base(mut p: Panel, mut s: Stage) {
+    p.dirty = false
+    p.spots = []
+    p.vials = []
+    p.bars = []
+    s.e.c = s.backdrop.clone()
+    p.draw_main(mut s.e)
+    for v in p.vials { if !p.is_moving(v) { p.draw_vial(mut s.e, v) } }
+    s.e.c.unclip()
+    p.draw_header(mut s.e)
+    p.draw_footer(mut s.e)
+    if p.form.open {
+        p.draw_moving(mut s.e)
+        p.spots = []
+        p.draw_dialog(mut s.e)
+    } else if !p.error.is_empty() {
+        let n = p.notice_box(s.e)
+        p.spots.push(Spot { at: n.at, clip: WINDOW, target: .Nothing })
+        p.spots.push(Spot { at: n.dismiss, clip: WINDOW, target: .Dismiss })
+    }
+}
+
+priv fn Panel.is_hot(p: Panel, t: Target) -> bool { p.hover == t && !p.form.open }
+
+/// The ring around whatever the keyboard has reached.
+priv fn Panel.ring_around(p: Panel, mut e: Easel, at: Rect, radius: f64, t: Target) {
+    if p.ring && p.focus == t { e.outline(at.grow(3.0), radius + 3.0, RING) }
+}
+
+priv fn Panel.draw_header(mut p: Panel, mut e: Easel) {
+    p.spots.push(Spot { at: Rect { x: 0.0, y: 0.0, w: PANEL_W, h: 113.0 }, clip: WINDOW, target: .Header })
+    e.icon(.Logo, LEFT + 17.5, 46.0, 35.0, RED)
+    e.put(TITLE, "VIAL", LEFT + 45.0, 46.0, RED)
+    if !p.notice.is_empty() {
+        let line = e.fit(ROW, p.notice, RIGHT - LEFT)
+        e.put(ROW, line, LEFT, 93.0, 0xbf9da4ff)
+    } else {
+        let on: u64 = 0
+        for q in p.profiles { if q.is_on() { on += 1 } }
+        e.signal(LEFT, 93.0, on > 0)
+        let x = LEFT + 17.0
+        x += e.put(ROW, "$on running", x, 93.0, SOFT) + 9.0
+        x += e.put(ROW, "/", x, 93.0, 0x856568ff) + 9.0
+        e.put(ROW, "${p.profiles.len()} ${if p.profiles.len() == 1 { "profile" } else { "profiles" }}", x, 93.0, 0xbf9da4ff)
+    }
+    let buttons: [(f64, Icon, Target, str); 2] = [(321.0, .Plus, .New, "New profile"), (355.0, .Cross, .Close, "Close")]
+    for b in buttons {
+        let at = Rect { x: b.0, y: 13.0, w: 28.0, h: 28.0 }
+        let hot = p.is_hot(b.2)
+        let fade: u32 = if p.busy && b.2 == .New { 107 } else { 255 }
+        e.fill(at, 4.0, if hot { 0x4a1a25ff } else { 0x170c0fb3 })
+        e.icon(b.1, at.cx(), at.cy(), 18.0, if hot { 0xffffffff } else { 0xd6bfc100 | fade })
+        p.ring_around(mut e, at, 4.0, b.2)
+        p.spots.push(Spot { at, clip: WINDOW, target: b.2, tip: b.3.clone(), enabled: b.2 == .Close || !p.busy })
+    }
+}
+
+priv fn Panel.draw_main(mut p: Panel, mut e: Easel) {
+    let top = MAIN.y - p.main_scroll
+    let bottom = if p.loaded && p.profiles.is_empty() {
+        p.draw_empty(mut e, top)
+    } else {
+        let below = p.draw_rack(mut e, top)
+        p.draw_details(mut e, below)
+    }
+    p.main_room = std.f64.max(0.0, bottom - top - MAIN.h)
+    if p.main_scroll > p.main_room {
+        p.main_scroll = p.main_room
+        p.dirty = true
+    }
+    if p.over == .Main { draw_thumb(mut e, MAIN, 381.0, p.main_scroll, p.main_room) }
+    e.c.unclip()
+}
+
+/// A thin bar that shows how far a list is scrolled.
+priv fn draw_thumb(mut e: Easel, view: Rect, x: f64, at: f64, room: f64) {
+    if room <= 0.0 { return }
+    e.clip(view)
+    let h = std.f64.max(24.0, view.h * view.h / (view.h + room))
+    e.fill(Rect { x, y: view.y + (view.h - h) * at / room, w: 4.0, h }, 2.0, THUMB)
+}
+
+priv fn Panel.draw_empty(mut p: Panel, mut e: Easel, top: f64) -> f64 {
+    e.clip(MAIN)
+    let mid = PANEL_W * 0.5
+    let h = 170.0
+    p.vials.push(VialView { at: Rect { x: mid - h * GLASS_RATIO * 0.5, y: top + 27.0, w: h * GLASS_RATIO, h }, clip: MAIN, vat: .None, lit: false })
+    e.rule(Rect { x: LEFT, y: top, w: RIGHT - LEFT, h: 1.0 }, RULE_LINE)
+    e.put_center(HEADING, "No profiles yet", mid, top + 225.0, RED)
+    e.put_center(SMALL, "Create a Linux VM to run Docker locally.", mid, top + 254.0, MUTED)
+    top + 289.0
+}
+
+/// One vial for each machine. Up to three get large ones, and more get small ones in rows of four.
+priv fn Panel.draw_rack(mut p: Panel, mut e: Easel, top: f64) -> f64 {
+    let many = p.profiles.len() > 3
+    let across: u64 = if many { 4 } else { 3 }
+    let cell_h = if many { 103.4 } else { 184.4 }
+    let rows = std.num.max(1, (p.profiles.len() + across - 1) / across).to_f64()
+    let full = rows * cell_h + (rows - 1.0) * 4.0
+    let shown = if many { std.f64.min(full, 237.0) } else { full }
+    p.rack = Rect { x: LEFT, y: top, w: RIGHT - LEFT, h: shown }
+    p.rack_room = full - shown
+    p.rack_scroll = std.f64.min(p.rack_scroll, p.rack_room)
+    let clip = p.rack.overlap(MAIN)
+    e.clip(clip)
+    let cell_w = (RIGHT - LEFT - 6.0 * (across - 1).to_f64()) / across.to_f64()
+    for i in 0..p.profiles.len() {
+        let x = LEFT + (i % across).to_f64() * (cell_w + 6.0)
+        let y = top - p.rack_scroll + (i / across).to_f64() * (cell_h + 4.0)
+        p.draw_bottle(mut e, i, Rect { x, y, w: cell_w, h: cell_h }, clip, many)
+    }
+    if p.over == .Rack { draw_thumb(mut e, clip, 371.0, p.rack_scroll, p.rack_room) }
+    e.clip(MAIN)
+    e.rule(Rect { x: LEFT, y: top + shown, w: RIGHT - LEFT, h: 1.0 }, RULE_LINE)
+    top + shown + 1.0
+}
+
+priv fn Panel.draw_bottle(mut p: Panel, mut e: Easel, i: u64, cell: Rect, clip: Rect, many: bool) {
+    let q = p.profiles[i].clone()
+    let me: Target = .Vial { index: i }
+    let hot = p.is_hot(me)
+    let chosen = q.name == p.selected
+    let color = if hot { HOT } else if chosen { TEXT } else { DIM }
+    let h = if many { 68.0 } else { 122.0 }
+    let w = h * GLASS_RATIO
+    let y = cell.y + (if many { 6.0 } else { 8.0 }) - (if hot { 2.0 } else { 0.0 })
+    let vat: Option<u64> = if i < p.vats.len() { .Some(i) } else { .None }
+    p.vials.push(VialView { at: Rect { x: cell.cx() - w * 0.5, y, w, h }, clip, vat, lit: q.sampled && q.is_on() })
+    if many {
+        e.signal(cell.cx() - 32.0, cell.y + 15.0, q.is_on())
+        e.put_center(TINY, e.fit(TINY, q.name, cell.w), cell.cx(), cell.y + 86.6, color)
+    } else {
+        let name = e.fit(BODY, q.name, cell.w * 0.96 - 15.0)
+        let left = cell.cx() - (e.width(BODY, name) + 15.0) * 0.5
+        e.signal(left, cell.y + 147.0, q.is_on())
+        e.put(BODY, name, left + 15.0, cell.y + 147.0, color)
+        e.put_center(SMALL, q.label(), cell.cx(), cell.y + 165.4, MUTED)
+    }
+    if chosen {
+        let line = Rect { x: cell.x, y: cell.bottom() - 2.0, w: cell.w, h: 2.0 }
+        e.shadow(line, 0.0, 0.0, 9.0, 0xe4203ecc)
+        e.fill(line, 0.0, RING)
+    }
+    if p.ring && p.focus == me { e.outline(cell.grow(-1.0), 0.0, RING) }
+    p.spots.push(Spot { at: cell, clip, target: me, tip: "${q.name} · ${q.label()}", enabled: !p.busy })
+}
+
+priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
+    let .Some(q) = p.current() else { return top }
+    e.clip(MAIN)
+    let wide = RIGHT - LEFT
+    let about = "${q.cores} CPUs · ${gib(q.memory)} GiB · ${q.arch}"
+    let used = e.put_right(SMALL, about, RIGHT, top + 17.3, MUTED)
+    e.put(BODY, e.fit(BODY, q.name, wide - used - 10.0), LEFT, top + 17.3, TEXT)
+    e.rule(Rect { x: LEFT, y: top, w: wide, h: 35.0 }, ROW_LINE)
+    let y = top + 35.0
+    let stats: [(str, u64, u64, str); 3] = [
+        ("CPU", q.cpu, 100, "${q.cpu}%"),
+        ("Memory", q.used, q.memory, "${gib(q.used)} / ${gib(q.memory)} GiB"),
+        ("Disk", q.storage, q.disk, "${gib(q.storage)} / ${gib(q.disk)} GiB"),
+    ]
+    for t in stats {
+        e.put(ROW, t.0, LEFT, y + 14.5, SOFT)
+        let value = e.put_right(ROW, if q.sampled { t.3.clone() } else { "—" }, RIGHT, y + 14.5, TEXT)
+        let bar = Rect { x: LEFT + 68.0, y: y + 10.5, w: wide - 78.0 - std.f64.max(value, 108.0), h: 8.0 }
+        p.draw_bar(mut e, bar, if q.sampled { percent(t.1, t.2) } else { 0 }, t.0, q.cpu)
+        e.rule(Rect { x: LEFT, y, w: wide, h: 30.0 }, ROW_LINE)
+        y += 30.0
+    }
+    if !q.warning.is_empty() {
+        let lines = e.wrap(SMALL, q.warning, wide - 24.0)
+        let box = Rect { x: LEFT, y: y + 10.0, w: wide, h: lines.len().to_f64() * 17.0 + 20.0 }
+        e.fill(box, 6.0, CHIP)
+        e.outline(box, 6.0, FIELD_LINE)
+        for i in 0..lines.len() { e.put(SMALL, lines[i], LEFT + 12.0, box.y + 18.5 + i.to_f64() * 17.0, ALERT) }
+        y += box.h + 20.0
+    }
+    e.put(SMALL, "Containers (${q.containers.len()})", LEFT, y + 15.3, DIM)
+    e.put_right(SMALL, "Port", RIGHT - 34.0, y + 15.3, DIM)
+    y += 30.0
+    if q.containers.is_empty() {
+        let hint = if !q.is_on() { "Start the profile to see its containers." } else if q.warning.is_empty() { "No containers yet." } else { "Waiting for Docker…" }
+        e.put(SMALL, hint, LEFT, y + 9.0, MUTED)
+        return y + 22.0
+    }
+    for i in 0..q.containers.len() { p.draw_service(mut e, q.containers[i], i, y + 30.0 * i.to_f64()) }
+    y + 30.0 * q.containers.len().to_f64()
+}
+
+/// The glass of a bar, and the blood that fills `share` percent of it.
+priv fn Panel.draw_bar(mut p: Panel, mut e: Easel, at: Rect, share: u64, key: str, cpu: u64) {
+    let radius = at.h * 0.5
+    e.fill(at, radius, 0x0a0507ff)
+    e.outline(at, radius, FIELD_LINE)
+    if share == 0 { return }
+    let stream = p.stream(key)
+    p.bars.push(BarView { at: Rect { x: at.x, y: at.y, w: at.w * share.to_f64() / 100.0, h: at.h }, radius, stream, cpu })
+}
+
+priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: f64) {
+    let on = c.is_on()
+    let mid = y + 15.5
+    e.rule(Rect { x: LEFT, y, w: RIGHT - LEFT, h: 1.0 }, ROW_LINE)
+    e.signal(LEFT, mid, on)
+    let ports = e.fit(ROW, published(c.ports), (RIGHT - LEFT) * 0.4)
+    let ports_w = std.f64.max(58.0, e.width(ROW, ports))
+    e.put_right(ROW, ports, RIGHT - 34.0, mid, MUTED)
+    let vein = Rect { x: RIGHT - 34.0 - ports_w - 64.0, y: mid - 3.0, w: 54.0, h: 6.0 }
+    p.draw_bar(mut e, vein, if on { 100 } else { 0 }, c.id, c.cpu)
+    e.put(ROW, e.fit(ROW, c.name, vein.x - 10.0 - LEFT - 18.0), LEFT + 18.0, mid, if on { TEXT } else { MUTED })
+    let me: Target = .Container { index: i }
+    let at = Rect { x: RIGHT - 24.0, y: mid - 12.0, w: 24.0, h: 24.0 }
+    e.icon(if on { .Stop } else { .Start }, at.cx(), at.cy(), 15.6, if p.is_hot(me) { RING } else { 0x9e878dff })
+    p.ring_around(mut e, at.grow(-3.0), 3.0, me)
+    let row = Rect { x: LEFT, y, w: vein.x - LEFT - 6.0, h: 30.0 }
+    let parts: [(Rect, Target, str); 4] = [
+        (row, .Nothing, "${c.name} · ${c.state}"),
+        (vein.grow(6.0), .Nothing, c.usage()),
+        (Rect { x: RIGHT - 34.0 - ports_w, y, w: ports_w, h: 30.0 }, .Nothing, c.ports.clone()),
+        (at, me, "${if on { "stop" } else { "start" }} ${c.name}"),
+    ]
+    for s in parts { p.spots.push(Spot { at: s.0, clip: MAIN, target: s.1, tip: s.2.clone(), enabled: !p.busy }) }
+}
+
+/// A button with an icon, a label or both. Returns its width.
+priv fn Panel.draw_button(mut p: Panel, mut e: Easel, x: f64, y: f64, icon: Option<Icon>, label: str, target: Target, primary: bool, enabled: bool) -> f64 {
+    let w = p.button_width(e, icon.is_some(), label, primary)
+    let at = Rect { x, y, w, h: 38.0 }
+    let hot = enabled && p.hover == target
+    let fade: u32 = if enabled { 255 } else { 107 }
+    let radius = if primary { 7.0 } else { 6.0 }
+    if primary {
+        e.fill(at, radius, if hot { 0xff5865ff } else { 0xfc294600 | fade })
+    } else {
+        e.fill(at, radius, if hot { 0x4a1a25ff } else { 0x2c111900 | fade })
+        e.outline(at, radius, 0x78304000 | fade)
+    }
+    let ink = if primary { 0x19060b00 } else if hot { 0xffffff00 } else { 0xffdddc00 }
+    let pen = x + (if primary { 17.0 } else { 14.0 })
+    if icon is .Some(i) {
+        e.icon(i, pen + 8.4, at.cy(), 16.8, ink | fade)
+        pen += 26.8
+    }
+    e.put(BODY, label, pen, at.cy(), ink | fade)
+    p.ring_around(mut e, at, radius, target)
+    p.spots.push(Spot { at, clip: WINDOW, target, tip: if label.is_empty() { "Restart" } else { "" }, enabled: enabled && !p.busy })
+    w
+}
+
+priv fn Panel.button_width(p: Panel, e: Easel, has_icon: bool, label: str, primary: bool) -> f64 {
+    let w: f64 = if primary { 34.0 } else { 28.0 }
+    if has_icon { w += 16.8 }
+    if !label.is_empty() { w += e.width(BODY, label) }
+    if has_icon && !label.is_empty() { w + 10.0 } else { w }
+}
+
+priv fn Panel.draw_footer(mut p: Panel, mut e: Easel) {
+    if !p.loaded { return }
+    let bar = Rect { x: 1.0, y: 584.0, w: PANEL_W - 2.0, h: 63.0 }
+    e.slope(bar, 0.0, 95.0, 0x1e0e13ff, 0x140d10ff, 1.0)
+    e.fill(Rect { x: bar.x, y: bar.y, w: bar.w, h: 1.0 }, 0.0, 0x412029ff)
+    let y = 597.0
+    let .Some(q) = p.current() else {
+        let w = p.button_width(e, true, "New profile", true)
+        p.draw_button(mut e, RIGHT - w, y, .Some(.Plus), "New profile", .First, true, true)
+        return
+    }
+    let on = q.is_on()
+    let ssh = p.draw_button(mut e, LEFT, y, .Some(.Terminal), "SSH", .Ssh, false, on)
+    p.draw_button(mut e, LEFT + ssh + 10.0, y, .Some(.Reset), "", .Restart, false, on)
+    let label = if on { "Stop" } else { "Start" }
+    let w = p.button_width(e, true, label, true)
+    let _ = p.draw_button(mut e, RIGHT - w, y, .Some(if on { .Stop } else { .Start }), label, .Power, true, true)
+}
+
+priv const NOTICE_X: f64 = 22.0
+priv const NOTICE_W: f64 = 352.0
+priv const DIALOG: Rect = Rect { x: 24.0, y: 121.0, w: 348.0, h: 406.0 }
+
+struct NoticeBox { at: Rect, lines: Vec<str>, dismiss: Rect }
+
+priv fn Panel.notice_box(p: Panel, e: Easel) -> NoticeBox {
+    let word = e.width(NOTE, "Dismiss")
+    let lines = e.wrap(NOTE, p.error, NOTICE_W - 38.0 - word)
+    let h = lines.len().to_f64() * 17.5 + 22.0
+    let at = Rect { x: NOTICE_X, y: 574.0 - h, w: NOTICE_W, h }
+    NoticeBox { at, lines, dismiss: Rect { x: at.right() - 19.0 - word, y: at.y + 5.0, w: word + 12.0, h: 28.0 } }
+}
+
+/// What floats above everything else: the error notice and the tooltip.
+priv fn Panel.draw_floating(mut p: Panel, mut e: Easel) {
+    p.floats = []
+    e.clip(WINDOW.grow(-1.0))
+    if !p.error.is_empty() {
+        let n = p.notice_box(e)
+        e.shadow(n.at, 7.0, 5.0, 18.0, 0x000000aa)
+        e.fill(n.at, 7.0, 0x2b121aff)
+        e.outline(n.at, 7.0, FRAME)
+        for i in 0..n.lines.len() { e.put(NOTE, n.lines[i], n.at.x + 13.0, n.at.y + 19.5 + i.to_f64() * 17.5, ALERT) }
+        e.put(NOTE, "Dismiss", n.dismiss.x + 6.0, n.at.y + 19.5, HOT)
+        p.ring_around(mut e, n.dismiss.grow(-4.0), 3.0, .Dismiss)
+        p.floats.push(n.at.grow(33.0))
+    }
+    if p.tip is .Some(at) { p.floats.push(draw_tip(mut e, p.tip_text(), at)) }
+    e.c.unclip()
+}
+
+/// Returns the part of the window that the tooltip and its shadow cover.
+priv fn draw_tip(mut e: Easel, text: str, at: (f64, f64)) -> Rect {
+    let lines = e.wrap(SMALL, text, 320.0)
+    let w = 0.0
+    for l in lines { w = std.f64.max(w, e.width(SMALL, l)) }
+    let h = lines.len().to_f64() * 17.0 + 10.0
+    let x = std.f64.max(4.0, std.f64.min(at.0 + 8.0, PANEL_W - w - 22.0))
+    let y = if at.1 + 20.0 + h > PANEL_H - 6.0 { at.1 - h - 8.0 } else { at.1 + 20.0 }
+    let box = Rect { x, y, w: w + 18.0, h }
+    e.shadow(box, 5.0, 3.0, 10.0, 0x000000aa)
+    e.fill(box, 5.0, CHIP)
+    e.outline(box, 5.0, FIELD_LINE)
+    for i in 0..lines.len() { e.put(SMALL, lines[i], x + 9.0, y + 13.5 + i.to_f64() * 17.0, ALERT) }
+    box.grow(19.0)
+}
+
+priv fn dialog_input(i: u64) -> Rect {
+    let tops: [f64; 4] = [184.0, 287.5, 330.5, 373.5]
+    Rect { x: DIALOG.right() - 23.0 - 157.0, y: tops[i], w: 157.0, h: 33.0 }
+}
+
+priv fn Panel.draw_dialog(mut p: Panel, mut e: Easel) {
+    let f = p.form.clone()
+    e.fill(WINDOW, 0.0, 0x080507c9)
+    e.shadow(DIALOG, 12.0, 18.0, 50.0, 0x000000cc)
+    e.slope(DIALOG, 12.0, 125.0, 0x1e0e13ff, 0x120b0eff, 1.0)
+    e.outline(DIALOG, 12.0, FRAME)
+    let left = DIALOG.x + 23.0
+    e.put(HEADING, "New profile", left, DIALOG.y + 37.0, RED)
+    let labels: [str; 4] = ["Profile name", "CPUs", "Memory (GiB)", "Disk (GiB)"]
+    for i in 0..4 { p.draw_input(mut e, f.fields[i], labels[i], i, left) }
+    let hints: [(f64, str, bool); 2] = [
+        (236.4, "Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit.", f.wrong == 0),
+        (425.5, "First boot downloads Linux and Docker. No host directories will be shared.", f.wrong > 0),
+    ]
+    for h in hints {
+        let wrong = h.2 && !f.problem.is_empty()
+        let lines = if wrong { e.wrap(SMALL, f.problem, DIALOG.w - 46.0) } else { e.wrap(SMALL, h.1, DIALOG.w - 46.0) }
+        for i in 0..lines.len() { e.put(SMALL, lines[i], left, h.0 + i.to_f64() * 16.8, if wrong { HOT } else { MUTED }) }
+    }
+    p.draw_button(mut e, left, 466.0, .None, "Cancel", .Cancel, false, true)
+    let w = p.button_width(e, false, "Create & start", true)
+    let _ = p.draw_button(mut e, DIALOG.right() - 23.0 - w, 466.0, .None, "Create & start", .Create, true, true)
+}
+
+priv fn Panel.draw_input(mut p: Panel, mut e: Easel, f: Field, label: str, i: u64, left: f64) {
+    let at = dialog_input(i)
+    let here = p.focus == (Target.Input { index: i })
+    p.spots.push(Spot { at, clip: WINDOW, target: Target.Input { index: i } })
+    e.put(ROW, label, left, at.cy(), TEXT)
+    e.fill(at, 6.0, CHIP)
+    e.outline(at, 6.0, if here { RING } else { FIELD_LINE })
+    let from = if here { f.from } else { 0 }
+    let shown = f.text[from..std.num.min(f.text.len(), from + INPUT_ROOM)].clone()
+    let x = at.x + INPUT_PAD
+    if here && f.all { e.fill(Rect { x, y: at.cy() - 10.0, w: shown.len().to_f64() * INPUT_ADVANCE, h: 20.0 }, 2.0, 0x7a1f33ff) }
+    if f.text.is_empty() && i == 0 { e.put(BODY, "build", x, at.cy(), 0x757575ff) } else { e.put(BODY, shown, x, at.cy(), TEXT) }
+    if here && p.caret_on && !f.all {
+        e.fill(Rect { x: x + (f.caret - from).to_f64() * INPUT_ADVANCE, y: at.cy() - 8.0, w: 1.0, h: 16.0 }, 0.0, TEXT)
+    }
+}

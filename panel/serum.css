@@ -12,9 +12,7 @@
   --field: 1px solid #54313a;
   --chip: #190d12;
 }
-/* A background on the root keeps the one on the body inside its rounded corners. */
-html { overflow: hidden; background: linear-gradient(#0000,#0000) }
-.framed body { border: 1px solid #7c3941; border-radius: 18px }
+html { overflow: hidden }
 body {
   position: relative; isolation: isolate; display: flex; flex-direction: column; height: 100vh; margin: 0; overflow: hidden;
   color: var(--text); color-scheme: dark;
@@ -44,8 +42,6 @@ header p { display: flex; margin: 11px 0 0; font-size: 13px; color: #bf9da4 }
 header nav { position: absolute; top: 12px; right: 12px; display: flex; gap: 6px }
 header nav button { display: grid; place-items: center; width: 28px; height: 28px; border-radius: 4px; background: #170c0fb3; color: var(--soft); font-size: 15px }
 header nav button:hover:enabled { background: #4a1a25; color: #fff }
-#close { display: none }
-.framed #close { display: grid }
 
 main { flex: 1; min-height: 0; overflow-y: auto; scrollbar-width: thin; scrollbar-color: #61323e #0000 }
 #rack { display: grid; grid-auto-flow: column; grid-auto-columns: calc((100% - 12px)/3); gap: 6px; margin: 0 22px; overflow-x: auto; scroll-snap-type: x proximity; scrollbar-width: none; border-bottom: var(--rule) }

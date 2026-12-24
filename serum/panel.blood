@@ -1,0 +1,639 @@
+/// What the panel knows and how it answers clicks, keys and the vial command. `layout.blood` draws it.
+namespace serum
+
+pub const PANEL_W: f64 = 396.0
+pub const PANEL_H: f64 = 648.0
+
+/// The smallest and largest value of each number in the dialog. The vial command has the same limits.
+priv const LIMITS: [(str, u64, u64); 3] = [("CPUs", 1, 128), ("Memory", 2, 1024), ("Disk", 10, 65536)]
+
+priv const REFRESH_MS: f64 = 4000.0
+priv const TIP_MS: f64 = 600.0
+priv const BLINK_MS: f64 = 530.0
+
+priv const KEY_BACKSPACE: u32 = 0xff08
+priv const KEY_TAB: u32 = 0xff09
+priv const KEY_RETURN: u32 = 0xff0d
+priv const KEY_ESCAPE: u32 = 0xff1b
+priv const KEY_HOME: u32 = 0xff50
+priv const KEY_LEFT: u32 = 0xff51
+priv const KEY_UP: u32 = 0xff52
+priv const KEY_RIGHT: u32 = 0xff53
+priv const KEY_DOWN: u32 = 0xff54
+priv const KEY_END: u32 = 0xff57
+priv const KEY_ENTER: u32 = 0xff8d
+priv const KEY_BACK_TAB: u32 = 0xfe20
+priv const KEY_DELETE: u32 = 0xffff
+
+@derive(Copy, Eq)
+pub enum Target {
+    Nothing
+    Header
+    New
+    Close
+    Vial { index: u64 }
+    Container { index: u64 }
+    Ssh
+    Restart
+    Power
+    First
+    Dismiss
+    Input { index: u64 }
+    Cancel
+    Create
+}
+
+/// Something under the pointer. `clip` is the part of the window it shows through.
+pub struct Spot { pub at: Rect, pub clip: Rect, pub target: Target, pub tip: str = "", pub enabled: bool = true }
+
+/// The scrolling part of the window under the pointer.
+@derive(Copy, Eq)
+pub enum Area { None, Rack, Main }
+
+/// The new profile dialog. `wrong` is the field that `problem` is about.
+pub struct Form { pub open: bool = false, pub fields: Vec<Field> = [], pub problem: str = "", pub wrong: u64 = 0 }
+
+/// One machine's vial, kept while the machine exists.
+pub struct Vat { pub name: str, pub pool: Pool }
+
+/// How far the blood in one bar has run.
+pub struct Stream { pub key: str, pub offset: f64 }
+
+pub struct VialView { pub at: Rect, pub clip: Rect, pub vat: Option<u64>, pub lit: bool }
+@derive(Copy)
+pub struct BarView { pub at: Rect, pub radius: f64, pub stream: u64, pub cpu: u64 }
+
+/// What the window itself has to do after a click or a key.
+@derive(Copy, Eq)
+pub enum Effect { Nothing, Move, Close }
+
+pub struct Panel {
+    pub profiles: Vec<Profile> = []
+    pub loaded: bool = false
+    pub selected: str = ""
+    pub notice: str = "Reading profiles…"
+    pub error: str = ""
+    poll_failed: bool = false
+    pub busy: bool = false
+    pub visible: bool = false
+    pub still: bool = false
+    pending: Vec<str> = []
+    queued: Vec<str> = []
+    /// Commands for the worker, oldest first.
+    pub outbox: Vec<Vec<str>> = []
+    refresh_at: Option<f64> = .None
+    pub form: Form = Form {}
+    pub focus: Target = .Nothing
+    /// Only the keyboard shows where the focus is.
+    pub ring: bool = false
+    pub hover: Target = .Nothing
+    pub over: Area = .None
+    pressed: Target = .Nothing
+    /// A click hides the tooltip until the pointer reaches something else.
+    clicked: bool = false
+    pointer: Option<(f64, f64)> = .None
+    hover_tip: str = ""
+    tip_at: Option<f64> = .None
+    pub tip: Option<(f64, f64)> = .None
+    pub caret_on: bool = true
+    blink_at: f64 = 0.0
+    pub main_scroll: f64 = 0.0
+    pub main_room: f64 = 0.0
+    pub rack_scroll: f64 = 0.0
+    pub rack_room: f64 = 0.0
+    pub rack: Rect = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    reveal: Target = .Nothing
+    /// The next list scrolls to the selected machine, because a command may have moved it.
+    follow: bool = false
+    pub spots: Vec<Spot> = []
+    pub vats: Vec<Vat> = []
+    pub streams: Vec<Stream> = []
+    pub vials: Vec<VialView> = []
+    pub bars: Vec<BarView> = []
+    /// Where the error notice and the tooltip lie, shadows included.
+    pub floats: Vec<Rect> = []
+    /// The whole window needs drawing again.
+    pub dirty: bool = true
+    now: f64 = 0.0
+}
+
+/// The index of the machine in view.
+priv fn Panel.current_index(p: Panel) -> u64 { p.find(p.selected) ?? 0 }
+
+pub fn Panel.current(p: Panel) -> Option<Profile> { if p.profiles.is_empty() { .None } else { .Some(p.profiles[p.current_index()].clone()) } }
+
+priv fn Panel.find(p: Panel, name: str) -> Option<u64> {
+    for i in 0..p.profiles.len() { if p.profiles[i].name == name { return .Some(i) } }
+    .None
+}
+
+priv fn Panel.send(mut p: Panel, move args: Vec<str>) {
+    p.refresh_at = .None
+    p.pending = args.clone()
+    p.outbox.push(move args)
+}
+
+priv fn Panel.refresh(mut p: Panel) {
+    if p.visible && p.pending.is_empty() && !p.form.open { p.send(["snapshot"]) }
+}
+
+/// Runs a command for the user. A command given during a refresh goes next.
+pub fn Panel.act(mut p: Panel, move args: Vec<str>) {
+    p.busy = true
+    p.error = ""
+    p.poll_failed = false
+    let doing = match args[0] {
+        "create" => "Creating",
+        "start" => "Starting",
+        "stop" => "Stopping",
+        "restart" => "Restarting",
+        "ssh" => "Opening SSH for",
+        "container-start" => "Starting a container in",
+        _ => "Stopping a container in",
+    }
+    p.notice = "$doing ${args[1]}…"
+    p.dirty = true
+    if p.pending.is_empty() { p.send(move args) } else { p.queued = move args }
+}
+
+/// Takes the worker's answer to the oldest command.
+pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
+    p.now = now
+    p.dirty = true
+    let done = std.mem.take(mut p.pending)
+    if done.is_empty() { return }
+    if !p.queued.is_empty() {
+        let next = std.mem.take(mut p.queued)
+        p.send(move next)
+        return
+    }
+    if done[0] != "snapshot" {
+        if failure.is_empty() && (done[0] == "create" || done[0] == "start" || done[0] == "stop") {
+            p.selected = done[1].clone()
+            p.follow = true
+        }
+        if !failure.is_empty() { p.fail_with(failure) }
+        p.refresh()
+        return
+    }
+    let problem = failure.clone()
+    if problem.is_empty() {
+        if read_profiles(output) is .Some(rows) { p.adopt(rows) } else { problem = "Could not read Vial’s profile list." }
+    }
+    if !problem.is_empty() { p.fail_with(problem) } else if p.poll_failed { p.error = "" }
+    p.poll_failed = !problem.is_empty()
+    p.notice = ""
+    p.busy = false
+    p.refresh_at = .Some(now + REFRESH_MS)
+}
+
+priv fn Panel.fail_with(mut p: Panel, text: str) {
+    p.error = std.text.join(text.split_whitespace(), " ")
+    p.notice = ""
+}
+
+/// The name of a machine or the ID of a container.
+priv fn Panel.name_at(p: Panel, t: Target) -> str {
+    let i = p.current_index()
+    match t {
+        .Vial { index } if index < p.profiles.len() => p.profiles[index].name.clone(),
+        .Container { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
+        _ => "",
+    }
+}
+
+/// Where the machine or container that `t` meant lies in the new list.
+priv fn Panel.follow_name(p: Panel, t: Target, name: str) -> Target {
+    if name.is_empty() { return t }
+    if t is .Vial { .. } { return if p.find(name) is .Some(i) { .Vial { index: i } } else { .Nothing } }
+    if p.current() is .Some(q) { for i in 0..q.containers.len() { if q.containers[i].id == name { return .Container { index: i } } } }
+    .Nothing
+}
+
+/// What a button acts on. A click counts only when this stays the same from press to release.
+priv fn Panel.subject(p: Panel, t: Target) -> str {
+    let i = p.current_index()
+    if i >= p.profiles.len() { return "" }
+    match t {
+        .Container { index } if index < p.profiles[i].containers.len() => "${p.profiles[i].containers[index].id} ${p.profiles[i].containers[index].state}",
+        .Ssh | .Restart | .Power => "${p.profiles[i].name} ${p.profiles[i].state}",
+        _ => p.name_at(t),
+    }
+}
+
+/// Shows a new list of machines. The keyboard focus stays on the same machine or container when the order changes.
+priv fn Panel.adopt(mut p: Panel, move rows: Vec<Profile>) {
+    let focused = p.name_at(p.focus)
+    let pressed = p.subject(p.pressed)
+    let shown: Vec<str> = []
+    for s in p.spots { shown.push(p.subject(s.target)) }
+    p.profiles = move rows
+    p.loaded = true
+    if p.find(p.selected) is .Some(i) {
+        if p.follow { p.reveal = .Vial { index: i } }
+    } else {
+        p.selected = if p.profiles.is_empty() { "" } else { p.profiles[0].name.clone() }
+    }
+    p.follow = false
+    p.focus = p.follow_name(p.focus, focused)
+    if p.subject(p.pressed) != pressed { p.pressed = .Nothing }
+    // The window still shows the old list. What changed takes no clicks until the next drawing.
+    for i in 0..p.spots.len() { if p.subject(p.spots[i].target) != shown[i] { p.spots[i].enabled = false } }
+    p.settle_hover()
+    p.pour()
+}
+
+/// Gives every vial its new level and load.
+priv fn Panel.pour(mut p: Panel) {
+    let old = std.mem.take(mut p.vats)
+    for q in p.profiles {
+        let pool = Pool.of(q.name)
+        for v in old { if v.name == q.name { pool = v.pool.clone() } }
+        let on = q.sampled && q.is_on()
+        pool.target = if on { 0.04 + 0.9 * std.f64.min(1.0, q.used.to_f64() / std.num.max(q.memory, 1).to_f64()) } else { 0.0 }
+        pool.load = if on { pace(q.cpu) } else { 0.0 }
+        if p.still {
+            pool.level = pool.target
+            pool.power = 0.0
+        }
+        p.vats.push(Vat { name: q.name.clone(), pool })
+    }
+}
+
+pub fn Panel.set_visible(mut p: Panel, on: bool, now: f64) {
+    p.now = now
+    p.visible = on
+    p.dirty = true
+    p.pointer = .None
+    p.hover = .Nothing
+    p.drop_tip()
+    if on { p.refresh() } else { p.refresh_at = .None }
+}
+
+/// The offset of a bar's blood, which starts at zero for a new bar.
+pub fn Panel.stream(mut p: Panel, key: str) -> u64 {
+    for i in 0..p.streams.len() { if p.streams[i].key == key { return i } }
+    p.streams.push(Stream { key: key.clone(), offset: 0.0 })
+    p.streams.len() - 1
+}
+
+/// Whether the vial command still works on something.
+pub fn Panel.is_waiting(p: Panel) -> bool { !p.pending.is_empty() }
+
+/// Whether a command for the user runs or waits. Cutting it short could leave a half-made machine.
+pub fn Panel.must_finish(p: Panel) -> bool { !p.queued.is_empty() || (!p.pending.is_empty() && p.pending[0] != "snapshot") }
+
+/// Sends a command that waits for a refresh to end, because nobody will hear the answer.
+pub fn Panel.send_queued(mut p: Panel) { if !p.queued.is_empty() { p.outbox.push(std.mem.take(mut p.queued)) } }
+
+pub fn Panel.clock(p: Panel) -> f64 { p.now }
+
+/// Whether anything on the window moves by itself.
+pub fn Panel.is_flowing(p: Panel) -> bool {
+    if !p.visible || p.still || p.form.open { return false }
+    for v in p.vats { if !v.pool.is_still() { return true } }
+    false
+}
+
+/// Calm blood looks the same at a third of the frames and costs far less.
+pub fn Panel.frame_ms(p: Panel) -> f64 {
+    let power = 0.0
+    for v in p.vats { power = std.f64.max(power, v.pool.power) }
+    1000.0 / (8.0 + 18.0 * power)
+}
+
+/// Moves the blood on by `ms`.
+pub fn Panel.flow(mut p: Panel, ms: f64) {
+    let dt = std.f64.min(0.2, ms / 1000.0)
+    let settled = false
+    for v in mut p.vats {
+        if v.pool.is_still() { continue }
+        v.pool.step(dt)
+        if v.pool.is_still() { settled = true }
+    }
+    if settled { p.dirty = true }
+    for b in p.bars {
+        let at = p.streams[b.stream].offset + dt * (5.0 + 90.0 * pace(b.cpu))
+        p.streams[b.stream].offset = if at >= STREAM_PERIOD { at - STREAM_PERIOD } else { at }
+    }
+}
+
+/// Handles what is due: the next refresh, a tooltip or the caret.
+pub fn Panel.tick(mut p: Panel, now: f64) {
+    p.now = now
+    if p.refresh_at is .Some(at) && now >= at {
+        p.refresh_at = .None
+        p.refresh()
+    }
+    if p.tip_at is .Some(at) && now >= at {
+        p.tip_at = .None
+        p.tip = p.pointer
+        p.dirty = true
+    }
+    if p.form.open && now >= p.blink_at {
+        p.caret_on = !p.caret_on
+        p.blink_at = now + BLINK_MS
+        p.dirty = true
+    }
+}
+
+/// Milliseconds until `tick` has something to do.
+pub fn Panel.patience(p: Panel, now: f64) -> Option<f64> {
+    let soonest: Option<f64> = .None
+    for at in [p.refresh_at, p.tip_at, if p.form.open { .Some(p.blink_at) } else { .None }] {
+        if at is .Some(t) && (soonest is .None || t < (soonest ?? t)) { soonest = .Some(t) }
+    }
+    if soonest is .Some(t) { .Some(std.f64.max(0.0, t - now)) } else { .None }
+}
+
+priv fn Panel.show_caret(mut p: Panel) {
+    for f in mut p.form.fields { f.reveal(INPUT_ROOM) }
+    p.caret_on = true
+    p.blink_at = p.now + BLINK_MS
+    p.dirty = true
+}
+
+pub fn Panel.tip_text(p: Panel) -> str { p.hover_tip.clone() }
+
+priv fn Panel.drop_tip(mut p: Panel) {
+    p.tip_at = .None
+    if p.tip.is_some() { p.dirty = true }
+    p.tip = .None
+}
+
+priv fn Panel.spot_at(p: Panel, x: f64, y: f64) -> Option<u64> {
+    let i = p.spots.len()
+    while i > 0 {
+        i -= 1
+        if p.spots[i].at.has(x, y) && p.spots[i].clip.has(x, y) { return .Some(i) }
+    }
+    .None
+}
+
+/// Finds what lies under the pointer, also after the window changed below it.
+pub fn Panel.settle_hover(mut p: Panel) {
+    let under: Target = .Nothing
+    let tip = ""
+    if p.pointer is .Some(at) && p.spot_at(at.0, at.1) is .Some(i) && p.spots[i].enabled {
+        under = p.spots[i].target
+        tip = p.spots[i].tip.clone()
+    }
+    let over: Area = .None
+    if p.pointer is .Some(at) && at.1 >= MAIN.y && at.1 < MAIN.bottom() && !p.form.open { over = if p.rack.has(at.0, at.1) { .Rack } else { .Main } }
+    if under != p.hover || over != p.over {
+        p.hover = under
+        p.over = over
+        p.dirty = true
+    }
+    if tip != p.hover_tip {
+        p.drop_tip()
+        p.hover_tip = tip.clone()
+    }
+}
+
+pub fn Panel.motion(mut p: Panel, x: f64, y: f64, now: f64) {
+    p.now = now
+    p.pointer = .Some((x, y))
+    let before = p.hover_tip.clone()
+    p.settle_hover()
+    if p.hover_tip != before { p.clicked = false }
+    if !p.hover_tip.is_empty() && !p.clicked && p.tip.is_none() { p.tip_at = .Some(now + TIP_MS) }
+}
+
+pub fn Panel.leave(mut p: Panel) {
+    p.pointer = .None
+    p.pressed = .Nothing
+    p.settle_hover()
+}
+
+pub fn Panel.is_typing_over(p: Panel) -> bool { p.hover is .Input { .. } }
+pub fn Panel.is_clicking_over(p: Panel) -> bool { !(p.hover is .Nothing) && !(p.hover is .Header) && !(p.hover is .Input { .. }) }
+
+pub fn Panel.press(mut p: Panel, x: f64, now: f64) -> Effect {
+    p.now = now
+    p.drop_tip()
+    if p.hover == .Header { return .Move }
+    p.pressed = p.hover
+    p.clicked = true
+    p.ring = false
+    let was = std.mem.replace(mut p.focus, p.hover)
+    p.dirty = true
+    if p.hover is .Input { index } {
+        p.place_caret(index, x, was == p.hover)
+        p.show_caret()
+    }
+    .Nothing
+}
+
+pub fn Panel.release(mut p: Panel, now: f64) -> Effect {
+    p.now = now
+    let was = std.mem.replace(mut p.pressed, .Nothing)
+    if was == .Nothing || was != p.hover || was is .Input { .. } { return .Nothing }
+    p.activate(was)
+}
+
+pub fn Panel.wheel(mut p: Panel, dy: f64) {
+    if p.form.open { return }
+    let rack = std.f64.min(std.f64.max(p.rack_scroll + dy, 0.0), p.rack_room)
+    if p.over == .Rack && rack != p.rack_scroll {
+        p.rack_scroll = rack
+        p.dirty = true
+        return
+    }
+    let main = std.f64.min(std.f64.max(p.main_scroll + dy, 0.0), p.main_room)
+    if main != p.main_scroll {
+        p.main_scroll = main
+        p.dirty = true
+    }
+}
+
+priv fn Panel.activate(mut p: Panel, t: Target) -> Effect {
+    let name = if p.current() is .Some(q) { q.name } else { "" }
+    match t {
+        .Close => return .Close,
+        .New | .First => p.open_form(),
+        .Dismiss => p.error = "",
+        .Vial { index } => {
+            if index < p.profiles.len() { p.selected = p.profiles[index].name.clone() }
+            p.reveal = t
+        },
+        .Container { index } => {
+            if p.current() is .Some(q) && index < q.containers.len() {
+                let c = q.containers[index].clone()
+                p.act([if c.is_on() { "container-stop" } else { "container-start" }, name, c.id])
+            }
+        },
+        .Ssh => p.act(["ssh", name]),
+        .Restart => p.act(["restart", name]),
+        .Power => {
+            let on = if p.current() is .Some(q) { q.is_on() } else { false }
+            p.act([if on { "stop" } else { "start" }, name])
+        },
+        .Cancel => p.close_form(),
+        .Create => p.submit(),
+        .Nothing | .Header | .Input { .. } => (),
+    }
+    p.dirty = true
+    .Nothing
+}
+
+priv fn Panel.open_form(mut p: Panel) {
+    let first = if p.profiles.is_empty() { "default" } else { "" }
+    let fields: Vec<Field> = [Field.of(first, 32), Field.of("4", 5), Field.of("8", 5), Field.of("60", 5)]
+    p.form = Form { open: true, fields }
+    p.focus = .Input { index: 0 }
+    p.ring = false
+    p.drop_tip()
+    p.show_caret()
+}
+
+priv fn Panel.close_form(mut p: Panel) {
+    p.form = Form {}
+    p.focus = .Nothing
+    p.dirty = true
+    p.refresh()
+}
+
+/// The first field that the vial command would refuse, and why.
+priv fn Panel.objection(p: Panel) -> Option<(u64, str)> {
+    let name = p.form.fields[0].text.clone()
+    if name.is_empty() { return .Some((0, "Enter a name for the profile.")) }
+    if !is_profile_name(name) { return .Some((0, "Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit.")) }
+    if p.find(name).is_some() { return .Some((0, "That profile already exists.")) }
+    for i in 0..3 {
+        let (what, low, high) = LIMITS[i]
+        let n = std.num.parse_u64(p.form.fields[i + 1].text) ?? 0
+        if n < low || n > high { return .Some((i + 1, "$what must be from $low to $high.")) }
+    }
+    .None
+}
+
+priv fn Panel.submit(mut p: Panel) {
+    if p.objection() is .Some(no) {
+        p.form.wrong = no.0
+        p.form.problem = no.1.clone()
+        p.focus = .Input { index: no.0 }
+        p.show_caret()
+        return
+    }
+    let args: Vec<str> = ["create"]
+    for f in p.form.fields { args.push(f.text.clone()) }
+    p.form = Form {}
+    p.focus = .Nothing
+    p.act(move args)
+}
+
+priv fn Panel.place_caret(mut p: Panel, index: u64, x: f64, focused: bool) {
+    let left = 0.0
+    for s in p.spots { if s.target == (Target.Input { index }) { left = s.at.x + INPUT_PAD } }
+    if !p.form.open { return }
+    if !focused { p.form.fields[index].from = 0 }
+    p.form.fields[index].point(p.form.fields[index].from.to_f64() + std.f64.round((x - left) / INPUT_ADVANCE))
+}
+
+/// Moves the keyboard focus to the next thing that can be used.
+priv fn Panel.step_focus(mut p: Panel, back: bool) {
+    let list: Vec<Target> = []
+    for s in p.spots { if s.enabled && !(s.target is .Nothing) && !(s.target is .Header) { list.push(s.target) } }
+    if list.is_empty() { return }
+    let n = list.len()
+    let to = if back { n - 1 } else { 0 }
+    for i in 0..n { if list[i] == p.focus { to = if back { (i + n - 1) % n } else { (i + 1) % n } } }
+    p.focus = list[to]
+    p.reveal = list[to]
+    p.ring = true
+    if list[to] is .Input { index } { p.form.fields[index].select_all() }
+    p.show_caret()
+}
+
+/// How far to scroll so that `at` shows in `view`. Something too tall shows its top.
+priv fn into_view(scroll: f64, room: f64, at: Rect, view: Rect) -> f64 {
+    let above = std.f64.max(0.0, view.y - at.y)
+    let below = std.f64.max(0.0, std.f64.min(at.bottom() - view.bottom(), at.y - view.y))
+    std.f64.min(std.f64.max(scroll + below - above, 0.0), room)
+}
+
+/// Scrolls so that the target asked for lies in view. Returns whether anything moved.
+pub fn Panel.scroll_to_reveal(mut p: Panel) -> bool {
+    let want = std.mem.replace(mut p.reveal, .Nothing)
+    if want == .Nothing { return false }
+    let before = (p.main_scroll, p.rack_scroll)
+    for s in p.spots {
+        if s.target != want { continue }
+        let at = s.at
+        let view = s.clip
+        if want is .Vial { .. } {
+            p.rack_scroll = into_view(p.rack_scroll, p.rack_room, at, p.rack)
+            at.y -= p.rack_scroll - before.1
+            view = MAIN
+        }
+        p.main_scroll = into_view(p.main_scroll, p.main_room, at, view)
+        break
+    }
+    before != (p.main_scroll, p.rack_scroll)
+}
+
+/// Changes a number field by one step and stays within its limits.
+priv fn Panel.nudge(mut p: Panel, index: u64, up: bool) {
+    let n = std.num.parse_u64(p.form.fields[index].text) ?? 0
+    let next = if up { n + 1 } else { std.num.max(n, 1) - 1 }
+    p.form.fields[index] = Field.of("${std.num.min(std.num.max(next, LIMITS[index - 1].1), LIMITS[index - 1].2)}", p.form.fields[index].max)
+}
+
+priv fn Panel.edit(mut p: Panel, index: u64, sym: u32, ctrl: bool) {
+    match sym {
+        KEY_BACKSPACE => {
+            p.form.problem = ""
+            if ctrl { p.form.fields[index].clear() } else { p.form.fields[index].backspace() }
+        },
+        KEY_DELETE => {
+            p.form.problem = ""
+            p.form.fields[index].delete()
+        },
+        KEY_LEFT => p.form.fields[index].left(),
+        KEY_RIGHT => p.form.fields[index].right(),
+        KEY_HOME => p.form.fields[index].home(),
+        KEY_END => p.form.fields[index].end(),
+        'a' => { if ctrl { p.form.fields[index].select_all() } },
+        _ => (),
+    }
+}
+
+pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
+    p.now = now
+    p.drop_tip()
+    if sym == KEY_TAB || sym == KEY_BACK_TAB {
+        p.step_focus(sym == KEY_BACK_TAB)
+        return .Nothing
+    }
+    if sym == KEY_ESCAPE {
+        if p.form.open { p.close_form() } else { p.error = "" }
+        p.dirty = true
+        return .Nothing
+    }
+    let enter = sym == KEY_RETURN || sym == KEY_ENTER
+    if p.focus is .Input { index } {
+        if enter {
+            p.submit()
+            return .Nothing
+        }
+        if index > 0 && (sym == KEY_UP || sym == KEY_DOWN) { p.nudge(index, sym == KEY_UP) }
+        p.edit(index, sym, ctrl)
+        p.show_caret()
+        return .Nothing
+    }
+    if !enter && sym != ' ' { return .Nothing }
+    let focus = p.focus
+    let usable = false
+    for s in p.spots { if s.target == focus && s.enabled { usable = true } }
+    if usable { p.activate(focus) } else { .Nothing }
+}
+
+pub fn Panel.text(mut p: Panel, cp: u32, now: f64) {
+    p.now = now
+    let .Input { index } = p.focus else { return }
+    if index > 0 && (cp < '0' || cp > '9') { return }
+    p.form.problem = ""
+    p.form.fields[index].insert(cp)
+    p.show_caret()
+}

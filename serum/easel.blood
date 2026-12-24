@@ -1,0 +1,99 @@
+/// Drawing in CSS pixels. The easel knows how many device pixels each one takes.
+namespace serum
+
+pub struct Easel {
+    pub c: Canvas
+    pub scale: f64
+    fonts: Fonts
+    art: Art
+}
+
+pub fn Easel.load(folder: str) -> Easel needs { std.sys.Fs } fails { FontError, image.Error, std.sys.IoError } {
+    Easel { c: Canvas.new(0, 0), scale: 1.0, fonts: Fonts.load(folder)?, art: Art.load(folder)? }
+}
+
+pub fn Easel.device(e: Easel, r: Rect) -> Rect { Rect { x: r.x * e.scale, y: r.y * e.scale, w: r.w * e.scale, h: r.h * e.scale } }
+
+/// A one pixel line, never thinner than one device pixel.
+priv fn Easel.hair(e: Easel) -> f64 { std.f64.max(1.0, std.f64.floor(e.scale + 0.01)) }
+
+priv fn Easel.sized(e: Easel, t: Type) -> Type { Type { face: t.face, size: t.size * e.scale } }
+
+pub fn Easel.fill(mut e: Easel, r: Rect, radius: f64, color: u32) { e.c.fill(e.device(r).snap(), radius * e.scale, color) }
+
+pub fn Easel.outline(mut e: Easel, r: Rect, radius: f64, color: u32) { e.c.border(e.device(r).snap(), radius * e.scale, e.hair(), color) }
+
+/// A line along the bottom edge of `r`.
+pub fn Easel.rule(mut e: Easel, r: Rect, color: u32) {
+    let d = e.device(r).snap()
+    e.c.fill(Rect { x: d.x, y: d.bottom() - e.hair(), w: d.w, h: e.hair() }, 0.0, color)
+}
+
+pub fn Easel.slope(mut e: Easel, r: Rect, radius: f64, degrees: f64, from: u32, to: u32, stop: f64) {
+    let d = e.device(r).snap()
+    e.c.fill_gradient(d, radius * e.scale, css_gradient(d, degrees, from, to, stop))
+}
+
+pub fn Easel.shadow(mut e: Easel, r: Rect, radius: f64, drop: f64, blur: f64, color: u32) {
+    let d = e.device(Rect { x: r.x, y: r.y + drop, w: r.w, h: r.h })
+    e.c.shadow(d, radius * e.scale, blur * e.scale, color)
+}
+
+pub fn Easel.width(e: Easel, t: Type, text: str) -> f64 { e.fonts.width(e.sized(t), text) / e.scale }
+
+pub fn Easel.put(mut e: Easel, t: Type, text: str, x: f64, cy: f64, color: u32) -> f64 {
+    e.fonts.put(mut e.c, e.sized(t), text, x * e.scale, cy * e.scale, color) / e.scale
+}
+
+pub fn Easel.put_right(mut e: Easel, t: Type, text: str, right: f64, cy: f64, color: u32) -> f64 {
+    let w = e.width(t, text)
+    e.put(t, text, right - w, cy, color)
+}
+
+pub fn Easel.put_center(mut e: Easel, t: Type, text: str, cx: f64, cy: f64, color: u32) -> f64 {
+    let w = e.width(t, text)
+    e.put(t, text, cx - w * 0.5, cy, color)
+}
+
+pub fn Easel.fit(e: Easel, t: Type, text: str, max: f64) -> str { e.fonts.fit(e.sized(t), text, max * e.scale) }
+pub fn Easel.wrap(e: Easel, t: Type, text: str, max: f64) -> Vec<str> { e.fonts.wrap(e.sized(t), text, max * e.scale) }
+
+pub fn Easel.icon(mut e: Easel, i: Icon, cx: f64, cy: f64, size: f64, color: u32) {
+    let w = size * e.scale
+    let h = if i == .Logo { w * 46.0 / 35.0 } else { w }
+    e.art.icon(mut e.c, i, cx * e.scale, cy * e.scale, w, h, color)
+}
+
+/// The dot that says whether something runs.
+pub fn Easel.signal(mut e: Easel, x: f64, cy: f64, on: bool) {
+    let r = Rect { x, y: cy - 4.0, w: 8.0, h: 8.0 }
+    if on {
+        e.shadow(r.grow(1.0), 5.0, 0.0, 9.0, 0xf42e4167)
+        e.fill(r, 4.0, 0xff3347ff)
+    } else {
+        e.outline(r, 4.0, 0x856568ff)
+    }
+}
+
+/// Limits drawing to `r`, or to nothing when it lies outside the canvas.
+pub fn Easel.clip(mut e: Easel, r: Rect) { e.c.clip_to(e.device(r)) }
+
+/// Whole pixels for a vial. Every vial of one size gets the same number of them.
+pub fn Easel.vial_box(e: Easel, r: Rect) -> Rect {
+    let d = e.device(r)
+    Rect { x: std.f64.round(d.x), y: std.f64.round(d.y), w: std.f64.round(d.w), h: std.f64.round(d.h) }
+}
+
+pub fn Easel.vial(mut e: Easel, r: Rect, side: Glass) { e.art.vial(mut e.c, e.vial_box(r), side) }
+
+/// The window's own background, which only depends on its size.
+pub fn Easel.backdrop(mut e: Easel, w: f64, h: f64) -> Canvas {
+    let full = Rect { x: 0.0, y: 0.0, w, h }
+    let d = e.device(full).snap()
+    let keep = std.mem.replace(mut e.c, Canvas.new(d.w.to_i64(), d.h.to_i64()))
+    e.slope(full, 0.0, 125.0, 0x160d10ff, 0x0e0b0dff, 0.62)
+    e.c.wash((w - 1.0) * e.scale, e.scale, w * 0.75 * e.scale, h * 0.45 * e.scale, 0x65101f66)
+    let ink = e.art.splash(std.f64.round(336.0 * e.scale).to_i64())
+    e.c.draw(ink, std.f64.round(93.0 * e.scale).to_i64(), std.f64.round(-55.0 * e.scale).to_i64())
+    std.mem.replace(mut e.c, move keep)
+}

@@ -1,0 +1,193 @@
+/// The vial's glass, the logo and the icons, drawn once per size from SVG.
+namespace serum
+
+pub const GLASS_RATIO: f64 = 0.5529411764705883
+
+@derive(Copy, Eq)
+pub enum Icon { Stop, Start, Terminal, Reset, Plus, Cross, Logo }
+
+/// The two sides of a vial, with the blood between them.
+@derive(Copy, Eq)
+pub enum Glass { Back, Front, LitFront }
+
+priv const GLASS_BACK: str = """
+<ellipse cx="47" cy="159" rx="37" ry="5" fill="#080407" opacity=".6"/>
+<path d="M23 21v9q0 3-6 7-5 3-5 10v100q0 12 11 13 24 3 48 0 11-1 11-13V47q0-7-5-10-6-4-6-7v-9Z" fill="url(#body)" stroke="url(#edge)" stroke-width="1.9"/>
+<ellipse cx="47" cy="44" rx="33" ry="6" fill="none" stroke="#fff" stroke-opacity=".15"/>
+"""
+
+priv fn stops(colors: str) -> str {
+    let list = colors.split(" ")
+    let out = ""
+    for i in 0..list.len() {
+        let c = list[i]
+        let opacity = if c.len() > 6 { c[6..].clone() } else { "1" }
+        out.push("<stop offset=\"${i.to_f64() / (list.len() - 1).to_f64()}\" stop-color=\"#${c[..6]}\" stop-opacity=\"$opacity\"/>")
+    }
+    out
+}
+
+priv fn gradients() -> str {
+    let metal = stops("514548 f3e7e4 97878a ebdcd9 bcb0b3 786c72 5d5157 9d8a8b 504449 302b31 a69090")
+    let body = stops("efe6eb.7 cbb9c1.3 ffffff.09 ffffff.21 ffffff.03 130b11.32 372a31.5 ffffff.38 ffffff.12")
+    let edge = stops("ffffff.76 ffffff.08 ffffff.01 ffffff.5")
+    "<defs><linearGradient id=\"metal\">$metal</linearGradient><linearGradient id=\"body\">$body</linearGradient><linearGradient id=\"edge\" x2=\"0\" y2=\"1\">$edge</linearGradient></defs>"
+}
+
+/// Everything in front of the blood. A running machine lights the bottom of its vial.
+priv fn glass_front(lit: bool) -> str {
+    let out = """
+    <path d="M17 48v91m4-96 4-5" stroke="#fff" stroke-width="2.2" stroke-linecap="round" fill="none" opacity=".72"/>
+    <rect x="23" y="47" width="6" height="96" rx="3" fill="url(#edge)" opacity=".48"/>
+    <path d="M78 52v86m-5-96-5-5" stroke="#fff" stroke-width="1.7" fill="none" opacity=".54"/>
+    """
+    let foot = if lit { "#ff6165" } else { "#ede2ec" }
+    out.push("<path d=\"M16 148q1 9 15 9h31q13 0 16-9\" stroke=\"$foot\" stroke-width=\"2\" fill=\"none\" opacity=\".72\"/>")
+    for i in 0..11 {
+        let long: u64 = if i % 5 == 0 { 13 } else { 6 }
+        out.push("<path d=\"M68 ${57 + i * 8}h-$long\" stroke=\"#fff\" stroke-opacity=\".73\" stroke-width=\"1.4\"/>")
+    }
+    out.push("<rect x=\"23\" y=\"22\" width=\"48\" height=\"10\" rx=\"3\" fill=\"url(#metal)\" opacity=\".65\"/><rect x=\"18\" y=\"5\" width=\"58\" height=\"21\" rx=\"4\" fill=\"url(#metal)\"/>")
+    for i in 0..28 { out.push("<path d=\"M${20 + i * 2} 8v14\" stroke=\"#180b11\" stroke-opacity=\".51\" stroke-width=\".88\"/>") }
+    out.push("<path d=\"M21 6h51\" stroke=\"#fff\" stroke-opacity=\".73\"/><path d=\"M20 24h54\" stroke=\"#261c1d\" stroke-width=\"2\"/>")
+    out
+}
+
+priv fn icon_body(i: Icon) -> str {
+    let line = "fill=\"none\" stroke=\"#fff\" stroke-width=\"1.8\" stroke-linecap=\"round\" stroke-linejoin=\"round\""
+    match i {
+        .Stop => "<path fill=\"#fff\" stroke=\"#fff\" stroke-width=\"1.8\" stroke-linejoin=\"round\" d=\"M6 6h12v12H6z\"/>",
+        .Start => "<path fill=\"#fff\" stroke=\"#fff\" stroke-width=\"1.8\" stroke-linejoin=\"round\" d=\"M6 4v16l14-8z\"/>",
+        .Terminal => "<path $line d=\"m4 6 6 6-6 6m8 0h9\"/>",
+        .Reset => "<path $line d=\"M4 11a8.3 8.3 0 1 1 1.3 6M4 5v6h6\"/>",
+        .Plus => "<path $line d=\"M4 12h16M12 4v16\"/>",
+        .Cross => "<path $line d=\"M5 5l14 14M19 5 5 19\"/>",
+        .Logo => "<path fill=\"#fff\" fill-rule=\"evenodd\" d=\"M7 1h18v5H7zM9 8h14v10l8 16q2 6-5 6H6q-7 0-5-6l8-16Zm5 0v11l-4 8q4-3 12 0l-4-8V8Z\"/>",
+    }
+}
+
+priv fn icon_index(i: Icon) -> u64 { match i { .Stop => 0, .Start => 1, .Terminal => 2, .Reset => 3, .Plus => 4, .Cross => 5, .Logo => 6 } }
+
+pub struct Art {
+    splatter: Canvas
+    icons: Map<u64, Mask>
+    glass: Map<u64, Canvas>
+}
+
+pub fn Art.load(folder: str) -> Art needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let img = image.decode(std.sys.Fs.read(std.path.join(folder, "splatter.webp"))?, image.Caps.default())?
+    Art { splatter: Canvas.from_rgba(img.w.to_i64(), img.h.to_i64(), img.pixels), icons: Map.new(), glass: Map.new() }
+}
+
+priv fn render_svg(view_box: str, body: str, w: i64, h: i64) -> Canvas {
+    let text = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"$view_box\">$body</svg>"
+    if (try svg.render(std.bytes.of_str(text), w.to_u64(), h.to_u64())).ok() is .Some(s) { Canvas.from_rgba(w, h, s.pixels) } else { Canvas.new(w, h) }
+}
+
+/// Draws an icon centered on (cx, cy).
+pub fn Art.icon(mut a: Art, mut c: Canvas, i: Icon, cx: f64, cy: f64, w: f64, h: f64, color: u32) {
+    let iw = imax(1, std.f64.round(w).to_i64())
+    let ih = imax(1, std.f64.round(h).to_i64())
+    let key = (icon_index(i) << 32) | (iw.to_u64() << 16) | ih.to_u64()
+    if !a.icons.contains(key) {
+        let drawn = render_svg(if i == .Logo { "0 0 32 42" } else { "0 0 24 24" }, icon_body(i), iw, ih)
+        let m = Mask { w: iw, h: ih, a: [] }
+        for p in drawn.px { m.a.push((p >> 24u32).to_u8()) }
+        a.icons.insert(key, m)
+    }
+    if a.icons.get_view(key) is .Some(m) {
+        c.mask(m, std.f64.round(cx - iw.to_f64() * 0.5).to_i64(), std.f64.round(cy - ih.to_f64() * 0.5).to_i64(), color)
+    }
+}
+
+/// Draws one side of a vial that fills `r`, which must sit on whole pixels.
+pub fn Art.vial(mut a: Art, mut c: Canvas, r: Rect, side: Glass) {
+    let layer: u64 = match side { .Back => 0, .Front => 1, .LitFront => 2 }
+    let w = r.w.to_i64()
+    let h = r.h.to_i64()
+    let key = (layer << 32) | (w.to_u64() << 16) | h.to_u64()
+    if !a.glass.contains(key) {
+        let body = if side == .Back { GLASS_BACK } else { glass_front(side == .LitFront) }
+        a.glass.insert(key, render_svg("0 0 94 170", "${gradients()}$body", w, h))
+    }
+    if a.glass.get_view(key) is .Some(g) { c.draw(g, r.x.to_i64(), r.y.to_i64()) }
+}
+
+/// The splatter behind the header, `w` pixels wide. It fades out before it reaches the title.
+pub fn Art.splash(a: Art, w: i64) -> Canvas {
+    let h = imax(1, (w * a.splatter.h + a.splatter.w / 2) / a.splatter.w)
+    let out = shrink(a.splatter, w, h)
+    for y in 0..h {
+        let down = (y.to_f64() + 0.5) / h.to_f64()
+        for x in 0..w {
+            let across = (x.to_f64() + 0.5) / w.to_f64()
+            let i = (y * w + x).to_u64()
+            out.px[i] = scale_px(out.px[i], cov8(clamp01((across - 0.25) / 0.22) * clamp01((0.92 - down) / 0.36)))
+        }
+    }
+    out
+}
+
+/// Area-weighted resize, first across and then down.
+pub fn shrink(src: Canvas, w: i64, h: i64) -> Canvas {
+    let across = Vec.filled<f32>((w * src.h * 4).to_u64(), 0.0)
+    let sx = src.w.to_f64() / w.to_f64()
+    let x: i64 = 0
+    while x < w {
+        for t in taps(x, sx, src.w) {
+            let y: i64 = 0
+            while y < src.h {
+                let p = src.px[(y * src.w + t.0).to_u64()]
+                if p != 0u32 {
+                    let o = ((y * w + x) * 4).to_u64()
+                    across[o] += (p >> 24u32).to_f32() * t.1
+                    across[o + 1] += ((p >> 16u32) & 255u32).to_f32() * t.1
+                    across[o + 2] += ((p >> 8u32) & 255u32).to_f32() * t.1
+                    across[o + 3] += (p & 255u32).to_f32() * t.1
+                }
+                y += 1
+            }
+        }
+        x += 1
+    }
+    let out = Canvas.new(w, h)
+    let sy = src.h.to_f64() / h.to_f64()
+    let y: i64 = 0
+    while y < h {
+        let rows = taps(y, sy, src.h)
+        let x: i64 = 0
+        while x < w {
+            let v: [f32; 4] = [0.5, 0.5, 0.5, 0.5]
+            for t in rows {
+                let o = ((t.0 * w + x) * 4).to_u64()
+                for k in 0..4 { v[k] += across[o + k] * t.1 }
+            }
+            out.px[(y * w + x).to_u64()] = (byte(v[0]) << 24u32) | (byte(v[1]) << 16u32) | (byte(v[2]) << 8u32) | byte(v[3])
+            x += 1
+        }
+        y += 1
+    }
+    out
+}
+
+@inline
+priv fn byte(v: f32) -> u32 { if v >= 255.0 { 255u32 } else { v.to_u32() } }
+
+/// Source positions and weights behind destination pixel `at`.
+priv fn taps(at: i64, scale: f64, len: i64) -> Vec<(i64, f32)> {
+    let out: Vec<(i64, f32)> = []
+    let reach = std.f64.max(scale, 1.0)
+    let mid = (at.to_f64() + 0.5) * scale
+    let i = std.f64.floor(mid - reach).to_i64()
+    let sum = 0.0
+    while i.to_f64() < mid + reach {
+        let w = 1.0 - std.f64.abs(i.to_f64() + 0.5 - mid) / reach
+        if w > 0.0 && i >= 0 && i < len {
+            out.push((i, w.to_f32()))
+            sum += w
+        }
+        i += 1
+    }
+    for t in mut out { t = (t.0, t.1 / sum.to_f32()) }
+    out
+}

@@ -1,0 +1,282 @@
+/// The blood in the vials and bars. It rises with memory use and moves faster with CPU use.
+/// Positions inside a vial use a space of 58 by 115, and time is in seconds.
+namespace serum
+
+priv const FLOW_W: f64 = 58.0
+priv const FLOW_H: f64 = 115.0
+priv const COLUMNS: u64 = 40
+priv const KNOTS: u64 = 10
+pub const STREAM_PERIOD: f64 = 96.0
+
+@derive(Copy)
+struct Clot { x: f64, y: f64, turn: f64, size: f64 }
+
+@derive(Copy)
+struct Cell { x: f64, y: f64, size: f64 }
+
+/// What one vial holds. `level` and `power` run from 0 to 1 and glide to `target` and `load`.
+pub struct Pool {
+    pub level: f64 = 0.0
+    pub power: f64 = 0.0
+    pub target: f64 = 0.0
+    pub load: f64 = 0.0
+    phase: f64
+    stain: Vec<f64>
+    cling: Vec<f64>
+    clots: Vec<Clot>
+    cells: Vec<Cell>
+}
+
+@derive(Copy)
+struct Dice { n: u32 }
+
+@overflow(wrap)
+priv fn Dice.roll(mut d: Dice) -> f64 {
+    d.n = d.n * 1664525u32 + 1013904223u32
+    d.n.to_f64() / 4294967296.0
+}
+
+/// Every name starts its blood somewhere else.
+@overflow(wrap)
+priv fn Dice.of(name: str) -> Dice {
+    let n: u32 = 7
+    for b in std.bytes.of_str(name) { n = n * 31u32 + b.to_u32() }
+    Dice { n }
+}
+
+/// Blood runs down the glass in a few uneven fingers.
+priv fn fingers(mut d: Dice) -> Vec<f64> {
+    let knots: Vec<f64> = []
+    for _ in 0..KNOTS {
+        let v = d.roll()
+        knots.push(v * v)
+    }
+    let out: Vec<f64> = []
+    for i in 0..COLUMNS + 1 {
+        let at = i.to_f64() / COLUMNS.to_f64() * 8.0
+        let k = std.f64.floor(at).to_u64()
+        let blend = 0.5 - 0.5 * std.f64.cos(3.141592653589793 * (at - k.to_f64()))
+        out.push(knots[k] * (1.0 - blend) + knots[k + 1] * blend)
+    }
+    out
+}
+
+pub fn Pool.of(name: str) -> Pool {
+    let d = Dice.of(name)
+    let phase = d.roll() * 9.0
+    let cling = fingers(mut d)
+    let clots: Vec<Clot> = []
+    for _ in 0..5 { clots.push(Clot { x: d.roll(), y: d.roll(), turn: d.roll() * 6.0, size: 0.5 + d.roll() }) }
+    let cells: Vec<Cell> = []
+    for _ in 0..14 { cells.push(Cell { x: d.roll() * 2.0 - 1.0, y: d.roll(), size: 0.5 + d.roll() * 1.1 }) }
+    Pool { phase, stain: Vec.filled<f64>(COLUMNS + 1, FLOW_H), cling, clots, cells }
+}
+
+/// Small loads stay visible because the pace follows the square root.
+pub fn pace(cpu: u64) -> f64 { std.f64.sqrt(clamp01(cpu.to_f64() / 100.0)) }
+
+pub fn Pool.is_still(p: Pool) -> bool { p.target == 0.0 && p.level == 0.0 }
+
+priv fn approach(value: f64, target: f64, rate: f64, dt: f64) -> f64 { target + (value - target) * std.f64.exp(-rate * dt) }
+
+/// Height of the surface over a column, near the front of the glass for `depth` 1 and near the back for -1.
+priv fn Pool.surface(p: Pool, column: u64, depth: f64) -> f64 {
+    let u = 2.0 * column.to_f64() / COLUMNS.to_f64() - 1.0
+    let rim = 4.2 * depth * std.f64.sqrt(1.0 - u * u)
+    let reach = std.f64.min(1.0, p.level * 4.0) * (0.7 + 6.5 * p.power)
+    let t = p.phase
+    let wave = u * std.f64.sin(t) + 0.4 * std.f64.sin(2.4 * u - 1.7 * t + depth) + 0.22 * p.power * std.f64.sin(6.0 * u + 2.9 * t + 2.0 * depth)
+    std.f64.max(2.0, FLOW_H * (1.0 - p.level) + rim + reach * wave)
+}
+
+pub fn Pool.step(mut p: Pool, dt: f64) {
+    p.level = approach(p.level, p.target, 1.3, dt)
+    if p.target == 0.0 && p.level < 0.004 {
+        p.level = 0.0
+        p.stain = Vec.filled<f64>(COLUMNS + 1, FLOW_H)
+        return
+    }
+    p.power = approach(p.power, p.load, 0.9, dt)
+    p.phase += dt * (1.1 + 5.5 * p.power)
+    for i in 0..COLUMNS + 1 {
+        let dry = 1.0 - p.cling[i]
+        p.stain[i] = std.f64.min(p.stain[i] + (2.0 + 14.0 * dry * dry) * dt, p.surface(i, -1.0))
+    }
+    for c in mut p.clots { c.turn += dt * (0.25 + 2.6 * p.power) / c.size }
+    for c in mut p.cells {
+        c.y -= dt * (0.03 + 0.5 * p.power) * c.size
+        if c.y < 0.0 { c.y = 1.0 }
+    }
+}
+
+/// Color channels from 0 to 255 and alpha from 0 to 1, not premultiplied.
+@derive(Copy)
+struct Tint { r: f64, g: f64, b: f64, a: f64 }
+
+priv fn tint(c: u32) -> Tint {
+    Tint { r: (c >> 24u32).to_f64(), g: ((c >> 16u32) & 255u32).to_f64(), b: ((c >> 8u32) & 255u32).to_f64(), a: (c & 255u32).to_f64() / 255.0 }
+}
+
+@inline
+priv fn Tint.mix(a: Tint, b: Tint, t: f64) -> Tint {
+    Tint { r: a.r + (b.r - a.r) * t, g: a.g + (b.g - a.g) * t, b: a.b + (b.b - a.b) * t, a: a.a + (b.a - a.a) * t }
+}
+
+@inline
+priv fn Tint.over(top: Tint, under: Tint) -> Tint { under.mix(Tint { r: top.r, g: top.g, b: top.b, a: 1.0 }, top.a) }
+
+/// Premultiplied ARGB.
+@inline
+priv fn Tint.packed(t: Tint) -> u32 { pack4((t.a * 255.0, t.r * t.a, t.g * t.a, t.b * t.a)) }
+
+/// Evenly spaced colors.
+priv fn ramp(colors: [u32], t: f64) -> Tint {
+    let at = clamp01(t) * (colors.len() - 1).to_f64()
+    let i = std.num.min(std.f64.floor(at).to_u64(), colors.len() - 2)
+    tint(colors[i]).mix(tint(colors[i + 1]), at - i.to_f64())
+}
+
+/// How much of pixel `y` lies between two heights.
+@inline
+priv fn band(y: i64, top: f64, bottom: f64) -> f64 {
+    clamp01(std.f64.min(y.to_f64() + 1.0, bottom) - std.f64.max(y.to_f64(), top))
+}
+
+/// Heights over one device column.
+@derive(Copy)
+struct Slice { stain: f64, back: f64, front: f64, shine: bool }
+
+/// Where the blood goes on the canvas, in device pixels. `radius` rounds the bottom corners.
+priv struct Well { r: Rect, shape: Shape }
+
+/// Glass covers this much of column `x` and row `y`. Only the bottom corners are round.
+priv fn Well.cover(w: Well, x: i64, y: i64) -> f64 {
+    let side = clamp01(std.f64.min(x.to_f64() + 1.0, w.r.right()) - std.f64.max(x.to_f64(), w.r.x))
+    if y.to_f64() + 0.5 < w.r.bottom() - w.shape.radius { return side }
+    std.f64.min(side, clamp01(0.5 - w.shape.dist(x, y)))
+}
+
+priv fn Pool.slices(p: Pool, r: Rect, x0: i64, x1: i64) -> Vec<Slice> {
+    let fronts: Vec<f64> = []
+    let backs: Vec<f64> = []
+    for i in 0..COLUMNS + 1 {
+        fronts.push(p.surface(i, 1.0))
+        backs.push(p.surface(i, -1.0))
+    }
+    let out: Vec<Slice> = []
+    for x in x0..x1 {
+        let at = clamp01((x.to_f64() + 0.5 - r.x) / r.w) * COLUMNS.to_f64()
+        let i = std.num.min(std.f64.floor(at).to_u64(), COLUMNS - 1)
+        let t = at - i.to_f64()
+        out.push(Slice {
+            stain: p.stain[i] + (p.stain[i + 1] - p.stain[i]) * t,
+            back: backs[i] + (backs[i + 1] - backs[i]) * t,
+            front: fronts[i] + (fronts[i + 1] - fronts[i]) * t,
+            shine: at >= 4.0 && at <= 27.0,
+        })
+    }
+    out
+}
+
+/// Deep color behind the surface, before the clots.
+priv fn Pool.body(p: Pool, x: f64, y: f64, side: Tint, spots: [(f64, f64, f64)]) -> Tint {
+    let c = side
+    for i in 0..spots.len() {
+        let (cx, cy, size) = spots[i]
+        let dx = x - cx
+        let dy = y - cy
+        let d2 = dx * dx + dy * dy
+        if d2 >= size * size { continue }
+        let glow = tint(if i % 2 == 0 { 0x2400088c } else { 0xfa23418c })
+        glow.a *= 1.0 - std.f64.sqrt(d2) / size
+        c = glow.over(c)
+    }
+    let top = FLOW_H * (1.0 - p.level)
+    ramp([0xff3a5540, 0x00000000, 0x1a000699], (y - top) / (FLOW_H - top)).over(c)
+}
+
+/// Draws the blood inside `r`, which is in device pixels.
+pub fn Pool.draw(p: Pool, mut c: Canvas, r: Rect, radius: f64) {
+    if p.level == 0.0 { return }
+    let w = Well { r, shape: Shape.of(r, radius) }
+    let area = c.span(r)
+    if area.x0 >= area.x1 || area.y0 >= area.y1 { return }
+    let slices = p.slices(r, area.x0, area.x1)
+    let sy = FLOW_H / r.h
+    let top = FLOW_H * (1.0 - p.level)
+    let spots: Vec<(f64, f64, f64)> = []
+    for k in p.clots {
+        let x = FLOW_W * (0.5 + 0.42 * std.f64.sin(k.turn + k.x * 6.0))
+        let y = top + (FLOW_H - top) * (0.5 + 0.5 * std.f64.cos(k.turn * 0.7 + k.y * 6.0))
+        spots.push((x, y, 15.0 + 13.0 * k.size))
+    }
+    for x in area.x0..area.x1 {
+        let s = slices[(x - area.x0).to_u64()]
+        let u = (x.to_f64() + 0.5 - r.x) / r.w
+        let stain = ramp([0x6e0518d9, 0x960c22a6, 0x960c228c, 0x5c0413d9], u).packed()
+        let side = ramp([0x40040fff, 0x9c0a20ff, 0xc81230ff, 0x8c081cff, 0x30020bff], u)
+        let face = ramp([0x680618ff, 0xbd142eff, 0xe3263fff, 0x8a0a1fff], u).packed()
+        let back = r.y + s.back / sy
+        let front = r.y + s.front / sy
+        let from = r.y + s.stain / sy
+        for y in imax(area.y0, std.f64.floor(std.f64.min(from, back)).to_i64())..area.y1 {
+            let inside = w.cover(x, y)
+            if inside == 0.0 { continue }
+            c.blend(x, y, stain, cov8(band(y, from, back) * inside))
+            let deep = band(y, front, r.bottom())
+            if deep > 0.0 { c.blend(x, y, p.body(u * FLOW_W, (y.to_f64() + 0.5 - r.y) * sy, side, spots).packed(), cov8(deep * inside)) }
+            if y.to_f64() < front { c.blend(x, y, face, cov8(band(y, back, front) * inside)) }
+        }
+    }
+    p.draw_cells(mut c, w, slices, area)
+    for x in area.x0..area.x1 {
+        let s = slices[(x - area.x0).to_u64()]
+        if !s.shine { continue }
+        let y = r.y + (s.back + 0.6) / sy
+        for row in imax(area.y0, std.f64.floor(y).to_i64())..imin(area.y1, std.f64.ceil(y + 1.0 / sy).to_i64()) {
+            c.blend(x, row, premul(0xffc9c2b0), cov8(band(row, y, y + 1.0 / sy)))
+        }
+    }
+}
+
+/// The small cells that rise through the blood.
+priv fn Pool.draw_cells(p: Pool, mut c: Canvas, w: Well, slices: [Slice], area: Clip) {
+    let r = w.r
+    let top = FLOW_H * (1.0 - p.level)
+    for k in p.cells {
+        let cx = r.x + (0.5 + 0.44 * k.x) * r.w
+        let cy = r.y + (top + (FLOW_H - top) * k.y) * r.h / FLOW_H
+        let size = k.size * r.w / FLOW_W
+        let dot = Shape.of(Rect { x: cx - size, y: cy - size, w: size * 2.0, h: size * 2.0 }, size)
+        for x in imax(area.x0, std.f64.floor(cx - size).to_i64())..imin(area.x1, std.f64.ceil(cx + size).to_i64()) {
+            let front = r.y + slices[(x - area.x0).to_u64()].front * r.h / FLOW_H
+            for y in imax(area.y0, std.f64.floor(cy - size).to_i64())..imin(area.y1, std.f64.ceil(cy + size).to_i64()) {
+                c.blend(x, y, premul(0xff706e4d), cov8(std.f64.min(clamp01(0.5 - dot.dist(x, y)), band(y, front, r.bottom())) * w.cover(x, y)))
+            }
+        }
+    }
+}
+
+/// Blood running through a bar. `offset` moves it to the right and `scale` is device pixels per CSS pixel.
+pub fn draw_stream(mut c: Canvas, r: Rect, radius: f64, offset: f64, scale: f64) {
+    let at: [f64; 7] = [0.0, 21.0, 33.0, 53.0, 69.0, 84.0, 96.0]
+    let colors: [u32; 7] = [0x99081fff, 0xdc1a35ff, 0xfa2341ff, 0xa90c24ff, 0xd01530ff, 0x850619ff, 0x99081fff]
+    let b = c.span(r)
+    let shape = Shape.of(r, radius)
+    for x in b.x0..b.x1 {
+        let u = (x.to_f64() + 0.5 - r.x) / scale - offset
+        u -= std.f64.floor(u / STREAM_PERIOD) * STREAM_PERIOD
+        let i: u64 = 0
+        while i < 5 && u >= at[i + 1] { i += 1 }
+        let deep = tint(colors[i]).mix(tint(colors[i + 1]), (u - at[i]) / (at[i + 1] - at[i]))
+        for y in b.y0..b.y1 {
+            let v = (y.to_f64() + 0.5 - r.y) / r.h
+            let sheen = if v < 0.45 {
+                Tint { r: 255.0, g: 196.0, b: 196.0, a: 0.3 * (1.0 - v / 0.45) }
+            } else {
+                Tint { r: 26.0, g: 0.0, b: 4.0, a: 0.4 * (v - 0.45) / 0.55 }
+            }
+            c.blend(x, y, sheen.over(deep).packed(), cov8(0.5 - shape.dist(x, y)))
+        }
+    }
+}

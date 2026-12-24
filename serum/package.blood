@@ -1,0 +1,13 @@
+Package {
+    name: "serum"
+    version: "0.1.0"
+    entry: "serum.main"
+    caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
+    test_caps: [.Random, .Tty]
+    ffi: .Some { value: Ffi { symbols: ["sendmsg", "recvmsg", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "lseek", "memcpy"] } }
+    deps: [
+        Dep { name: "brotli", source: .Blood },
+        Dep { name: "image", source: .Blood },
+        Dep { name: "svg", source: .Blood },
+    ]
+}

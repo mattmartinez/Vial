@@ -1,6 +1,6 @@
 const repeat=(n,f)=>Array.from({length:n},(_,i)=>f(i)).join('')
 function seed(n){return ()=>((n=Math.imul(n,1664525)+1013904223>>>0)/4294967296)}
-const paths={stop:'M6 6h12v12H6z',start:'M6 4v16l14-8z',terminal:'m4 6 6 6-6 6m8 0h9',cube:'M12 2 2 7.5v10L12 23l10-5.5v-10L12 2Zm0 21V13L2 7.5M12 13l10-5.5M7 5l10 5.5',reset:'M4 11a8.3 8.3 0 1 1 1.3 6M4 5v6h6',plus:'M4 12h16M12 4v16',cross:'M5 5l14 14M19 5 5 19'}
+const paths={stop:'M6 6h12v12H6z',start:'M6 4v16l14-8z',terminal:'m4 6 6 6-6 6m8 0h9',cube:'M12 2 2 7.5v10L12 23l10-5.5v-10L12 2Zm0 21V13L2 7.5M12 13l10-5.5M7 5l10 5.5',reset:'M4 11a8.3 8.3 0 1 1 1.3 6M4 5v6h6',plus:'M4 12h16M12 4v16'}
 function icon(k){return `<svg class="ico" viewBox="0 0 24 24" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" fill="${['start','stop'].includes(k)?'currentColor':'none'}"><path d="${paths[k]}"/></svg>`}
 const logo=`<svg viewBox="0 0 32 42" fill="currentColor"><path d="M7 1h18v5H7zM9 8h14v10l8 16q2 6-5 6H6q-7 0-5-6l8-16Zm5 0v11l-4 8q4-3 12 0l-4-8V8Z" fill-rule="evenodd"/></svg>`
 function jar(p,i,detail=2){

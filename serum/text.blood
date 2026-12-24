@@ -1,0 +1,122 @@
+/// Text in the panel's two bundled fonts. Every drawn glyph is kept for reuse.
+namespace serum
+
+@derive(Copy, Eq)
+pub enum Face { Title, Mono }
+
+/// Font, size in pixels, and nothing else: both fonts are set without kerning.
+@derive(Copy)
+pub struct Type { pub face: Face, pub size: f64 }
+
+@derive(Copy)
+struct Glyph { w: i64, h: i64, left: i64, top: i64, at: u64 }
+
+pub struct Fonts {
+    title: SfntFont
+    mono: SfntFont
+    glyphs: Map<u64, Glyph>
+    ink: Vec<u8>
+}
+
+pub fn Fonts.load(folder: str) -> Fonts needs { std.sys.Fs } fails { FontError, std.sys.IoError } {
+    let title = std.sys.Fs.read(std.path.join(folder, "anton.woff2"))?
+    let mono = std.sys.Fs.read(std.path.join(folder, "openmono.woff2"))?
+    Fonts {
+        title: SfntFont.parse(woff2_decode(title)?)?,
+        mono: SfntFont.parse(woff2_decode(mono)?)?,
+        glyphs: Map.new(),
+        ink: [],
+    }
+}
+
+priv fn size_26_6(px: f64) -> i64 { std.f64.round(px * 64.0).to_i64() }
+
+priv fn Fonts.font(f: Fonts, face: Face) -> view SfntFont from { f } { if face == .Title { f.title } else { f.mono } }
+
+priv fn Fonts.advance(f: Fonts, t: Type, cp: u32) -> f64 {
+    let font = f.font(t.face)
+    font.advance_units(font.glyph_for(cp.to_u64())).to_f64() * t.size / font.units.to_f64()
+}
+
+pub fn Fonts.width(f: Fonts, t: Type, text: str) -> f64 {
+    let sum = 0.0
+    for cp in text.chars() { sum += f.advance(t, cp) }
+    sum
+}
+
+priv fn Fonts.glyph(mut f: Fonts, t: Type, cp: u32, quarter: u64) -> Glyph {
+    let size = size_26_6(t.size)
+    let gid = f.font(t.face).glyph_for(cp.to_u64())
+    let face: u64 = if t.face == .Title { 0 } else { 1 }
+    let key = (face << 60) | (size.to_u64() << 36) | (gid << 2) | quarter
+    if f.glyphs.get_cloned(key) is .Some(g) { return g }
+    let shape = f.font(t.face).outline(gid, size)
+    shape.shift(0, quarter.to_i64() * 16, 0)
+    let drawn = rasterize(move shape)
+    let g = Glyph { w: drawn.w, h: drawn.h, left: drawn.left, top: drawn.top, at: f.ink.len() }
+    f.ink.push_bytes(drawn.px)
+    f.glyphs.insert(key, g)
+    g
+}
+
+/// The baseline that centers a CSS line box on `cy`, whatever its line height.
+priv fn Fonts.baseline(f: Fonts, t: Type, cy: f64) -> f64 {
+    let font = f.font(t.face)
+    let em = t.size / font.units.to_f64()
+    std.f64.round(cy + (std.f64.round(font.ascent.to_f64() * em) - std.f64.round(-(font.descent.to_f64()) * em)) * 0.5)
+}
+
+/// Draws one line centered vertically on `cy` and returns its width. Letters land on quarter pixels.
+pub fn Fonts.put(mut f: Fonts, mut c: Canvas, t: Type, text: str, x: f64, cy: f64, color: u32) -> f64 {
+    let base = f.baseline(t, cy).to_i64()
+    let pen = x
+    for cp in text.chars() {
+        let at = std.f64.floor(pen * 4.0 + 0.5)
+        let whole = std.f64.floor(at / 4.0)
+        let g = f.glyph(t, cp, (at - whole * 4.0).to_u64())
+        if g.w > 0 { c.mask_from(f.ink, g.at, g.w, g.h, whole.to_i64() + g.left, base - g.top, color) }
+        pen += f.advance(t, cp)
+    }
+    pen - x
+}
+
+/// Cuts a line short with an ellipsis when it is wider than `max`.
+pub fn Fonts.fit(f: Fonts, t: Type, text: str, max: f64) -> str {
+    if f.width(t, text) <= max { return text.clone() }
+    let room = max - f.width(t, "…")
+    let end: u64 = 0
+    let used = 0.0
+    while end < text.len() {
+        let next = std.text.decode_char(text, end)
+        used += f.advance(t, next.c)
+        if used > room { break }
+        end += next.len
+    }
+    "${text[..end]}…"
+}
+
+/// Breaks text into lines no wider than `max`, at spaces when it can.
+pub fn Fonts.wrap(f: Fonts, t: Type, text: str, max: f64) -> Vec<str> {
+    let lines: Vec<str> = []
+    for paragraph in text.lines() {
+        let line = ""
+        for word in paragraph.split(" ") {
+            let longer = if line.is_empty() { word.clone() } else { "$line $word" }
+            if f.width(t, longer) <= max {
+                line = longer
+                continue
+            }
+            if !line.is_empty() { lines.push(line) }
+            line = word.clone()
+            while f.width(t, line) > max {
+                let end: u64 = 0
+                while f.width(t, line[..end + std.text.decode_char(line, end).len]) <= max { end += std.text.decode_char(line, end).len }
+                if end == 0 { break }
+                lines.push(line[..end].clone())
+                line = line[end..].clone()
+            }
+        }
+        lines.push(line)
+    }
+    lines
+}

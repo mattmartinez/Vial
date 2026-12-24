@@ -1,0 +1,99 @@
+/// What the vial command reports about each machine, and how the panel words it.
+namespace serum
+
+@derive(std.Json)
+pub struct Container {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub ports: str
+    pub cpu: u64 = 0
+    pub used: u64 = 0
+}
+
+@derive(std.Json)
+pub struct Profile {
+    pub name: str
+    pub state: str
+    pub arch: str = ""
+    pub cores: u64 = 0
+    pub memory: u64 = 0
+    pub disk: u64 = 0
+    pub socket: str = ""
+    pub cpu: u64 = 0
+    pub used: u64 = 0
+    pub storage: u64 = 0
+    pub uptime: u64 = 0
+    pub sampled: bool = false
+    pub warning: str = ""
+    pub containers: Vec<Container> = []
+}
+
+pub fn Profile.is_on(p: Profile) -> bool { p.state == "Running" }
+pub fn Container.is_on(c: Container) -> bool { c.state == "running" }
+
+/// Guest text can be any length. This much fills a tooltip.
+priv const MAX_TEXT: u64 = 400
+
+/// A share in whole percent. A guest can report any number, so this never overflows.
+pub fn percent(value: u64, max: u64) -> u64 { std.f64.round(clamp01(value.to_f64() / std.num.max(max, 1).to_f64()) * 100.0).to_u64() }
+
+/// MiB in GiB, with one decimal when it is not a round number.
+pub fn gib(mib: u64) -> str {
+    let tenths = std.f64.round(mib.to_f64() / 102.4).to_u64()
+    if tenths % 10 == 0 { "${tenths / 10}" } else { "${tenths / 10}.${tenths % 10}" }
+}
+
+pub fn Profile.label(p: Profile) -> str { if p.sampled { "${percent(p.used, p.memory)}% RAM" } else { p.state.clone() } }
+
+/// The ports that Docker publishes on this machine, without repeats.
+pub fn published(ports: str) -> str {
+    let found: Vec<str> = []
+    for part in ports.split(",") {
+        let to = part.split("->")
+        if to.len() < 2 { continue }
+        let from = to[0].split(":")
+        if from.len() < 2 { continue }
+        let port = ":${from[from.len() - 1]}"
+        if !found.contains(port) { found.push(port) }
+    }
+    if found.is_empty() { "—" } else { std.text.join(found, ", ") }
+}
+
+pub fn Container.usage(c: Container) -> str { if c.is_on() { "${c.cpu}% CPU · ${c.used} MiB" } else { c.state.clone() } }
+
+/// The first `max` bytes of `text`, without half a character at the end.
+priv fn cut(text: str, max: u64) -> str {
+    if text.len() <= max { return text.clone() }
+    let end = max
+    while !text.is_char_boundary(end) { end -= 1 }
+    text[..end].clone()
+}
+
+/// Reads the answer to a snapshot. More than three machines put the running ones first.
+pub fn read_profiles(text: str) -> Option<Vec<Profile>> {
+    let rows = (try std.json.decode<Vec<Profile>>(text)).ok()?
+    for p in mut rows {
+        p.warning = cut(p.warning, MAX_TEXT)
+        for c in mut p.containers {
+            c.name = cut(c.name, MAX_TEXT)
+            c.state = cut(c.state, MAX_TEXT)
+            c.ports = cut(c.ports, MAX_TEXT)
+        }
+    }
+    if rows.len() <= 3 { return .Some(rows) }
+    let sorted: Vec<Profile> = []
+    for on in [true, false] { for p in rows { if p.is_on() == on { sorted.push(p.clone()) } } }
+    .Some(sorted)
+}
+
+/// The rules that the vial command applies to a new profile's name.
+pub fn is_profile_name(s: str) -> bool {
+    if s.is_empty() || s.len() > 32 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+        if !plain && (i == 0 || (b != '_' && b != '-')) { return false }
+    }
+    true
+}

@@ -1,0 +1,178 @@
+/// Vial's panel for Linux: a window and a tray icon in Blood. `vial ui` starts it.
+namespace serum
+
+priv const START_MS: f64 = 10000.0
+
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vial: $text") }
+
+fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000000.0 }
+
+priv fn self_path() -> str needs { std.sys.Process } { std.sys.Process.self_path() ?? "" }
+
+/// The fonts, the splatter and the tray icon lie in `panel` beside this program.
+priv fn assets() -> str needs { std.sys.Process } { std.path.join(std.path.parent(self_path()) ?? ".", "panel") }
+
+priv fn socket_path() -> str needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if dir.is_empty() { "" } else { std.path.join(dir, "vial-panel.sock") }
+}
+
+/// Where the panel logs once it has let go of the terminal.
+priv fn log_path() -> str needs { std.sys.Env, std.sys.Fs } {
+    let state = std.sys.Env.var_non_empty("XDG_STATE_HOME") ?? std.path.join(std.sys.Env.var("HOME") ?? "", ".local/state")
+    let dir = std.path.join(state, "vial")
+    std.sys.Fs.make_dir_all(dir) ?? ()
+    std.path.join(dir, "panel.log")
+}
+
+priv fn is_running(socket: str, request: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Poll } { ((try ask(socket, request)).ok() ?? "") == "ok" }
+
+/// Shows the panel that already runs, or starts one in the background and waits until it answers.
+priv fn launch(vial: str) -> u8 needs { Desktop } {
+    let socket = socket_path()
+    if socket.is_empty() {
+        log("XDG_RUNTIME_DIR is not set, so the panel has no place for its socket.")
+        return 1
+    }
+    if is_running(socket, "show") { return 0 }
+    let file = log_path()
+    // An earlier panel may still finish a command, and it keeps its own log.
+    std.sys.Fs.rename(file, "$file.old") ?? ()
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command([self_path(), "--run", vial.clone()]), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .File { path: file.clone() },
+            own_group: false, reset_sigpipe: true, detached: true,
+        })?
+        let deadline = now_ms() + START_MS
+        while now_ms() < deadline {
+            if is_running(socket, "hello") {
+                match move std.sys.IoChild.detach(move child) {
+                    .Ok(_) => (),
+                    .Err(e) => {
+                        let std.sys.IoDetachError { child, .. } = move e
+                        std.sys.IoChild.abort(move child)
+                    },
+                }
+                return 0
+            }
+            if !((try child.try_wait()) is .Ok(.None)) { break }
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        std.sys.IoChild.abort(move child)
+        std.sys.Stdio.eprintln((std.sys.Fs.read_text(file) ?? "").trim())
+        log("The panel did not start.")
+        1u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("cannot start the panel: ${kind.message()} $path")
+            1u8
+        },
+    }
+}
+
+/// Runs the panel in this process.
+priv fn run(vial: str) -> u8 needs { Desktop, std.tasks.Tasks } {
+    let socket = socket_path()
+    if is_running(socket, "show") { return 0 }
+    // A panel that crashed leaves its socket behind.
+    std.sys.Fs.remove(socket) ?? ()
+    try {
+        let watcher = std.sys.Signals.open([std.sys.Signal.Int, std.sys.Signal.Term, std.sys.Signal.Hup])?
+        let code = serve(vial, socket, watcher)
+        watcher.close()?
+        code
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("cannot watch for signals: ${kind.message()} $path")
+            1u8
+        },
+    }
+}
+
+priv fn load_stage() -> Option<Stage> needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let folder = assets()
+    try {
+        .Some(Stage.of(Easel.load(folder)?))
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("cannot read $path: ${kind.message()}")
+            .None
+        },
+        _ => {
+            log("cannot read the fonts and the artwork in $folder")
+            .None
+        },
+    }
+}
+
+priv fn serve(vial: str, socket: str, watcher: std.sys.SignalWatcher) -> u8 needs { Desktop, std.tasks.Tasks } {
+    let loaded = load_stage()
+    let .Some(stage) = move loaded else { return 1 }
+    let connected = Wayland.open()
+    let .Some(way) = move connected else { return 1 }
+    let a = App.of(move stage, move way, Tray.start(assets()))
+    let listened = try std.sys.Unix.listen_with_mode(socket, 8, 0o600)
+    match move listened {
+        .Ok(control) => {
+            log("panel started")
+            a.show()
+            let served = try a.serve(watcher, control, socket, vial)
+            a.close()
+            std.sys.Net.close(move control) ?? ()
+            if served is .Err(err) { log("stopped: ${err.kind.message()} ${err.path}") } else { log("panel closed") }
+            if served.is_ok() { 0 } else { 1 }
+        },
+        .Err(err) => {
+            a.close()
+            log("cannot listen on $socket: ${err.kind.message()}")
+            1
+        },
+    }
+}
+
+priv fn write_png(path: str, c: Canvas) needs { std.sys.Fs } fails { image.Error, std.sys.IoError } {
+    let img = image.Image { w: c.w.to_u64().to_u32(), h: c.h.to_u64().to_u32(), pixels: c.to_rgba() }
+    std.sys.Fs.write(path, image.png_encode(img)?)?
+}
+
+/// Draws one frame of a saved snapshot, for checking a design change without a window.
+priv fn render(snapshot: str, out: str, scale: f64, seconds: f64) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    try {
+        let s = Stage.of(Easel.load(assets())?)
+        s.e.scale = scale
+        let p = Panel {}
+        p.set_visible(true, 0.0)
+        p.receive(std.sys.Fs.read_text(snapshot)?, "", 0.0)
+        s.draw(mut p)
+        for _ in 0..(seconds * 20.0).to_u64() { p.flow(50.0) }
+        p.dirty = true
+        s.draw(mut p)
+        write_png(out, s.e.c)?
+        0u8
+    } catch {
+        std.sys.IoError { kind, path } => {
+            log("${kind.message()} $path")
+            1u8
+        },
+        _ => {
+            log("cannot draw the panel")
+            1u8
+        },
+    }
+}
+
+priv fn command(args: Vec<str>) -> u8 needs { Desktop, std.tasks.Tasks } {
+    if args.len() == 1 { return launch(args[0]) }
+    if args.len() == 2 && args[0] == "--run" { return run(args[1]) }
+    if args.len() == 5 && args[0] == "--render" {
+        return render(args[1], args[2], std.num.parse_f64(args[3]) ?? 1.0, std.num.parse_f64(args[4]) ?? 0.0)
+    }
+    log("Run vial ui to open the panel.")
+    2
+}
+
+pub fn main() -> u8 {
+    provide { std.Unsafe } {
+        provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs } { command(std.os.args()) }
+    }
+}

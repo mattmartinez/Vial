@@ -1,0 +1,280 @@
+/// The running panel: one loop for the window, the tray, the control socket and the vial command.
+namespace serum
+
+pub bundle Desktop = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio, std.sys.Unix,
+    WireOs, WayOs, std.Unsafe,
+}
+
+priv const T_WAYLAND: u64 = 1
+priv const T_TRAY: u64 = 2
+priv const T_CONTROL: u64 = 3
+priv const T_SIGNAL: u64 = 4
+priv const T_WORKER: u64 = 5
+
+/// A frame that takes longer than this to appear means that the window is out of sight.
+priv const OUT_OF_SIGHT_MS: f64 = 1000.0
+
+pub linear struct App {
+    pub panel: Panel
+    stage: Stage
+    way: Wayland
+    tray: Option<Tray>
+    /// When the blood last moved, and when it moves next.
+    flowed_at: f64
+    flow_next: f64
+    /// When the last frame went to the compositor.
+    sent_at: f64
+    pub quit: bool
+}
+
+pub fn App.of(move stage: Stage, move way: Wayland, move tray: Option<Tray>) -> App {
+    App { panel: Panel {}, stage: move stage, way: move way, tray: move tray, flowed_at: 0.0, flow_next: 0.0, sent_at: 0.0, quit: false }
+}
+
+pub fn App.close(move a: App) needs { Desktop } {
+    let App { way, tray, .. } = move a
+    way.close()
+    if move tray is .Some(t) { t.close() }
+}
+
+pub fn App.show(mut a: App) needs { Desktop } {
+    if a.way.has_window() {
+        // Clients cannot raise their own window, but a new one opens in front.
+        if a.way.is_focused() { return }
+        a.way.win_close()
+    }
+    frame_window()
+    if a.way.win_open(PANEL_W.to_i64().to_i32(), PANEL_H.to_i64().to_i32()) { a.panel.set_visible(true, now_ms()) }
+}
+
+priv fn App.hide(mut a: App) needs { Desktop } {
+    a.way.win_close()
+    a.panel.set_visible(false, now_ms())
+}
+
+/// Without a tray icon nothing could bring the window back, so closing it ends the panel.
+priv fn App.close_window(mut a: App) needs { Desktop } {
+    let kept = if a.tray is .Some(t) { t.is_shown() } else { false }
+    if kept { a.hide() } else { a.quit = true }
+}
+
+priv fn App.obey(mut a: App, e: Effect) needs { Desktop } {
+    match e {
+        .Nothing => (),
+        .Move => a.way.win_move(),
+        .Close => a.close_window(),
+    }
+}
+
+pub fn App.pump_window(mut a: App) needs { Desktop } {
+    let now = now_ms()
+    for e in a.way.pump(now) {
+        match e {
+            .Lost => a.quit = true,
+            .Closed => a.close_window(),
+            .Ready => a.panel.dirty = true,
+            .Shown => (),
+            .Scaled { scale } => {
+                a.stage.e.scale = scale
+                a.panel.dirty = true
+            },
+            .Moved { x, y } => a.panel.motion(x, y, now),
+            .Left => a.panel.leave(),
+            .Scrolled { by } => a.panel.wheel(by),
+            .Pressed { x } => {
+                let effect = a.panel.press(x, now)
+                a.obey(effect)
+            },
+            .Released => {
+                let effect = a.panel.release(now)
+                a.obey(effect)
+            },
+            .Key { sym, ctrl } => {
+                let effect = a.panel.key(sym, ctrl, now)
+                a.obey(effect)
+            },
+            .Text { cp } => a.panel.text(cp, now),
+        }
+    }
+    a.way.set_cursor(if a.panel.is_typing_over() { .Caret } else if a.panel.is_clicking_over() { .Hand } else { .Arrow })
+}
+
+/// Serves the tray. Returns false once the session bus is gone.
+priv fn App.pump_tray(mut a: App) -> bool needs { Desktop } {
+    let taken = std.mem.replace(mut a.tray, .None)
+    let .Some(t) = move taken else { return false }
+    let events = t.pump()
+    let open = t.is_open()
+    if open { set_tray(mut a.tray, .Some(move t)) } else { t.close() }
+    for e in events {
+        match e {
+            .Toggle => { if a.way.has_window() { a.hide() } else { a.show() } },
+            .Open => a.show(),
+            .Quit => a.quit = true,
+            .Still => a.panel.still = true,
+        }
+    }
+    open
+}
+
+priv fn set_tray(mut slot: Option<Tray>, move t: Option<Tray>) needs { Desktop } {
+    let old = std.mem.replace(mut slot, move t)
+    if move old is .Some(o) { o.close() }
+}
+
+priv fn App.is_out_of_sight(a: App, now: f64) -> bool { a.way.is_waiting() && now - a.sent_at > OUT_OF_SIGHT_MS }
+
+/// Draws when something changed or the blood is due to move, and never faster than the compositor shows frames.
+pub fn App.paint(mut a: App) needs { Desktop } {
+    if !a.way.has_window() || a.way.is_waiting() { return }
+    let now = now_ms()
+    let flows = a.panel.is_flowing() && now >= a.flow_next
+    if !flows && !a.panel.dirty { return }
+    if flows {
+        a.panel.flow(now - a.flowed_at)
+        a.flowed_at = now
+        a.flow_next = now + a.panel.frame_ms()
+    }
+    a.stage.draw(mut a.panel)
+    let w = a.stage.e.c.w.to_i32()
+    let h = a.stage.e.c.h.to_i32()
+    let sent = a.way.present(a.stage.e.c.px, w, h, PANEL_W.to_i64().to_i32(), PANEL_H.to_i64().to_i32(), a.stage.damage)
+    if sent { a.sent_at = now } else { a.panel.dirty = true }
+}
+
+/// Milliseconds the loop may sleep, or `None` to wait for an event.
+priv fn App.patience(a: App) -> Option<f64> {
+    let now = a.panel.clock()
+    let soonest = a.way.next_repeat_ms(now) ?? 1.0e12
+    if !a.is_out_of_sight(now) { soonest = std.f64.min(soonest, a.panel.patience(now) ?? 1.0e12) }
+    if a.way.has_window() && !a.way.is_waiting() && a.panel.is_flowing() { soonest = std.f64.min(soonest, std.f64.max(0.0, a.flow_next - now)) }
+    if soonest < 1.0e12 { .Some(soonest) } else { .None }
+}
+
+/// Answers another `vial ui`. A caller that says nothing is dropped after 100 ms.
+priv fn App.answer(mut a: App, listener: std.os.Fd) needs { Desktop } {
+    try {
+        let fd = std.sys.Unix.accept(listener)?
+        let got = std.bytes.Bytes.new()
+        let done = try {
+            for _ in 0..50 {
+                if std.sys.Net.readable(fd)? > 0 { break }
+                std.sys.Clock.sleep(std.time.millis(2))
+            }
+            if std.sys.Net.readable(fd)? > 0 {
+                let _ = std.sys.Net.recv_upto(fd, mut got, 64)?
+                if (got.to_str() ?? "") == "show" { a.show() }
+                std.sys.Net.send(fd, std.bytes.of_str("ok"))?
+            }
+        }
+        std.sys.Net.close(move fd)?
+        done?
+    } catch {
+        std.sys.IoError { kind, .. } => log("control socket: ${kind.message()}"),
+    }
+}
+
+/// Runs the commands one at a time, away from the window.
+priv fn run_worker(jobs: std.sync.Receiver<Vec<str>>, done: std.sync.Sink<Answer>, bell: std.sys.Waker, errands: Errands) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+    loop {
+        match try jobs.recv() {
+            .Ok(args) => {
+                let _ = done.send(errands.run(args))
+                bell.wake()
+            },
+            .Err(_) => return,
+        }
+    }
+}
+
+priv fn interest(writes: bool) -> std.sys.Interest {
+    let read = std.sys.Interest.of(.Readable)
+    if writes { read.with(.Writable) } else { read }
+}
+
+/// Waits for an event, or until something on the window is due.
+priv fn App.sleep(a: App, mut p: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll } fails { std.sys.IoError } {
+    std.sys.Poll.modify(mut p, a.way.fd(), std.sys.Token { raw: T_WAYLAND }, interest(a.way.has_pending_writes()))?
+    if a.tray is .Some(t) { std.sys.Poll.modify(mut p, t.fd(), std.sys.Token { raw: T_TRAY }, interest(t.has_pending_writes()))? }
+    let ns: Option<u64> = if a.patience() is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
+    let _ = std.sys.Poll.wait(mut p, mut ready, ns)?
+}
+
+/// Takes the worker's answers and hands it the next commands.
+priv fn App.trade(mut a: App, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock } {
+    let now = now_ms()
+    while answers.try_recv() is .Ok(r) { a.panel.receive(r.out, r.err, now) }
+    if !a.is_out_of_sight(now) { a.panel.tick(now) }
+    for args in std.mem.take(mut a.panel.outbox) { let _ = jobs.send(args.clone()) }
+}
+
+priv fn App.run_loop(mut a: App, mut p: std.sys.Poller, watcher: std.sys.SignalWatcher, control: std.os.Fd, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { Desktop } fails { std.sys.IoError } {
+    let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
+    let tray_fd = if a.tray is .Some(t) { t.fd() } else { -1 }
+    for s in [(a.way.fd(), T_WAYLAND), (control.borrow().raw_fd(), T_CONTROL), (signal_fd, T_SIGNAL), (tray_fd, T_TRAY)] {
+        if s.0 >= 0 { std.sys.Poll.register(mut p, s.0, std.sys.Token { raw: s.1 }, interest(false))? }
+    }
+    let ready: Vec<std.sys.PollEvent> = []
+    while !a.quit {
+        a.pump_window()
+        if tray_fd >= 0 && !a.pump_tray() {
+            std.sys.Poll.deregister(mut p, tray_fd) ?? ()
+            tray_fd = -1
+        }
+        a.trade(jobs, answers)
+        a.paint()
+        if a.quit || !a.way.is_open() { break }
+        ready.clear()
+        a.sleep(mut p, mut ready)?
+        for r in ready.clone() {
+            if r.token.raw == T_CONTROL { a.answer(control) }
+            if r.token.raw == T_SIGNAL { a.quit = true }
+        }
+    }
+}
+
+/// Leaves the desktop while the last command still runs. Ending now would cut its output off and could stop it halfway.
+priv fn App.leave_work(mut a: App, jobs: std.sync.Channel<Vec<str>>) needs { Desktop } {
+    a.panel.send_queued()
+    for args in std.mem.take(mut a.panel.outbox) { let _ = jobs.send(args.clone()) }
+    a.way.win_close()
+    set_tray(mut a.tray, .None)
+    log("waiting for the last command")
+}
+
+/// Serves the window until the user quits.
+pub fn App.serve(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, socket: str, vial: str) needs { Desktop, std.tasks.Tasks } fails { std.sys.IoError } {
+    let p = std.sys.Poll.open()?
+    let bell = p.waker(std.sys.Token { raw: T_WORKER })?
+    let jobs = std.sync.Channel.unbounded<Vec<str>>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let errands = Errands { vial: vial.clone(), path: std.sys.Env.var("PATH") ?? "" }
+    let result = scope {
+        let done = answers.sink()
+        let todo = std.sync.Channel.with_receiver(jobs) { r => r.share() }
+        let mine = bell.share()
+        let worker = fork { run_worker(todo, done, mine, errands) }
+        let result = try a.run_loop(mut p, watcher, control, jobs, answers)
+        // From here on a new panel may listen on this path.
+        std.sys.Fs.remove(socket) ?? ()
+        if a.panel.must_finish() {
+            a.leave_work(jobs)
+        } else if a.panel.is_waiting() {
+            // Only a list is on its way, and nobody is left to read it.
+            log("panel closed")
+            std.sys.Process.exit(0u8)
+        }
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Receiver.release(move todo)
+        std.sync.Sink.release(move done)
+        std.sys.Waker.release(move mine)
+        result
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+    std.sys.Waker.release(move bell)
+    std.sys.Poll.close(mut p) ?? ()
+    result?
+}

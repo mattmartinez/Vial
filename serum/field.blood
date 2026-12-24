@@ -1,0 +1,90 @@
+/// A single-line text field for names and numbers.
+namespace serum
+
+pub struct Field {
+    pub text: str = ""
+    pub caret: u64 = 0
+    pub max: u64 = 32
+    /// The whole text is selected, so the next key replaces it.
+    pub all: bool = false
+    /// The first character in view.
+    pub from: u64 = 0
+}
+
+pub fn Field.of(text: str, max: u64) -> Field { Field { text: text.clone(), caret: text.len(), max, all: !text.is_empty() } }
+
+priv fn Field.replace_all(mut f: Field) {
+    if f.all { f.clear() }
+}
+
+pub fn Field.insert(mut f: Field, cp: u32) {
+    if cp < 33 || cp > 126 { return }
+    f.replace_all()
+    if f.text.len() >= f.max { return }
+    let one = ""
+    std.text.push_char(mut one, std.text.Char(cp))
+    f.text = "${f.text[..f.caret]}$one${f.text[f.caret..]}"
+    f.caret += 1
+}
+
+pub fn Field.backspace(mut f: Field) {
+    if f.all {
+        f.clear()
+        return
+    }
+    if f.caret == 0 { return }
+    f.text = "${f.text[..f.caret - 1]}${f.text[f.caret..]}"
+    f.caret -= 1
+}
+
+pub fn Field.delete(mut f: Field) {
+    if f.all {
+        f.clear()
+        return
+    }
+    if f.caret < f.text.len() { f.text = "${f.text[..f.caret]}${f.text[f.caret + 1..]}" }
+}
+
+pub fn Field.left(mut f: Field) {
+    f.caret = if f.all || f.caret == 0 { 0 } else { f.caret - 1 }
+    f.all = false
+}
+
+pub fn Field.right(mut f: Field) {
+    f.caret = if f.all { f.text.len() } else { std.num.min(f.caret + 1, f.text.len()) }
+    f.all = false
+}
+
+pub fn Field.home(mut f: Field) {
+    f.caret = 0
+    f.all = false
+}
+
+pub fn Field.end(mut f: Field) {
+    f.caret = f.text.len()
+    f.all = false
+}
+
+/// Scrolls a box with room for `room` characters only as far as the caret needs.
+pub fn Field.reveal(mut f: Field, room: u64) {
+    let end = std.num.max(f.text.len(), room) - room
+    let least = std.num.max(f.caret, room) - room
+    f.from = std.num.max(std.num.min(std.num.min(f.from, f.caret), end), least)
+}
+
+/// Puts the caret after `chars` characters.
+pub fn Field.point(mut f: Field, chars: f64) {
+    f.caret = std.f64.min(std.f64.max(chars, 0.0), f.text.len().to_f64()).to_u64()
+    f.all = false
+}
+
+pub fn Field.select_all(mut f: Field) {
+    f.caret = f.text.len()
+    f.all = !f.text.is_empty()
+}
+
+pub fn Field.clear(mut f: Field) {
+    f.text = ""
+    f.caret = 0
+    f.all = false
+}

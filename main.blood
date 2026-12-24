@@ -176,7 +176,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
     if run(["uname", "-s"], false).out == "Darwin" {
         return finish(run(["open", beside("panel/Vial.app")], true))
     }
-    finish(run(["python3", beside("panel/linux.py"), std.sys.Process.self_path() ?? ""], true))
+    finish(run([beside("vial-panel"), std.sys.Process.self_path() ?? ""], true))
 }
 
 fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.tasks.Tasks } {

@@ -193,8 +193,6 @@ function create() {
 
 $("#new").innerHTML = icon("plus");
 $("#new").onclick = create;
-$("#close").innerHTML = icon("cross");
-$("#close").onclick = () => window.webkit.messageHandlers.vial.postMessage('["close"]');
 $("#cancel").onclick = () => dialog.close();
 dialog.onclose = () => { if (!pending) refresh(); };
 $("#profile").oninput = event => event.target.setCustomValidity("");

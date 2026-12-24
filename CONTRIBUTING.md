@@ -7,14 +7,14 @@ Follow these standards for code, docs, and commits in this repository.
 Keep code self-explanatory through names, types, and tests instead of prose.
 
 - Delete narration comments, section banners, commented-out code, and workaround excuses.
-- Keep comments only for license headers, public API contracts, or non-obvious behavior forced by Lima, Docker, WebKit, Blood, or the operating system.
+- Keep comments only for license headers, public API contracts, or non-obvious behavior forced by Lima, Docker, Wayland, WebKit, Blood, or the operating system.
 - When code in this repository feels surprising enough to need a comment, rename, extract, or type it instead.
 - Do not add lint suppressions that hide correctness or safety checks.
-- Write the command line, profile logic, and runtime controls in Blood. Keep native window code and the WebKit view thin.
+- Write the command line, profile logic, runtime controls, and the Linux panel in Blood. Keep the macOS window code and its WebKit view thin.
 
 ## Design and privacy
 
-- Keep the look you see in `docs/`. Compare your change with `./vial ui`.
+- Keep the look you see in `docs/`. Compare your change with `./vial ui`. Linux draws the panel in `serum`, and macOS shows `panel/index.html`, so change both.
 - Keep host mounts opt-in. Change the active Docker context only in `vial use`, or when `vial delete` removes the machine in use. Never put socket paths, private directory names, or private guest output in screenshots.
 
 ## Agent instructions and rules

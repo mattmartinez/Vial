@@ -9,4 +9,5 @@ if [ "$(uname -s)" = Darwin ]; then
 	codesign --force --sign - panel/Vial.app
 else
 	blood build agent.main --release -o ./vial-agent
+	blood build serum.main --release -o ./vial-panel
 fi

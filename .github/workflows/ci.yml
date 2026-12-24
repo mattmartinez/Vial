@@ -43,11 +43,11 @@ jobs:
           node --check panel/glass.js
           node --check panel/panel.js
 
-      - name: Test Serum in WebKitGTK
+      - name: Test the web panel in WebKitGTK
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-gi gir1.2-webkit-6.0 xvfb xauth
           # Hosted Ubuntu blocks bubblewrap from setting up its loopback device.
           # This test loads only the checkout and talks to a temporary fake CLI.
-          xvfb-run -a dbus-run-session -- env GTK_A11Y=none WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 /usr/bin/python3 tools/test-panel.py
+          xvfb-run -a env GTK_A11Y=none WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 /usr/bin/python3 tools/test-panel.py

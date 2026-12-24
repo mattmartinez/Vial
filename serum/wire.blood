@@ -1,0 +1,112 @@
+/// Wayland messages, and the C calls that carry them and their file descriptors.
+namespace serum
+
+const SOL_SOCKET: i32 = 1
+const SCM_RIGHTS: i32 = 1
+const MSG_NOSIGNAL: i32 = 0x4000
+const MSG_DONTWAIT: i32 = 0x40
+const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+
+const IO_BUF_CAP: u64 = 16384
+
+@repr(C) @derive(Copy)
+struct MsgHdr {
+    name: u64
+    namelen: u32
+    _pad0: u32
+    iov: u64
+    iovlen: u64
+    control: u64
+    controllen: u64
+    flags: i32
+    _pad1: i32
+}
+
+pub shareable extern service WireOs {
+    fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn close_fd(fd: i32) -> i32 = "close"
+    fn malloc(size: u64) -> std.ffi.MutPtr<u8> = "malloc"
+    fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+/// Encodes one Wayland wire message with 32-bit aligned payload and NUL-terminated strings.
+pub struct WlMsg {
+    pub bytes: std.bytes.Bytes
+}
+
+pub fn WlMsg.new(obj: u32, opcode: u16) -> WlMsg {
+    let bytes = std.bytes.Bytes.with_capacity(64)
+    bytes.push_u32_le(obj)
+    bytes.push_u32_le(opcode.to_u64().to_u32())
+    WlMsg { bytes: move bytes }
+}
+
+pub fn WlMsg.put_u32(mut m: WlMsg, v: u32) { m.bytes.push_u32_le(v) }
+
+pub fn WlMsg.put_str(mut m: WlMsg, s: str) {
+    let raw = std.bytes.of_str(s)
+    let total = raw.len() + 1
+    m.bytes.push_u32_le(total.to_u32())
+    m.bytes.push_bytes(raw)
+    m.bytes.push_byte(0u8)
+    let rem = total % 4
+    if rem != 0 {
+        for _ in 0..(4 - rem) { m.bytes.push_byte(0u8) }
+    }
+}
+
+pub fn WlMsg.finish(move m: WlMsg) -> Vec<u8> {
+    let len = m.bytes.len().to_u32()
+    let header = m.bytes.slice_mut(4, 8)
+    let opcode = header[0].to_u64() | (header[1].to_u64() << 8)
+    let word = (len.to_u64() << 16) | opcode
+    header[0] = (word & 255).to_u8()
+    header[1] = ((word >> 8) & 255).to_u8()
+    header[2] = ((word >> 16) & 255).to_u8()
+    header[3] = ((word >> 24) & 255).to_u8()
+    std.bytes.Bytes.into_vec(move m.bytes)
+}
+
+pub fn wl_u32(data: [u8], at: u64) -> u32 {
+    let b0 = data[at].to_u64()
+    let b1 = data[at + 1].to_u64()
+    let b2 = data[at + 2].to_u64()
+    let b3 = data[at + 3].to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+pub fn wl_str(data: [u8], mut at: u64) -> Option<str> {
+    if at + 4 > data.len() { return .None }
+    let n = wl_u32(data, at).to_u64()
+    at += 4
+    let padded = (n + 3) / 4 * 4
+    if n == 0 || at + padded > data.len() { return .None }
+    let text = std.text.from_utf8_slice(data[at..at + n - 1]) ?? ""
+    at += padded
+    .Some(move text)
+}
+
+fn wl_put_u32_ptr(p: std.ffi.MutPtr<u8>, off: u64, v: u32) needs { std.Unsafe } {
+    p.byte_add(off).write((v & 255u32).to_u8())
+    p.byte_add(off + 1).write(((v >> 8) & 255u32).to_u8())
+    p.byte_add(off + 2).write(((v >> 16) & 255u32).to_u8())
+    p.byte_add(off + 3).write(((v >> 24) & 255u32).to_u8())
+}
+
+fn wl_put_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64, v: u64) needs { std.Unsafe } {
+    wl_put_u32_ptr(p, off, (v & 0xffffffffu64).to_u32())
+    wl_put_u32_ptr(p, off + 4, ((v >> 32) & 0xffffffffu64).to_u32())
+}
+
+fn wl_get_u32_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u32 needs { std.Unsafe } {
+    let b0 = p.byte_add(off).read().to_u64()
+    let b1 = p.byte_add(off + 1).read().to_u64()
+    let b2 = p.byte_add(off + 2).read().to_u64()
+    let b3 = p.byte_add(off + 3).read().to_u64()
+    (b0 | (b1 << 8) | (b2 << 16) | (b3 << 24)).to_u32()
+}
+
+fn wl_get_u64_ptr(p: std.ffi.MutPtr<u8>, off: u64) -> u64 needs { std.Unsafe } {
+    wl_get_u32_ptr(p, off).to_u64() | (wl_get_u32_ptr(p, off + 4).to_u64() << 32)
+}
