@@ -10,6 +10,7 @@ $("h1").insertAdjacentHTML("afterbegin", logo);
 
 let profiles = [];
 let selected = "";
+let revealSelection = false;
 let pending = null;
 let queued = null;
 let timer;
@@ -90,6 +91,10 @@ function render() {
       ${dot}${jar(p, i)}<strong>${escapeText(p.name)}</strong><small>${escapeText(label)}</small></button>`;
   }).join("");
   rack.scrollLeft = scroll;
+  if (revealSelection) {
+    rack.querySelector('[aria-pressed="true"]')?.scrollIntoView({block: "nearest", inline: "nearest"});
+    revealSelection = false;
+  }
   details.innerHTML = current ? profileDetails(current) :
     `<div class="empty">${jar({}, 0)}<h2>No profiles yet</h2><small>Create a Linux VM to run Docker locally.</small>
       <div class="actions"><button id="first">${icon("plus")} New profile</button></div></div>`;
@@ -113,7 +118,12 @@ function busy(state) {
 
 function act(args) {
   busy(true);
-  notice(`${args[0].replace("-", " ")} · ${args[1]}…`);
+  const labels = {
+    create: "Creating", start: "Starting", stop: "Stopping", restart: "Restarting",
+    ssh: "Opening SSH for", "container-start": "Starting a container in",
+    "container-stop": "Stopping a container in"
+  };
+  notice(`${labels[args[0]]} ${args[1]}…`);
   if (pending) queued = args;
   else send(args);
 }
@@ -142,11 +152,14 @@ window.receive = (output, error) => {
       notice(error, true);
       message.dataset.poll = "failed";
     } else delete message.dataset.poll;
+    busy(false);
     timer = setTimeout(refresh, 4000);
   } else {
-    if (!error && action === "create") selected = name;
-    notice(error, Boolean(error));
-    busy(false);
+    if (!error && action === "create") {
+      selected = name;
+      revealSelection = true;
+    }
+    if (error) notice(error, true);
     refresh();
   }
 };
@@ -184,8 +197,8 @@ rack.onclick = event => {
   const button = event.target.closest("button");
   if (!button) return;
   selected = profiles[button.dataset.profile].name;
+  revealSelection = true;
   render();
-  rack.querySelector('[aria-pressed="true"]').scrollIntoView({block: "nearest", inline: "nearest"});
 };
 details.onclick = event => {
   const button = event.target.closest("button");

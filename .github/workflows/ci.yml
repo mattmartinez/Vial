@@ -47,4 +47,6 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-gi gir1.2-webkit-6.0 xvfb xauth
-          xvfb-run -a /usr/bin/python3 tools/test-panel.py
+          # Hosted Ubuntu blocks bubblewrap from setting up its loopback device.
+          # This test loads only the checkout and talks to a temporary fake CLI.
+          xvfb-run -a dbus-run-session -- env GTK_A11Y=none WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS=1 /usr/bin/python3 tools/test-panel.py
