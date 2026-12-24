@@ -1,6 +1,7 @@
 .blood/
 /vial
 /vial-agent
+/vial-agent.tar
 /vial-panel
 /panel/Vial.app/
 .DS_Store

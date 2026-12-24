@@ -36,7 +36,7 @@ Build both the command line and the panel.
 	tools/build.sh
 	./vial doctor
 
-Keep the `panel` directory beside the executable. On Linux, `tools/build.sh` also builds the recorder as `vial-agent` and the panel as `vial-panel`. Keep both beside the executable too. For the command line alone, run `blood pkg fetch` and then `blood build vial.main --release -o ./vial`.
+Keep the `panel` directory beside the executable. `tools/build.sh` also builds the recorder, as `vial-agent` on Linux and as `vial-agent.tar` on macOS. On Linux, it builds the panel as `vial-panel`. Keep these beside the executable too. For the command line alone, run `blood pkg fetch` and then `blood build vial.main --release -o ./vial`.
 
 ## Start a machine
 
@@ -80,7 +80,7 @@ Each machine keeps a recording of itself, like the black box in an aircraft. Eve
 
 `vial history` shows the last 10 minutes of readings unless you pass `--minutes`. It marks crashes, clean shutdowns, gaps, and the moment Linux kills a process because memory ran out. Times are in your local time zone.
 
-`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. A recording uses at most 64 MiB, and `vial delete` removes it. On macOS, Vial does not install the recorder yet. The live numbers work without it.
+`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. A recording uses at most 64 MiB, and `vial delete` removes it. macOS cannot link a program for Linux, so a Mac sends the compiled parts and the machine links them. That takes under a second at each start.
 
 ## Use plain docker commands
 

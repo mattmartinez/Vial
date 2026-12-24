@@ -158,11 +158,17 @@ code=0
 test "$code" = 42
 rm -f "$stub/recorder"
 reject history web
-if [ -e vial-agent ]; then
+agent=vial-agent
+if [ "$(uname -s)" = Darwin ]; then
+	agent=vial-agent.tar
+	tar -tf "$agent" > "$stub/objects"
+	if grep -v '\.o$' "$stub/objects"; then exit 1; fi
+fi
+if [ -e "$agent" ]; then
 	test "$(./vial start web)" = 'web is running'
-	cmp vial-agent "$stub/recorder"
+	cmp "$agent" "$stub/recorder"
 	touch "$stub/break-recorder"
-	./vial start web 2>&1 | grep 'The recorder is not running in web' >/dev/null
+	./vial start web 2>&1 | grep 'Could not update the recorder in web' >/dev/null
 	rm "$stub/break-recorder"
 fi
 touch "$stub/recorder"
