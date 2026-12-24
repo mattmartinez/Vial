@@ -20,16 +20,13 @@ pub linear struct App {
     stage: Stage
     way: Wayland
     tray: Option<Tray>
-    /// When the blood last moved, and when it moves next.
-    flowed_at: f64
-    flow_next: f64
     /// When the last frame went to the compositor.
     sent_at: f64
     pub quit: bool
 }
 
 pub fn App.of(move stage: Stage, move way: Wayland, move tray: Option<Tray>) -> App {
-    App { panel: Panel {}, stage: move stage, way: move way, tray: move tray, flowed_at: 0.0, flow_next: 0.0, sent_at: 0.0, quit: false }
+    App { panel: Panel {}, stage: move stage, way: move way, tray: move tray, sent_at: 0.0, quit: false }
 }
 
 pub fn App.close(move a: App) needs { Desktop } {
@@ -79,25 +76,13 @@ pub fn App.pump_window(mut a: App) needs { Desktop } {
                 a.stage.e.scale = scale
                 a.panel.dirty = true
             },
-            .Moved { x, y } => a.panel.motion(x, y, now),
-            .Left => a.panel.leave(),
-            .Scrolled { by } => a.panel.wheel(by),
-            .Pressed { x } => {
-                let effect = a.panel.press(x, now)
+            _ => {
+                let effect = a.panel.feel(e, now)
                 a.obey(effect)
             },
-            .Released => {
-                let effect = a.panel.release(now)
-                a.obey(effect)
-            },
-            .Key { sym, ctrl } => {
-                let effect = a.panel.key(sym, ctrl, now)
-                a.obey(effect)
-            },
-            .Text { cp } => a.panel.text(cp, now),
         }
     }
-    a.way.set_cursor(if a.panel.is_typing_over() { .Caret } else if a.panel.is_clicking_over() { .Hand } else { .Arrow })
+    a.way.set_cursor(a.panel.cursor())
 }
 
 /// Serves the tray. Returns false once the session bus is gone.
@@ -129,14 +114,7 @@ priv fn App.is_out_of_sight(a: App, now: f64) -> bool { a.way.is_waiting() && no
 pub fn App.paint(mut a: App) needs { Desktop } {
     if !a.way.has_window() || a.way.is_waiting() { return }
     let now = now_ms()
-    let flows = a.panel.is_flowing() && now >= a.flow_next
-    if !flows && !a.panel.dirty { return }
-    if flows {
-        a.panel.flow(now - a.flowed_at)
-        a.flowed_at = now
-        a.flow_next = now + a.panel.frame_ms()
-    }
-    a.stage.draw(mut a.panel)
+    if !a.stage.advance(mut a.panel, now) { return }
     let w = a.stage.e.c.w.to_i32()
     let h = a.stage.e.c.h.to_i32()
     let sent = a.way.present(a.stage.e.c.px, w, h, PANEL_W.to_i64().to_i32(), PANEL_H.to_i64().to_i32(), a.stage.damage)
@@ -148,7 +126,7 @@ priv fn App.patience(a: App) -> Option<f64> {
     let now = a.panel.clock()
     let soonest = a.way.next_repeat_ms(now) ?? 1.0e12
     if !a.is_out_of_sight(now) { soonest = std.f64.min(soonest, a.panel.patience(now) ?? 1.0e12) }
-    if a.way.has_window() && !a.way.is_waiting() && a.panel.is_flowing() { soonest = std.f64.min(soonest, std.f64.max(0.0, a.flow_next - now)) }
+    if a.way.has_window() && !a.way.is_waiting() && a.panel.is_flowing() { soonest = std.f64.min(soonest, a.stage.due_in(now)) }
     if soonest < 1.0e12 { .Some(soonest) } else { .None }
 }
 
@@ -175,13 +153,13 @@ priv fn App.answer(mut a: App, listener: std.os.Fd) needs { Desktop } {
     }
 }
 
-/// Runs the commands one at a time, away from the window.
-priv fn run_worker(jobs: std.sync.Receiver<Vec<str>>, done: std.sync.Sink<Answer>, bell: std.sys.Waker, errands: Errands) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
+/// Runs the commands one at a time, away from the window. `ring` wakes the window for each answer.
+fn run_worker(jobs: std.sync.Receiver<Vec<str>>, done: std.sync.Sink<Answer>, errands: Errands, ring: || -> ()) needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
     loop {
         match try jobs.recv() {
             .Ok(args) => {
                 let _ = done.send(errands.run(args))
-                bell.wake()
+                ring()
             },
             .Err(_) => return,
         }
@@ -202,11 +180,11 @@ priv fn App.sleep(a: App, mut p: std.sys.Poller, mut ready: Vec<std.sys.PollEven
 }
 
 /// Takes the worker's answers and hands it the next commands.
-priv fn App.trade(mut a: App, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { std.sys.Clock } {
+fn trade(mut p: Panel, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>, in_sight: bool) needs { std.sys.Clock } {
     let now = now_ms()
-    while answers.try_recv() is .Ok(r) { a.panel.receive(r.out, r.err, now) }
-    if !a.is_out_of_sight(now) { a.panel.tick(now) }
-    for args in std.mem.take(mut a.panel.outbox) { let _ = jobs.send(args.clone()) }
+    while answers.try_recv() is .Ok(r) { p.receive(r.out, r.err, now) }
+    if in_sight { p.tick(now) }
+    for args in std.mem.take(mut p.outbox) { let _ = jobs.send(args.clone()) }
 }
 
 priv fn App.run_loop(mut a: App, mut p: std.sys.Poller, watcher: std.sys.SignalWatcher, control: std.os.Fd, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { Desktop } fails { std.sys.IoError } {
@@ -222,7 +200,7 @@ priv fn App.run_loop(mut a: App, mut p: std.sys.Poller, watcher: std.sys.SignalW
             std.sys.Poll.deregister(mut p, tray_fd) ?? ()
             tray_fd = -1
         }
-        a.trade(jobs, answers)
+        trade(mut a.panel, jobs, answers, !a.is_out_of_sight(now_ms()))
         a.paint()
         if a.quit || !a.way.is_open() { break }
         ready.clear()
@@ -243,6 +221,13 @@ priv fn App.leave_work(mut a: App, jobs: std.sync.Channel<Vec<str>>) needs { Des
     log("waiting for the last command")
 }
 
+/// Ends the program when only a list is on its way, because nobody is left to read it.
+fn leave_list(p: Panel) needs { std.sys.Process, std.sys.Stdio } {
+    if !p.is_waiting() { return }
+    log("panel closed")
+    std.sys.Process.exit(0u8)
+}
+
 /// Serves the window until the user quits.
 pub fn App.serve(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd, socket: str, vial: str) needs { Desktop, std.tasks.Tasks } fails { std.sys.IoError } {
     let p = std.sys.Poll.open()?
@@ -254,17 +239,13 @@ pub fn App.serve(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
         let done = answers.sink()
         let todo = std.sync.Channel.with_receiver(jobs) { r => r.share() }
         let mine = bell.share()
-        let worker = fork { run_worker(todo, done, mine, errands) }
+        let worker = fork { run_worker(todo, done, errands, || { mine.wake() }) }
         let result = try a.run_loop(mut p, watcher, control, jobs, answers)
         // From here on a new panel may listen on this path.
         std.sys.Fs.remove(socket) ?? ()
         if a.panel.must_finish() {
             a.leave_work(jobs)
-        } else if a.panel.is_waiting() {
-            // Only a list is on its way, and nobody is left to read it.
-            log("panel closed")
-            std.sys.Process.exit(0u8)
-        }
+        } else { leave_list(a.panel) }
         jobs.close()
         std.tasks.Task.join_ok(move worker)
         std.sync.Receiver.release(move todo)

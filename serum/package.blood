@@ -4,7 +4,30 @@ Package {
     entry: "serum.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Random, .Tty]
-    ffi: .Some { value: Ffi { symbols: ["sendmsg", "recvmsg", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "lseek", "memcpy"] } }
+    ffi: .Some { value: Ffi {
+        symbols: [
+            "sendmsg", "recvmsg", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "lseek", "memcpy",
+            "NSNumber", "NSMutableDictionary", "numberWithLongLong:", "dictionary", "setObject:forKey:", "CGColorSpaceCopyPropertyList", "IOSurfaceCreate", "IOSurfaceSetValue", "IOSurfaceIsInUse", "IOSurfaceLock", "IOSurfaceUnlock", "IOSurfaceGetBaseAddress", "IOSurfaceGetBytesPerRow",
+            "NSObject", "NSApplication", "NSString", "NSDate", "NSEvent", "NSStatusBar", "NSImage", "NSView", "NSBox", "NSColor", "NSViewController",
+            "NSTrackingArea", "NSPopover", "NSAppearance", "NSMenu", "NSCursor", "NSWorkspace", "new", "alloc", "retain", "stringWithUTF8String:",
+            "UTF8String", "dateWithTimeIntervalSinceNow:", "distantFuture", "distantPast", "sharedApplication", "setActivationPolicy:",
+            "finishLaunching", "activateIgnoringOtherApps:", "isActive", "hide:", "currentEvent", "nextEventMatchingMask:untilDate:inMode:dequeue:",
+            "sendEvent:", "postEvent:atStart:", "otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:",
+            "type", "subtype", "window", "locationInWindow", "modifierFlags", "keyCode", "characters", "scrollingDeltaY",
+            "hasPreciseScrollingDeltas", "systemStatusBar", "statusItemWithLength:", "removeStatusItem:", "button", "initWithCGImage:size:",
+            "setTemplate:", "setImage:", "setToolTip:", "setAccessibilityLabel:", "setTarget:", "setAction:", "sendActionOn:", "initWithFrame:",
+            "setWantsLayer:", "layer", "setContents:", "setContentsScale:", "convertPoint:fromView:", "initWithRect:options:owner:userInfo:",
+            "addTrackingArea:", "superview", "bounds", "setFrame:", "setAutoresizingMask:", "addSubview:positioned:relativeTo:", "setBoxType:",
+            "setBorderWidth:", "setFillColor:", "colorWithSRGBRed:green:blue:alpha:", "setView:", "setContentViewController:", "setBehavior:",
+            "setAppearance:", "appearanceNamed:", "setDelegate:", "setContentSize:", "showRelativeToRect:ofView:preferredEdge:", "isShown",
+            "performClose:", "contentView", "screen", "frame", "visibleFrame", "backingScaleFactor", "occlusionState", "makeKeyWindow", "addItemWithTitle:action:keyEquivalent:",
+            "popUpMenuPositioningItem:atLocation:inView:", "arrowCursor", "pointingHandCursor", "IBeamCursor", "set", "sharedWorkspace",
+            "accessibilityDisplayShouldReduceMotion", "vial_icon_pressed", "vial_quit_chosen", "vial_popover_closed", "vial_reopened",
+            "sel_registerName", "objc_allocateClassPair", "objc_registerClassPair", "class_addMethod", "objc_autoreleasePoolPush",
+            "objc_autoreleasePoolPop", "CFDataCreate", "CFRelease", "CGColorSpaceCreateWithName", "CGDataProviderCreateWithCFData", "CGImageCreate",
+        ]
+        macos: Link { frameworks: ["AppKit", "CoreFoundation", "CoreGraphics", "IOSurface", "QuartzCore"] }
+    } }
     deps: [
         Dep { name: "brotli", source: .Blood },
         Dep { name: "image", source: .Blood },

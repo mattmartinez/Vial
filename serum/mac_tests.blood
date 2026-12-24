@@ -1,0 +1,17 @@
+/// The parts of the macOS host that need no Mac.
+namespace serum
+
+test "a Mac keyboard gives the panel the keys it knows" {
+    assert mac_key(36, 13, 0) == KEY_RETURN && mac_key(76, 3, 0) == KEY_ENTER
+    assert mac_key(48, 9, 0) == KEY_TAB && mac_key(48, 25, FLAG_SHIFT) == KEY_BACK_TAB
+    assert mac_key(51, 127, 0) == KEY_BACKSPACE && mac_key(117, 0xf728, 0) == KEY_DELETE
+    assert mac_key(123, 0xf702, 0) == KEY_LEFT && mac_key(123, 0xf702, FLAG_COMMAND) == KEY_HOME
+    assert mac_key(124, 0xf703, 0) == KEY_RIGHT && mac_key(124, 0xf703, FLAG_COMMAND) == KEY_END
+    assert mac_key(49, ' ', 0) == ' ' && mac_key(0, 'a', FLAG_COMMAND) == 'a'
+}
+
+test "keys that type nothing are not text" {
+    assert is_mac_text('a') && is_mac_text(' ') && is_mac_text('é')
+    assert !is_mac_text(0) && !is_mac_text(27) && !is_mac_text(127)
+    assert !is_mac_text(0xf700) && !is_mac_text(0xf8ff)
+}

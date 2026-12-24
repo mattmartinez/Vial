@@ -2,7 +2,12 @@
 namespace serum
 
 /// What the worker needs to run commands. It cannot read the environment itself.
-pub struct Errands { pub vial: str, pub path: str }
+pub struct Errands {
+    pub vial: str
+    pub path: str
+    /// The variables for the commands, as `NAME=value`, when they differ from the panel's own.
+    pub env: Option<Vec<str>> = .None
+}
 
 /// What a command wrote, or why it failed.
 pub struct Answer { pub out: str = "", pub err: str = "" }
@@ -55,8 +60,19 @@ priv fn Errands.finds(e: Errands, program: str) -> bool needs { std.sys.Fs } {
     false
 }
 
+priv const OPEN_TERMINAL: str = """
+on run argv
+    set cmd to quoted form of item 1 of argv & " ssh " & quoted form of item 2 of argv
+    tell application "Terminal"
+        do script cmd
+        activate
+    end tell
+end run
+"""
+
 /// The command that opens a shell on a machine in the user's terminal, or nothing when there is no terminal.
 priv fn Errands.terminal(e: Errands, name: str) -> Vec<str> needs { std.sys.Fs } {
+    if std.os.target() is .MacOs { return ["/usr/bin/osascript", "-e", OPEN_TERMINAL, e.vial.clone(), name.clone()] }
     let known: [(str, str); 7] = [
         ("xdg-terminal-exec", ""),
         ("x-terminal-emulator", "-e"),
@@ -87,10 +103,12 @@ pub fn Errands.run(e: Errands, args: Vec<str>) -> Answer needs { std.sys.Process
     if argv.is_empty() { return Answer { err: "No terminal found. Run vial ssh ${args[1]}." } }
     if args[0] != "ssh" { for a in args { argv.push(a.clone()) } }
     let cmd = std.sys.argv_command(argv)
+    cmd.env = e.env.clone()
     let answer = try {
-        // A terminal keeps these streams for as long as it is open, so it gets none.
-        cmd.stdout = if args[0] == "ssh" { .Null } else { .Capture }
-        cmd.stderr = if args[0] == "ssh" { .Null } else { .Capture }
+        // On Linux, a terminal keeps these streams for as long as it is open, so it gets none.
+        let mute = args[0] == "ssh" && !(std.os.target() is .MacOs)
+        cmd.stdout = if mute { .Null } else { .Capture }
+        cmd.stderr = if mute { .Null } else { .Capture }
         let r = std.sys.Process.run_status(cmd)?
         if r.status is .Code { code } && code == 0 { Answer { out: r.stdout.clone() } } else { Answer { err: tail(r.stderr) } }
     } catch {

@@ -261,7 +261,39 @@ test "a machine that a command moved out of view scrolls back into view" {
         let at = p.spot(Target.Vial { index: 14 })
         assert p.selected == "lab-0" && p.rack_scroll > 0.0
         assert at.y >= p.rack.y - 0.1 && at.bottom() <= p.rack.bottom() + 0.1
-        assert at.y >= MAIN.y - 0.1 && at.bottom() <= MAIN.bottom() + 0.1
+        assert at.y >= p.main().y - 0.1 && at.bottom() <= p.main().bottom() + 0.1
+    }
+}
+
+test "a short panel keeps its buttons in view and scrolls the rest" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let service = "{\"name\":\"api\",\"id\":\"0123456789ab\",\"state\":\"exited\",\"ports\":\"\",\"cpu\":0,\"used\":0}"
+        let p = opened([LAB.replace("[]", "[${std.text.join(Vec.filled<str>(20, service), ",")}]")])
+        s.draw(mut p)
+        let tall = p.spot(Target.Power)
+        let room = p.main_room
+        p.height = 560.0
+        p.error = "The bridge failed."
+        p.dirty = true
+        s.draw(mut p)
+        assert s.e.c.h == 560 && p.spot(Target.Power).y == tall.y - 88.0
+        assert room > 0.0 && p.main_room == room + 88.0 && p.main().bottom() == 496.0
+        assert p.spot(Target.Dismiss).bottom() < 496.0
+    }
+}
+
+test "a popover needs neither a frame nor a close button" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        s.draw(mut p)
+        assert p.spot(Target.Close).w > 0.0 && s.e.c.px[0] >> 24u32 == 0u32
+        p.framed = false
+        p.dirty = true
+        s.draw(mut p)
+        assert p.spot(Target.Close).w == 0.0 && s.e.c.px[0] >> 24u32 == 255u32
+        assert p.spot(Target.New).x == 355.0
     }
 }
 

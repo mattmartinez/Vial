@@ -1,0 +1,300 @@
+/// The parts of AppKit and Core Graphics that the panel uses on macOS.
+namespace serum
+
+/// An Objective-C object. Events, and the window of a closed popover, live only until the loop's next turn.
+@derive(Copy, Eq)
+@repr(transparent) pub struct NsObj { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) pub struct Selector { priv raw: u64 }
+
+@derive(Copy)
+@repr(C) pub struct CgPoint { pub x: f64, pub y: f64 }
+
+@derive(Copy)
+@repr(C) pub struct CgSize { pub width: f64, pub height: f64 }
+
+@derive(Copy)
+@repr(C) pub struct CgRect { pub origin: CgPoint, pub size: CgSize }
+
+pub shareable extern service Cocoa {
+    @objc_class("NSObject") fn object_class() -> NsObj;
+    @objc_class("NSApplication") fn application_class() -> NsObj;
+    @objc_class("NSString") fn string_class() -> NsObj;
+    @objc_class("NSNumber") fn number_class() -> NsObj;
+    @objc_class("NSMutableDictionary") fn dictionary_class() -> NsObj;
+    @objc_class("NSDate") fn date_class() -> NsObj;
+    @objc_class("NSEvent") fn event_class() -> NsObj;
+    @objc_class("NSStatusBar") fn status_bar_class() -> NsObj;
+    @objc_class("NSImage") fn image_class() -> NsObj;
+    @objc_class("NSView") fn view_class() -> NsObj;
+    @objc_class("NSBox") fn box_class() -> NsObj;
+    @objc_class("NSColor") fn color_class() -> NsObj;
+    @objc_class("NSViewController") fn view_controller_class() -> NsObj;
+    @objc_class("NSTrackingArea") fn tracking_area_class() -> NsObj;
+    @objc_class("NSPopover") fn popover_class() -> NsObj;
+    @objc_class("NSAppearance") fn appearance_class() -> NsObj;
+    @objc_class("NSMenu") fn menu_class() -> NsObj;
+    @objc_class("NSCursor") fn cursor_class() -> NsObj;
+    @objc_class("NSWorkspace") fn workspace_class() -> NsObj;
+
+    @objc("new") fn new_obj(cls: NsObj) -> NsObj;
+    @objc("alloc") fn alloc(cls: NsObj) -> NsObj;
+    @objc("retain") fn retain(o: NsObj) -> NsObj;
+    @objc("stringWithUTF8String:") fn string(cls: NsObj, text: std.ffi.CStr) -> NsObj;
+    @objc("UTF8String") fn utf8(text: NsObj) -> Option<std.ffi.CStr>;
+    @objc("numberWithLongLong:") fn number(cls: NsObj, n: i64) -> NsObj;
+    @objc("dictionary") fn dictionary(cls: NsObj) -> NsObj;
+    @objc("setObject:forKey:") fn put(dictionary: NsObj, value: NsObj, key: NsObj);
+    @objc("dateWithTimeIntervalSinceNow:") fn in_seconds(cls: NsObj, s: f64) -> NsObj;
+    @objc("distantFuture") fn never(cls: NsObj) -> NsObj;
+    @objc("distantPast") fn long_ago(cls: NsObj) -> NsObj;
+
+    @objc("sharedApplication") fn shared_app(cls: NsObj) -> NsObj;
+    @objc("setActivationPolicy:") fn set_policy(app: NsObj, policy: i64) -> bool;
+    @objc("finishLaunching") fn finish_launching(app: NsObj);
+    @objc("activateIgnoringOtherApps:") fn activate(app: NsObj, others: bool);
+    @objc("isActive") fn is_active(app: NsObj) -> bool;
+    @objc("hide:") fn hide(app: NsObj, sender: Option<NsObj>);
+    @objc("currentEvent") fn current_event(app: NsObj) -> Option<NsObj>;
+    @objc("nextEventMatchingMask:untilDate:inMode:dequeue:") fn next_event(app: NsObj, mask: u64, until: NsObj, mode: NsObj, dequeue: bool) -> Option<NsObj>;
+    @objc("sendEvent:") fn send(app: NsObj, event: NsObj);
+    @objc("postEvent:atStart:") fn post(app: NsObj, event: NsObj, at_start: bool);
+    @objc("otherEventWithType:location:modifierFlags:timestamp:windowNumber:context:subtype:data1:data2:")
+    fn other_event(cls: NsObj, kind: u64, move at: CgPoint, flags: u64, time: f64, window: i64, context: u64, subtype: i16, a: i64, b: i64) -> NsObj;
+
+    @objc("type") fn kind(event: NsObj) -> u64;
+    @objc("subtype") fn subtype(event: NsObj) -> i16;
+    @objc("window") fn event_window(event: NsObj) -> Option<NsObj>;
+    @objc("locationInWindow") fn location(event: NsObj) -> CgPoint;
+    @objc("modifierFlags") fn flags(event: NsObj) -> u64;
+    @objc("keyCode") fn key_code(event: NsObj) -> u16;
+    @objc("characters") fn characters(event: NsObj) -> Option<NsObj>;
+    @objc("scrollingDeltaY") fn scroll_y(event: NsObj) -> f64;
+    @objc("hasPreciseScrollingDeltas") fn is_precise(event: NsObj) -> bool;
+
+    @objc("systemStatusBar") fn system_bar(cls: NsObj) -> NsObj;
+    @objc("statusItemWithLength:") fn status_item(bar: NsObj, length: f64) -> NsObj;
+    @objc("removeStatusItem:") fn remove_item(bar: NsObj, item: NsObj);
+    @objc("button") fn button(item: NsObj) -> NsObj;
+    @objc("initWithCGImage:size:") fn init_image(o: NsObj, image: u64, move size: CgSize) -> NsObj;
+    @objc("setTemplate:") fn set_template(image: NsObj, on: bool);
+    @objc("setImage:") fn set_image(button: NsObj, image: NsObj);
+    @objc("setToolTip:") fn set_tip(button: NsObj, text: NsObj);
+    @objc("setAccessibilityLabel:") fn set_label(o: NsObj, text: NsObj);
+    @objc("setTarget:") fn set_target(o: NsObj, target: NsObj);
+    @objc("setAction:") fn set_action(o: NsObj, action: Selector);
+    @objc("sendActionOn:") fn send_action_on(o: NsObj, mask: u64) -> i64;
+
+    @objc("initWithFrame:") fn init_frame(o: NsObj, move frame: CgRect) -> NsObj;
+    @objc("setWantsLayer:") fn wants_layer(view: NsObj, on: bool);
+    @objc("layer") fn layer(view: NsObj) -> NsObj;
+    @objc("setContents:") fn set_contents(layer: NsObj, image: u64);
+    @objc("setContentsScale:") fn set_contents_scale(layer: NsObj, scale: f64);
+    @objc("convertPoint:fromView:") fn convert(view: NsObj, move at: CgPoint, from_view: Option<NsObj>) -> CgPoint;
+    @objc("initWithRect:options:owner:userInfo:") fn init_tracking(o: NsObj, move at: CgRect, options: u64, owner: NsObj, info: Option<NsObj>) -> NsObj;
+    @objc("addTrackingArea:") fn track(view: NsObj, area: NsObj);
+    @objc("superview") fn superview(view: NsObj) -> Option<NsObj>;
+    @objc("bounds") fn bounds(view: NsObj) -> CgRect;
+    @objc("setFrame:") fn set_frame(view: NsObj, move frame: CgRect);
+    @objc("setAutoresizingMask:") fn set_resizing(view: NsObj, mask: u64);
+    @objc("addSubview:positioned:relativeTo:") fn add_below(view: NsObj, sub: NsObj, place: i64, other: NsObj);
+    @objc("setBoxType:") fn set_box_type(o: NsObj, kind: u64);
+    @objc("setBorderWidth:") fn set_border_width(o: NsObj, w: f64);
+    @objc("setFillColor:") fn set_fill(o: NsObj, color: NsObj);
+    @objc("colorWithSRGBRed:green:blue:alpha:") fn srgb(cls: NsObj, r: f64, g: f64, b: f64, a: f64) -> NsObj;
+
+    @objc("setView:") fn set_view(controller: NsObj, view: NsObj);
+    @objc("setContentViewController:") fn set_controller(popover: NsObj, controller: NsObj);
+    @objc("setBehavior:") fn set_behavior(popover: NsObj, behavior: i64);
+    @objc("setAppearance:") fn set_appearance(popover: NsObj, look: NsObj);
+    @objc("appearanceNamed:") fn appearance(cls: NsObj, name: NsObj) -> NsObj;
+    @objc("setDelegate:") fn set_delegate(o: NsObj, delegate: NsObj);
+    @objc("setContentSize:") fn set_content_size(popover: NsObj, move size: CgSize);
+    @objc("showRelativeToRect:ofView:preferredEdge:") fn show_popover(popover: NsObj, move at: CgRect, of: NsObj, edge: u64);
+    @objc("isShown") fn is_shown(popover: NsObj) -> bool;
+    @objc("performClose:") fn close_popover(popover: NsObj, sender: Option<NsObj>);
+
+    @objc("window") fn window(view: NsObj) -> Option<NsObj>;
+    @objc("screen") fn screen(window: NsObj) -> Option<NsObj>;
+    @objc("frame") fn frame(o: NsObj) -> CgRect;
+    @objc("visibleFrame") fn visible_frame(screen: NsObj) -> CgRect;
+    @objc("contentView") fn content_view(window: NsObj) -> Option<NsObj>;
+    @objc("backingScaleFactor") fn scale(window: NsObj) -> f64;
+    @objc("occlusionState") fn occlusion(window: NsObj) -> u64;
+    @objc("makeKeyWindow") fn make_key(window: NsObj);
+
+    @objc("addItemWithTitle:action:keyEquivalent:") fn add_item(menu: NsObj, title: NsObj, action: Selector, key: NsObj) -> NsObj;
+    @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(menu: NsObj, item: Option<NsObj>, move at: CgPoint, view: NsObj) -> bool;
+
+    @objc("arrowCursor") fn arrow_cursor(cls: NsObj) -> NsObj;
+    @objc("pointingHandCursor") fn hand_cursor(cls: NsObj) -> NsObj;
+    @objc("IBeamCursor") fn caret_cursor(cls: NsObj) -> NsObj;
+    @objc("set") fn use_cursor(cursor: NsObj);
+    @objc("sharedWorkspace") fn workspace(cls: NsObj) -> NsObj;
+    @objc("accessibilityDisplayShouldReduceMotion") fn wants_stillness(workspace: NsObj) -> bool;
+
+    @c_symbol("vial_icon_pressed") fn pressed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
+    @c_symbol("vial_quit_chosen") fn quit_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
+    @c_symbol("vial_popover_closed") fn closed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
+    @c_symbol("vial_reopened") fn reopened_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64, u8) -> u8>;
+}
+
+pub shareable extern service Runtime {
+    fn selector(name: std.ffi.CStr) -> Selector = "sel_registerName";
+    fn allocate_class(base: NsObj, name: std.ffi.CStr, extra: u64) -> Option<NsObj> = "objc_allocateClassPair";
+    fn register_class(cls: NsObj) = "objc_registerClassPair";
+    fn add_action(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_question(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64, u8) -> u8>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn push_pool() -> u64 = "objc_autoreleasePoolPush";
+    fn pop_pool(pool: u64) = "objc_autoreleasePoolPop";
+}
+
+pub shareable extern service Graphics {
+    fn data(allocator: u64, @ptr bytes: [u32], len: i64) -> u64 = "CFDataCreate";
+    fn release_ref(o: u64) = "CFRelease";
+    fn color_space(name: NsObj) -> u64 = "CGColorSpaceCreateWithName";
+    fn describe_space(space: u64) -> u64 = "CGColorSpaceCopyPropertyList";
+    fn surface(about: NsObj) -> u64 = "IOSurfaceCreate";
+    fn set_surface_value(surface: u64, key: NsObj, value: u64) = "IOSurfaceSetValue";
+    fn surface_in_use(surface: u64) -> u8 = "IOSurfaceIsInUse";
+    fn lock_surface(surface: u64, options: u32, seed: u64) -> i32 = "IOSurfaceLock";
+    fn unlock_surface(surface: u64, options: u32, seed: u64) -> i32 = "IOSurfaceUnlock";
+    fn surface_pixels(surface: u64) -> u64 = "IOSurfaceGetBaseAddress";
+    fn surface_stride(surface: u64) -> u64 = "IOSurfaceGetBytesPerRow";
+    fn copy_pixels(to: u64, @ptr from: [u32], len: u64) -> u64 = "memcpy";
+    fn provider(data: u64) -> u64 = "CGDataProviderCreateWithCFData";
+    fn image(w: u64, h: u64, bits: u64, bits_px: u64, stride: u64, space: u64, info: u32, provider: u64, decode: u64, smooth: bool, intent: i32) -> u64 = "CGImageCreate";
+}
+
+const TYPE_APP_DEFINED: u64 = 15
+priv const TYPE_RIGHT_UP: u64 = 4
+
+/// What a callback or the worker tells the event loop.
+pub const SAY_TOGGLE: i16 = 1
+pub const SAY_MENU: i16 = 2
+pub const SAY_QUIT: i16 = 3
+pub const SAY_CLOSED: i16 = 4
+pub const SAY_REOPEN: i16 = 5
+pub const SAY_ANSWER: i16 = 6
+
+/// Leaves a message in the event queue. Callbacks have no state of their own, and any thread may do this.
+pub fn say(what: i16) needs { Cocoa, Runtime } {
+    let pool = Runtime.push_pool()
+    let app = Cocoa.shared_app(Cocoa.application_class())
+    Cocoa.post(app, Cocoa.other_event(Cocoa.event_class(), TYPE_APP_DEFINED, CgPoint { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, what, 0, 0), false)
+    Runtime.pop_pool(pool)
+}
+
+@c_fn("vial_icon_pressed")
+pub fn on_icon_pressed(this: std.ffi.Ptr<u8>, cmd: Selector, sender: u64) {
+    provide { Cocoa, Runtime } {
+        let event = Cocoa.current_event(Cocoa.shared_app(Cocoa.application_class()))
+        let right = if event is .Some(e) { Cocoa.kind(e) == TYPE_RIGHT_UP } else { false }
+        say(if right { SAY_MENU } else { SAY_TOGGLE })
+    }
+}
+
+@c_fn("vial_quit_chosen")
+pub fn on_quit_chosen(this: std.ffi.Ptr<u8>, cmd: Selector, sender: u64) { provide { Cocoa, Runtime } { say(SAY_QUIT) } }
+
+@c_fn("vial_popover_closed")
+pub fn on_popover_closed(this: std.ffi.Ptr<u8>, cmd: Selector, note: u64) { provide { Cocoa, Runtime } { say(SAY_CLOSED) } }
+
+/// macOS asks this when the user opens the app again. The answer is that Vial does the rest itself.
+@c_fn("vial_reopened")
+pub fn on_reopened(this: std.ffi.Ptr<u8>, cmd: Selector, app: u64, visible: u8) -> u8 {
+    provide { Cocoa, Runtime } { say(SAY_REOPEN) }
+    0
+}
+
+pub fn press_icon() -> Selector needs { Runtime } { Runtime.selector(c"pressIcon:") }
+pub fn choose_quit() -> Selector needs { Runtime } { Runtime.selector(c"chooseQuit:") }
+
+/// The object that AppKit calls back.
+pub fn listener() -> Option<NsObj> needs { Cocoa, Runtime } {
+    let .Some(cls) = Runtime.allocate_class(Cocoa.object_class(), c"VialListener", 0) else { return .None }
+    // A BOOL is a bool on Apple silicon and a signed char on Intel.
+    let question = if std.os.host_cpu() is .Aarch64 { c"B@:@B" } else { c"c@:@c" }
+    let action = c"v@:@"
+    let made = Runtime.add_action(cls, press_icon(), Cocoa.pressed_cb(), action)
+        && Runtime.add_action(cls, choose_quit(), Cocoa.quit_cb(), action)
+        && Runtime.add_action(cls, Runtime.selector(c"popoverDidClose:"), Cocoa.closed_cb(), action)
+        && Runtime.add_question(cls, Runtime.selector(c"applicationShouldHandleReopen:hasVisibleWindows:"), Cocoa.reopened_cb(), question)
+    if !made { return .None }
+    Runtime.register_class(cls)
+    .Some(Cocoa.new_obj(cls))
+}
+
+pub fn ns_string(s: str) -> NsObj needs { Cocoa } {
+    provide { std.mem.Arena } { Cocoa.string(Cocoa.string_class(), std.ffi.CStr.from_str(s) ?? c"") }
+}
+
+pub fn cg_rect(w: f64, h: f64) -> CgRect { CgRect { origin: CgPoint { x: 0.0, y: 0.0 }, size: CgSize { width: w, height: h } } }
+
+/// Premultiplied 0xAARRGGBB pixels, as `Canvas` keeps them.
+priv const PIXEL_ARGB: u32 = 0x2002
+
+/// "BGRA", which is the same order in memory.
+priv const SURFACE_BGRA: i64 = 0x42475241
+priv const SURFACES: u64 = 3
+
+/// Memory that the window server shows without a copy. The graphics chip matches the colors to the display.
+pub struct Surfaces { all: Vec<u64> = [], w: i64 = 0, h: i64 = 0, next: u64 = 0 }
+
+priv fn make_surface(w: i64, h: i64, space: u64) -> u64 needs { Cocoa, Graphics } {
+    let about = Cocoa.dictionary(Cocoa.dictionary_class())
+    for p in [("IOSurfaceWidth", w), ("IOSurfaceHeight", h), ("IOSurfaceBytesPerElement", 4), ("IOSurfacePixelFormat", SURFACE_BGRA)] {
+        Cocoa.put(about, Cocoa.number(Cocoa.number_class(), p.1), ns_string(p.0))
+    }
+    let made = Graphics.surface(about)
+    if made == 0 { return 0 }
+    let colors = Graphics.describe_space(space)
+    Graphics.set_surface_value(made, ns_string("IOSurfaceColorSpace"), colors)
+    Graphics.release_ref(colors)
+    made
+}
+
+pub fn Surfaces.drop(mut s: Surfaces) needs { Graphics } { for o in std.mem.take(mut s.all) { Graphics.release_ref(o) } }
+
+/// Copies the canvas into a surface that is not on screen and returns it, or 0 when macOS has no memory for one.
+pub fn Surfaces.fill(mut s: Surfaces, c: Canvas, space: u64) -> u64 needs { Cocoa, Graphics } {
+    if s.w != c.w || s.h != c.h {
+        s.drop()
+        s.w = c.w
+        s.h = c.h
+    }
+    while s.all.len() < SURFACES {
+        let made = make_surface(c.w, c.h, space)
+        if made == 0 { return 0 }
+        s.all.push(made)
+    }
+    // The oldest one, unless it is still on screen and another one is not.
+    let slot = s.next
+    for i in 0..SURFACES {
+        let at = (s.next + i) % SURFACES
+        if Graphics.surface_in_use(s.all[at]) == 0 {
+            slot = at
+            break
+        }
+    }
+    s.next = (slot + 1) % SURFACES
+    let surface = s.all[slot]
+    if Graphics.lock_surface(surface, 0, 0) != 0 { return 0 }
+    let to = Graphics.surface_pixels(surface)
+    let stride = Graphics.surface_stride(surface)
+    let w = c.w.to_u64()
+    for y in 0..c.h.to_u64() { let _ = Graphics.copy_pixels(to + y * stride, c.px[y * w..(y + 1) * w], w * 4) }
+    let _ = Graphics.unlock_surface(surface, 0, 0)
+    surface
+}
+
+/// Copies the pixels into an image that the caller releases.
+pub fn cg_image(px: [u32], w: i64, h: i64, space: u64) -> u64 needs { Graphics } {
+    let data = Graphics.data(0, px, w * h * 4)
+    let provider = Graphics.provider(data)
+    let image = Graphics.image(w.to_u64(), h.to_u64(), 8, 32, (w * 4).to_u64(), space, PIXEL_ARGB, provider, 0, false, 0)
+    Graphics.release_ref(provider)
+    Graphics.release_ref(data)
+    image
+}

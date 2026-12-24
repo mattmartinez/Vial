@@ -1,6 +1,6 @@
 # Vial
 
-Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line, the runtime, and the Linux panel are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
+Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line, the runtime, and the panel are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
 
 ## Serum
 
@@ -19,16 +19,18 @@ Use **+** to create a profile. **SSH** opens a guest shell in your terminal. Sta
 
 Right-click the flask to quit Vial. The machines keep running.
 
-On Linux, the panel needs a Wayland desktop, and the flask needs a bar that shows tray icons. GNOME needs the AppIndicator extension. Without a tray, closing the window quits the panel. The panel writes its log to `~/.local/state/vial/panel.log`.
+On Linux, the panel needs a Wayland desktop, and the flask needs a bar that shows tray icons. GNOME needs the AppIndicator extension. Without a tray, closing the window quits the panel.
+
+The panel writes its log to `~/.local/state/vial/panel.log` on Linux and to `~/Library/Logs/vial-panel.log` on macOS.
 
 ## Build
 
 Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
 
-- **macOS on Apple silicon** requires Xcode Command Line Tools for the Swift menu bar host. Install Lima and the Docker CLI with `brew install lima docker`.
-- **Linux** requires QEMU and access to KVM. The panel needs no toolkit or browser engine.
+- **macOS on Apple silicon** requires Xcode Command Line Tools for the C toolchain. Install Lima and the Docker CLI with `brew install lima docker`.
+- **Linux** requires QEMU and access to KVM.
 
-Build both the command line and the panel.
+Build both the command line and the panel. The panel needs no toolkit or browser engine.
 
 	git clone https://github.com/mattmartinez/Vial.git
 	cd Vial
@@ -95,12 +97,11 @@ Vial leaves your active Docker context alone until you run `vial use`. After tha
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks. The CLI integration tests use temporary stand-ins for Lima and Docker. The tests for the Linux panel run against a stand-in for the desktop and need no display. The macOS panel shows web files, and `tools/test-panel.py` drives them on Linux. It needs Python 3, PyGObject, GTK 4, and WebKitGTK 6.0.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks. The CLI integration tests use temporary stand-ins for Lima and Docker. The tests for the Linux panel run against a stand-in for the desktop and need no display.
 
 	tools/check.sh
 	tools/build.sh
 	tools/test-cli.sh
-	xvfb-run -a /usr/bin/python3 tools/test-panel.py
 
 ## License
 

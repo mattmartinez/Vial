@@ -1,0 +1,458 @@
+/// The panel on macOS: an icon in the menu bar with a popover below it, and one loop that serves both.
+namespace serum
+
+pub bundle MacDesktop = {
+    std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, Cocoa, Runtime, Graphics,
+}
+
+priv const EVENT_ANY: u64 = 0xffffffffffffffff
+priv const TYPE_LEFT_DOWN: u64 = 1
+priv const TYPE_LEFT_UP: u64 = 2
+priv const TYPE_MOVED: u64 = 5
+priv const TYPE_DRAGGED: u64 = 6
+priv const TYPE_EXITED: u64 = 9
+priv const TYPE_KEY_DOWN: u64 = 10
+priv const TYPE_SCROLL: u64 = 22
+
+const FLAG_SHIFT: u64 = 0x20000
+priv const FLAG_CONTROL: u64 = 0x40000
+const FLAG_COMMAND: u64 = 0x100000
+
+priv const POLICY_ACCESSORY: i64 = 1
+priv const SQUARE_LENGTH: f64 = -2.0
+priv const ON_LEFT_AND_RIGHT_UP: u64 = 20
+priv const BOX_CUSTOM: u64 = 4
+priv const PLACE_BELOW: i64 = -1
+priv const RESIZE_WITH_PARENT: u64 = 18
+/// Entered, left and moved, always active, over the visible part of the view.
+priv const TRACK_POINTER: u64 = 0x283
+priv const BEHAVIOR_TRANSIENT: i64 = 1
+priv const EDGE_BOTTOM: u64 = 1
+priv const OCCLUSION_VISIBLE: u64 = 2
+
+/// The icon's size in points.
+priv const ICON_W: f64 = 15.0
+priv const ICON_H: f64 = 19.0
+/// How far one step of a mouse wheel scrolls.
+priv const WHEEL_STEP: f64 = 40.0
+/// One turn of the loop handles at most this many events, so a flood cannot hold up the drawing.
+priv const MAX_EVENTS: u64 = 200
+priv const PLACING_MS: f64 = 50.0
+priv const PLACING_TRIES: u32 = 40
+/// How often the loop looks whether a covered popover can be seen again.
+priv const COVERED_MS: f64 = 500.0
+/// What the popover needs around the panel, and the least height that shows the whole dialog.
+priv const POPOVER_ROOM: f64 = 48.0
+priv const MIN_HEIGHT: f64 = 540.0
+
+@derive(Copy, Eq)
+priv enum MacEvent {
+    Toggle
+    Menu
+    Open
+    Quit
+    Window { e: WinEvent }
+}
+
+/// The menu bar icon and its popover.
+pub struct Mac {
+    app: NsObj
+    item: NsObj
+    button: NsObj
+    view: NsObj
+    layer: NsObj
+    backdrop: NsObj
+    popover: NsObj
+    menu: NsObj
+    mode: NsObj
+    space: u64
+    surfaces: Surfaces
+    /// The panel's height, which is less on a small screen.
+    height: f64
+    /// The popover's window while it is open.
+    window: Option<NsObj>
+    /// Whether the popover was open when the mouse button went down on the icon. That alone closes the popover.
+    pressed_open: bool
+    /// Whether the popover just closed, so that the app in front of which it was open gets the keyboard back.
+    leaving: bool
+}
+
+/// Draws the menu bar icon.
+priv fn icon_image(mut art: Art, space: u64) -> NsObj needs { Cocoa, Graphics } {
+    let c = Canvas.new((ICON_W * 2.0).to_i64(), (ICON_H * 2.0).to_i64())
+    art.icon(mut c, .Logo, ICON_W, ICON_H, ICON_W * 2.0, ICON_H * 2.0, 0x000000ff)
+    let picture = cg_image(c.px, c.w, c.h, space)
+    let image = Cocoa.init_image(Cocoa.alloc(Cocoa.image_class()), picture, CgSize { width: ICON_W, height: ICON_H })
+    Graphics.release_ref(picture)
+    // macOS colors a template to match the menu bar.
+    Cocoa.set_template(image, true)
+    image
+}
+
+pub fn Mac.open(mut art: Art) -> Option<Mac> needs { Cocoa, Runtime, Graphics, std.sys.Stdio } {
+    let app = Cocoa.shared_app(Cocoa.application_class())
+    let _ = Cocoa.set_policy(app, POLICY_ACCESSORY)
+    let .Some(listener) = listener() else {
+        log("cannot register the class that AppKit calls back")
+        return .None
+    }
+    Cocoa.set_delegate(app, listener)
+    Cocoa.finish_launching(app)
+    let space = Graphics.color_space(ns_string("kCGColorSpaceSRGB"))
+
+    let item = Cocoa.retain(Cocoa.status_item(Cocoa.system_bar(Cocoa.status_bar_class()), SQUARE_LENGTH))
+    let button = Cocoa.button(item)
+    Cocoa.set_image(button, icon_image(mut art, space))
+    Cocoa.set_tip(button, ns_string("Vial · Right-click to quit"))
+    Cocoa.set_label(button, ns_string("Vial"))
+    Cocoa.set_target(button, listener)
+    Cocoa.set_action(button, press_icon())
+    let _ = Cocoa.send_action_on(button, ON_LEFT_AND_RIGHT_UP)
+
+    let view = Cocoa.init_frame(Cocoa.alloc(Cocoa.view_class()), cg_rect(PANEL_W, PANEL_H))
+    Cocoa.wants_layer(view, true)
+    Cocoa.track(view, Cocoa.init_tracking(Cocoa.alloc(Cocoa.tracking_area_class()), cg_rect(0.0, 0.0), TRACK_POINTER, view, .None))
+    let backdrop = Cocoa.init_frame(Cocoa.alloc(Cocoa.box_class()), cg_rect(PANEL_W, PANEL_H))
+    Cocoa.set_box_type(backdrop, BOX_CUSTOM)
+    Cocoa.set_border_width(backdrop, 0.0)
+    Cocoa.set_fill(backdrop, Cocoa.srgb(Cocoa.color_class(), 0.12, 0.06, 0.08, 1.0))
+    Cocoa.set_resizing(backdrop, RESIZE_WITH_PARENT)
+
+    let controller = Cocoa.new_obj(Cocoa.view_controller_class())
+    Cocoa.set_view(controller, view)
+    let popover = Cocoa.new_obj(Cocoa.popover_class())
+    Cocoa.set_controller(popover, controller)
+    Cocoa.set_behavior(popover, BEHAVIOR_TRANSIENT)
+    Cocoa.set_appearance(popover, Cocoa.appearance(Cocoa.appearance_class(), ns_string("NSAppearanceNameDarkAqua")))
+    Cocoa.set_delegate(popover, listener)
+    let menu = Cocoa.new_obj(Cocoa.menu_class())
+    Cocoa.set_target(Cocoa.add_item(menu, ns_string("Quit Vial"), choose_quit(), ns_string("q")), listener)
+    let mode = Cocoa.retain(ns_string("kCFRunLoopDefaultMode"))
+    .Some(Mac { app, item, button, view, layer: Cocoa.layer(view), backdrop, popover, menu, mode, space, surfaces: Surfaces {}, height: PANEL_H, window: .None, pressed_open: false, leaving: false })
+}
+
+pub fn Mac.close(m: Mac) needs { Cocoa } {
+    if Cocoa.is_shown(m.popover) { Cocoa.close_popover(m.popover, .None) }
+    Cocoa.remove_item(Cocoa.system_bar(Cocoa.status_bar_class()), m.item)
+}
+
+priv fn is_visible(window: Option<NsObj>) -> bool needs { Cocoa } { if window is .Some(w) { Cocoa.occlusion(w) & OCCLUSION_VISIBLE != 0 } else { false } }
+
+/// Where the icon starts from the left, once it can be seen at the top of a screen.
+priv fn Mac.icon_place(m: Mac) -> Option<f64> needs { Cocoa } {
+    let bar = Cocoa.window(m.button)?
+    let screen = Cocoa.frame(Cocoa.screen(bar)?)
+    let at = Cocoa.frame(bar)
+    let gap = screen.origin.y + screen.size.height - at.origin.y - at.size.height
+    if is_visible(.Some(bar)) && std.f64.abs(gap) < 1.0 { .Some(at.origin.x) } else { .None }
+}
+
+pub fn Mac.is_in_sight(m: Mac) -> bool needs { Cocoa } { is_visible(m.window) }
+
+pub fn Mac.show(mut m: Mac) needs { Cocoa } {
+    if Cocoa.window(m.button) is .Some(bar) && Cocoa.screen(bar) is .Some(screen) {
+        let room = Cocoa.visible_frame(screen).size.height - POPOVER_ROOM
+        m.height = std.f64.max(MIN_HEIGHT, std.f64.min(PANEL_H, std.f64.floor(room)))
+    }
+    Cocoa.set_content_size(m.popover, CgSize { width: PANEL_W, height: m.height })
+    // Without this the panel gets no keys until the first click.
+    Cocoa.activate(m.app, true)
+    Cocoa.show_popover(m.popover, cg_rect(0.0, 0.0), m.button, EDGE_BOTTOM)
+    m.window = Cocoa.window(m.view)
+    let .Some(window) = m.window else { return }
+    Cocoa.make_key(window)
+    // The panel does not cover the popover's arrow, which is translucent.
+    if Cocoa.content_view(window) is .Some(content) && Cocoa.superview(content) is .Some(frame) {
+        Cocoa.set_frame(m.backdrop, Cocoa.bounds(frame))
+        Cocoa.add_below(frame, m.backdrop, PLACE_BELOW, content)
+    }
+}
+
+/// Takes note that the popover closed.
+priv fn Mac.closed(mut m: Mac) needs { Cocoa, Graphics } {
+    m.window = .None
+    Cocoa.set_contents(m.layer, 0)
+    m.surfaces.drop()
+    m.leaving = true
+}
+
+/// Hands the keyboard back after the popover closed. This also closes an open menu, so it waits until a click is dealt with.
+priv fn Mac.step_back(mut m: Mac) needs { Cocoa } {
+    if m.leaving && m.window.is_none() && Cocoa.is_active(m.app) { Cocoa.hide(m.app, .None) }
+    m.leaving = false
+}
+
+/// Shows the menu of the icon and returns when it closes.
+priv fn Mac.show_menu(m: Mac) needs { Cocoa } { let _ = Cocoa.pop_up(m.menu, .None, CgPoint { x: 0.0, y: 0.0 }, m.button) }
+
+pub fn Mac.scale(m: Mac) -> f64 needs { Cocoa } { if m.window is .Some(w) { Cocoa.scale(w) } else { 2.0 } }
+
+pub fn Mac.present(mut m: Mac, c: Canvas, scale: f64) -> bool needs { Cocoa, Graphics } {
+    let surface = m.surfaces.fill(c, m.space)
+    if surface == 0 { return false }
+    Cocoa.set_contents_scale(m.layer, scale)
+    Cocoa.set_contents(m.layer, surface)
+    true
+}
+
+pub fn Mac.set_cursor(m: Mac, kind: Cursor) needs { Cocoa } {
+    let cls = Cocoa.cursor_class()
+    Cocoa.use_cursor(match kind {
+        .Arrow => Cocoa.arrow_cursor(cls),
+        .Hand => Cocoa.hand_cursor(cls),
+        .Caret => Cocoa.caret_cursor(cls),
+    })
+}
+
+/// The key symbol that the panel knows for a key on a Mac keyboard. `cp` is the letter it types.
+pub fn mac_key(code: u16, cp: u32, flags: u64) -> u32 {
+    let command = flags & FLAG_COMMAND != 0
+    match code {
+        36 => KEY_RETURN,
+        48 => if flags & FLAG_SHIFT != 0 { KEY_BACK_TAB } else { KEY_TAB },
+        51 => KEY_BACKSPACE,
+        53 => KEY_ESCAPE,
+        76 => KEY_ENTER,
+        115 => KEY_HOME,
+        117 => KEY_DELETE,
+        119 => KEY_END,
+        123 => if command { KEY_HOME } else { KEY_LEFT },
+        124 => if command { KEY_END } else { KEY_RIGHT },
+        125 => KEY_DOWN,
+        126 => KEY_UP,
+        _ => cp,
+    }
+}
+
+/// AppKit types arrows and function keys as letters from the private range.
+pub fn is_mac_text(cp: u32) -> bool { cp >= 32 && cp != 127 && !(cp >= 0xf700 && cp <= 0xf8ff) }
+
+priv fn first_letter(event: NsObj) -> u32 needs { Cocoa } {
+    let .Some(typed) = Cocoa.characters(event) else { return 0 }
+    let .Some(raw) = Cocoa.utf8(typed) else { return 0 }
+    let text = raw.to_str() ?? ""
+    if text.is_empty() { 0 } else { std.text.decode_char(text, 0).c }
+}
+
+priv fn type_key(event: NsObj, mut out: Vec<MacEvent>) needs { Cocoa } {
+    let flags = Cocoa.flags(event)
+    let command = flags & FLAG_COMMAND != 0
+    let cp = first_letter(event)
+    if command && cp == 'q' {
+        out.push(.Quit)
+        return
+    }
+    out.push(.Window { e: .Key { sym: mac_key(Cocoa.key_code(event), cp, flags), ctrl: command } })
+    if !command && flags & FLAG_CONTROL == 0 && is_mac_text(cp) { out.push(.Window { e: .Text { cp } }) }
+}
+
+/// Reads what happened over the popover. AppKit counts from the bottom, the panel from the top.
+priv fn Mac.read(m: Mac, event: NsObj, kind: u64, mut out: Vec<MacEvent>) needs { Cocoa } {
+    if kind == TYPE_SCROLL {
+        let step = if Cocoa.is_precise(event) { 1.0 } else { WHEEL_STEP }
+        out.push(.Window { e: .Scrolled { by: 0.0 - Cocoa.scroll_y(event) * step } })
+        return
+    }
+    if kind == TYPE_EXITED {
+        out.push(.Window { e: .Left })
+        return
+    }
+    if kind != TYPE_MOVED && kind != TYPE_DRAGGED && kind != TYPE_LEFT_DOWN && kind != TYPE_LEFT_UP { return }
+    let at = Cocoa.convert(m.view, Cocoa.location(event), .None)
+    let y = m.height - at.y
+    let inside = at.x >= 0.0 && at.x < PANEL_W && y >= 0.0 && y < m.height
+    out.push(.Window { e: if inside { .Moved { x: at.x, y } } else { .Left } })
+    if kind == TYPE_LEFT_DOWN && inside { out.push(.Window { e: .Pressed { x: at.x } }) }
+    if kind == TYPE_LEFT_UP { out.push(.Window { e: .Released }) }
+}
+
+/// Waits for events, at most `wait` milliseconds or without an end, and returns what they mean for the panel.
+priv fn Mac.next(mut m: Mac, wait: Option<f64>) -> Vec<MacEvent> needs { Cocoa } {
+    let out: Vec<MacEvent> = []
+    let dates = Cocoa.date_class()
+    let until = if wait is .Some(ms) { Cocoa.in_seconds(dates, ms / 1000.0) } else { Cocoa.never(dates) }
+    for _ in 0..MAX_EVENTS {
+        let .Some(event) = Cocoa.next_event(m.app, EVENT_ANY, until, m.mode, true) else { break }
+        until = Cocoa.long_ago(dates)
+        let kind = Cocoa.kind(event)
+        if kind == TYPE_APP_DEFINED {
+            match Cocoa.subtype(event) {
+                SAY_TOGGLE => out.push(.Toggle),
+                SAY_MENU => out.push(.Menu),
+                SAY_QUIT => out.push(.Quit),
+                SAY_REOPEN => out.push(.Open),
+                _ => (),
+            }
+            continue
+        }
+        let over = Cocoa.event_window(event)
+        // Every display has its own window for the icon, so any window but the popover counts as the icon.
+        if kind == TYPE_LEFT_DOWN { m.pressed_open = m.window.is_some() && over != m.window }
+        let ours = m.window.is_some() && over == m.window
+        // AppKit would beep at a key that no view takes.
+        if ours && kind == TYPE_KEY_DOWN { type_key(event, mut out) } else {
+            if ours { m.read(event, kind, mut out) }
+            Cocoa.send(m.app, event)
+        }
+    }
+    out
+}
+
+pub struct MacApp {
+    pub panel: Panel
+    stage: Stage
+    mac: Mac
+    cursor: Cursor
+    /// Looks left until macOS has placed the icon and the popover may open.
+    placing: u32
+    next_look: f64
+    icon_place: Option<f64>
+    quit: bool
+}
+
+/// Opens the popover. That also takes back a quit that still waits for a command.
+priv fn MacApp.show(mut a: MacApp) needs { MacDesktop } {
+    a.placing = 0
+    a.quit = false
+    if a.mac.window.is_some() { return }
+    a.panel.still = Cocoa.wants_stillness(Cocoa.workspace(Cocoa.workspace_class()))
+    a.mac.show()
+    if a.mac.window.is_none() {
+        log("macOS did not open the popover")
+        return
+    }
+    a.stage.e.scale = a.mac.scale()
+    a.panel.height = a.mac.height
+    a.panel.set_visible(true, now_ms())
+}
+
+/// Asks the popover to close. `see_close` does the rest.
+priv fn MacApp.hide(a: MacApp) needs { Cocoa } { if a.mac.window.is_some() { Cocoa.close_popover(a.mac.popover, .None) } }
+
+/// Notices that the popover closed, whoever closed it.
+priv fn MacApp.see_close(mut a: MacApp) needs { MacDesktop } {
+    if a.mac.window.is_none() || Cocoa.is_shown(a.mac.popover) { return }
+    a.mac.closed()
+    a.panel.set_visible(false, now_ms())
+}
+
+priv fn MacApp.take(mut a: MacApp, what: MacEvent) needs { MacDesktop } {
+    a.see_close()
+    match what {
+        .Toggle => {
+            let was_open = a.mac.pressed_open || a.mac.window.is_some()
+            a.mac.pressed_open = false
+            if was_open { a.hide() } else { a.show() }
+        },
+        .Menu => a.mac.show_menu(),
+        .Open => a.show(),
+        .Quit => {
+            a.quit = true
+            a.placing = 0
+            a.hide()
+            if a.panel.must_finish() { log("waiting for the last command") }
+        },
+        .Window { e } => {
+            // Escape first closes what lies over the panel, and then the popover.
+            if e is .Key { sym, .. } && sym == KEY_ESCAPE && !a.panel.form.open && a.panel.error.is_empty() {
+                a.hide()
+                return
+            }
+            if a.panel.feel(e, now_ms()) == .Close { a.hide() }
+        },
+    }
+}
+
+/// Opens the popover once the new icon rests. macOS moves it around for a moment, and a popover does not follow it.
+priv fn MacApp.place(mut a: MacApp) needs { MacDesktop } {
+    if a.placing == 0 || now_ms() < a.next_look { return }
+    a.next_look = now_ms() + PLACING_MS
+    a.placing -= 1
+    let before = a.icon_place
+    a.icon_place = a.mac.icon_place()
+    if a.placing == 0 || (before.is_some() && a.icon_place == before) { a.show() }
+}
+
+priv fn MacApp.paint(mut a: MacApp) needs { MacDesktop } {
+    if a.mac.window.is_none() { return }
+    let scale = a.mac.scale()
+    if scale != a.stage.e.scale {
+        a.stage.e.scale = scale
+        a.panel.dirty = true
+    }
+    if !a.panel.dirty && !a.mac.is_in_sight() { return }
+    if a.stage.advance(mut a.panel, now_ms()) && !a.mac.present(a.stage.e.c, scale) { log("macOS has no memory for the panel's picture") }
+    let cursor = a.panel.cursor()
+    if cursor != a.cursor {
+        a.cursor = cursor
+        a.mac.set_cursor(cursor)
+    }
+}
+
+/// Milliseconds the loop may sleep, or `None` to wait for an event.
+priv fn MacApp.patience(a: MacApp) -> Option<f64> needs { MacDesktop } {
+    if a.placing > 0 { return .Some(std.f64.max(a.next_look - now_ms(), 0.0)) }
+    if a.mac.window.is_none() { return .None }
+    if !a.mac.is_in_sight() { return .Some(COVERED_MS) }
+    let now = a.panel.clock()
+    let soonest = a.panel.patience(now) ?? 1.0e12
+    if a.panel.is_flowing() { soonest = std.f64.min(soonest, a.stage.due_in(now)) }
+    if soonest < 1.0e12 { .Some(soonest) } else { .None }
+}
+
+priv fn MacApp.run_loop(mut a: MacApp, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { MacDesktop } {
+    let done = false
+    while !done {
+        let pool = Runtime.push_pool()
+        a.see_close()
+        a.mac.step_back()
+        a.place()
+        trade(mut a.panel, jobs, answers, a.mac.is_in_sight())
+        // Ending while a command runs would cut its output off and could stop it halfway.
+        done = a.quit && !a.panel.must_finish()
+        if !done {
+            a.paint()
+            for e in a.mac.next(a.patience()) { a.take(e) }
+        }
+        Runtime.pop_pool(pool)
+    }
+}
+
+/// The panel's own environment, but with Homebrew in the path. macOS starts apps with a bare path that omits it.
+priv fn command_env(path: str) -> Vec<str> needs { std.sys.Env } {
+    let env: Vec<str> = ["PATH=$path"]
+    for v in std.sys.Env.vars() { if v.0 != "PATH" { env.push("${v.0}=${v.1}") } }
+    env
+}
+
+/// Serves the menu bar until the user quits.
+priv fn MacApp.serve(mut a: MacApp, vial: str) needs { MacDesktop, std.tasks.Tasks } {
+    let jobs = std.sync.Channel.unbounded<Vec<str>>()
+    let answers = std.sync.Channel.unbounded<Answer>()
+    let path = "${std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"}:/opt/homebrew/bin:/usr/local/bin"
+    let errands = Errands { vial: vial.clone(), path: path.clone(), env: .Some(command_env(path)) }
+    scope {
+        let done = answers.sink()
+        let todo = std.sync.Channel.with_receiver(jobs) { r => r.share() }
+        let worker = fork { run_worker(todo, done, errands, || { say(SAY_ANSWER) }) }
+        a.run_loop(jobs, answers)
+        a.mac.close()
+        leave_list(a.panel)
+        jobs.close()
+        std.tasks.Task.join_ok(move worker)
+        std.sync.Receiver.release(move todo)
+        std.sync.Sink.release(move done)
+    }
+    std.sync.Channel.release(move jobs)
+    std.sync.Channel.release(move answers)
+}
+
+/// Runs the panel in the menu bar. `vial` is the command it drives.
+pub fn run_mac(move stage: Stage, vial: str) -> u8 needs { MacDesktop, std.tasks.Tasks } {
+    let .Some(mac) = Mac.open(mut stage.e.art) else { return 1 }
+    log("panel started")
+    let a = MacApp { panel: Panel { framed: false }, stage: move stage, mac, cursor: .Arrow, placing: PLACING_TRIES, next_look: 0.0, icon_place: .None, quit: false }
+    a.serve(vial)
+    log("panel closed")
+    0
+}

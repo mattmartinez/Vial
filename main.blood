@@ -172,9 +172,10 @@ fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.S
 
 fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path." }
 
-fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio } {
+fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
     if run(["uname", "-s"], false).out == "Darwin" {
-        return finish(run(["open", beside("panel/Vial.app")], true))
+        let log = std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Logs/vial-panel.log")
+        return finish(run(["open", "--stderr", log, beside("panel/Vial.app")], true))
     }
     finish(run([beside("vial-panel"), std.sys.Process.self_path() ?? ""], true))
 }

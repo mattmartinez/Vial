@@ -220,5 +220,5 @@ printf '#!/bin/sh\necho Darwin\n' > "$stub/uname"
 printf '#!/bin/sh\necho "$*" > "$stub/opened"\n' > "$stub/open"
 chmod +x "$stub/uname" "$stub/open"
 ./vial ui
-test "$(cat "$stub/opened")" = "$PWD/panel/Vial.app"
+test "$(cat "$stub/opened")" = "--stderr $HOME/Library/Logs/vial-panel.log $PWD/panel/Vial.app"
 echo "ok: CLI and panel commands"

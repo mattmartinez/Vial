@@ -1,4 +1,4 @@
-/// Vial's panel for Linux: a window and a tray icon in Blood. `vial ui` starts it.
+/// Vial's panel: a window and a tray icon on Linux, and a menu bar icon with a popover on macOS in Blood. `vial ui` starts it.
 namespace serum
 
 priv const START_MS: f64 = 10000.0
@@ -9,8 +9,16 @@ fn now_ms() -> f64 needs { std.sys.Clock } { std.sys.Clock.now().to_f64() / 1000
 
 priv fn self_path() -> str needs { std.sys.Process } { std.sys.Process.self_path() ?? "" }
 
-/// The fonts, the splatter and the tray icon lie in `panel` beside this program.
-priv fn assets() -> str needs { std.sys.Process } { std.path.join(std.path.parent(self_path()) ?? ".", "panel") }
+/// The fonts, the splatter and the tray icon lie in `panel` beside this program. On macOS the app lies in that folder.
+priv fn assets() -> str needs { std.sys.Process } {
+    if std.os.target() is .MacOs {
+        let folder = self_path()
+        // Out of `Vial.app/Contents/MacOS`.
+        for _ in 0..4 { folder = std.path.parent(folder) ?? "." }
+        return folder
+    }
+    std.path.join(std.path.parent(self_path()) ?? ".", "panel")
+}
 
 priv fn socket_path() -> str needs { std.sys.Env } {
     let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
@@ -161,17 +169,29 @@ priv fn render(snapshot: str, out: str, scale: f64, seconds: f64) -> u8 needs { 
     }
 }
 
+priv fn render_args(args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    render(args[1], args[2], std.num.parse_f64(args[3]) ?? 1.0, std.num.parse_f64(args[4]) ?? 0.0)
+}
+
 priv fn command(args: Vec<str>) -> u8 needs { Desktop, std.tasks.Tasks } {
     if args.len() == 1 { return launch(args[0]) }
     if args.len() == 2 && args[0] == "--run" { return run(args[1]) }
-    if args.len() == 5 && args[0] == "--render" {
-        return render(args[1], args[2], std.num.parse_f64(args[3]) ?? 1.0, std.num.parse_f64(args[4]) ?? 0.0)
-    }
+    if args.len() == 5 && args[0] == "--render" { return render_args(args) }
     log("Run vial ui to open the panel.")
     2
 }
 
+priv fn mac_command(args: Vec<str>) -> u8 needs { MacDesktop, std.tasks.Tasks } {
+    if args.len() == 5 && args[0] == "--render" { return render_args(args) }
+    let loaded = load_stage()
+    let .Some(stage) = move loaded else { return 1 }
+    run_mac(move stage, std.path.join(std.path.parent(assets()) ?? ".", "vial"))
+}
+
 pub fn main() -> u8 {
+    if std.os.target() is .MacOs {
+        return provide { std.sys.Host, std.tasks.PoolTasks, Cocoa, Runtime, Graphics } { mac_command(std.os.args()) }
+    }
     provide { std.Unsafe } {
         provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs } { command(std.os.args()) }
     }

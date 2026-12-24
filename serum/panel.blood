@@ -11,19 +11,19 @@ priv const REFRESH_MS: f64 = 4000.0
 priv const TIP_MS: f64 = 600.0
 priv const BLINK_MS: f64 = 530.0
 
-priv const KEY_BACKSPACE: u32 = 0xff08
-priv const KEY_TAB: u32 = 0xff09
-priv const KEY_RETURN: u32 = 0xff0d
-priv const KEY_ESCAPE: u32 = 0xff1b
-priv const KEY_HOME: u32 = 0xff50
-priv const KEY_LEFT: u32 = 0xff51
-priv const KEY_UP: u32 = 0xff52
-priv const KEY_RIGHT: u32 = 0xff53
-priv const KEY_DOWN: u32 = 0xff54
-priv const KEY_END: u32 = 0xff57
-priv const KEY_ENTER: u32 = 0xff8d
-priv const KEY_BACK_TAB: u32 = 0xfe20
-priv const KEY_DELETE: u32 = 0xffff
+const KEY_BACKSPACE: u32 = 0xff08
+const KEY_TAB: u32 = 0xff09
+const KEY_RETURN: u32 = 0xff0d
+const KEY_ESCAPE: u32 = 0xff1b
+const KEY_HOME: u32 = 0xff50
+const KEY_LEFT: u32 = 0xff51
+const KEY_UP: u32 = 0xff52
+const KEY_RIGHT: u32 = 0xff53
+const KEY_DOWN: u32 = 0xff54
+const KEY_END: u32 = 0xff57
+const KEY_ENTER: u32 = 0xff8d
+const KEY_BACK_TAB: u32 = 0xfe20
+const KEY_DELETE: u32 = 0xffff
 
 @derive(Copy, Eq)
 pub enum Target {
@@ -76,6 +76,9 @@ pub struct Panel {
     poll_failed: bool = false
     pub busy: bool = false
     pub visible: bool = false
+    pub height: f64 = PANEL_H
+    /// Whether the panel draws its own frame and close button. A popover on macOS has a frame and needs no button.
+    pub framed: bool = true
     pub still: bool = false
     pending: Vec<str> = []
     queued: Vec<str> = []
@@ -379,7 +382,7 @@ pub fn Panel.settle_hover(mut p: Panel) {
         tip = p.spots[i].tip.clone()
     }
     let over: Area = .None
-    if p.pointer is .Some(at) && at.1 >= MAIN.y && at.1 < MAIN.bottom() && !p.form.open { over = if p.rack.has(at.0, at.1) { .Rack } else { .Main } }
+    if p.pointer is .Some(at) && at.1 >= p.main().y && at.1 < p.main().bottom() && !p.form.open { over = if p.rack.has(at.0, at.1) { .Rack } else { .Main } }
     if under != p.hover || over != p.over {
         p.hover = under
         p.over = over
@@ -406,8 +409,8 @@ pub fn Panel.leave(mut p: Panel) {
     p.settle_hover()
 }
 
-pub fn Panel.is_typing_over(p: Panel) -> bool { p.hover is .Input { .. } }
-pub fn Panel.is_clicking_over(p: Panel) -> bool { !(p.hover is .Nothing) && !(p.hover is .Header) && !(p.hover is .Input { .. }) }
+/// The pointer's shape over whatever it has reached.
+pub fn Panel.cursor(p: Panel) -> Cursor { if p.hover is .Input { .. } { .Caret } else if p.hover is .Nothing || p.hover is .Header { .Arrow } else { .Hand } }
 
 pub fn Panel.press(mut p: Panel, x: f64, now: f64) -> Effect {
     p.now = now
@@ -565,7 +568,7 @@ pub fn Panel.scroll_to_reveal(mut p: Panel) -> bool {
         if want is .Vial { .. } {
             p.rack_scroll = into_view(p.rack_scroll, p.rack_room, at, p.rack)
             at.y -= p.rack_scroll - before.1
-            view = MAIN
+            view = p.main()
         }
         p.main_scroll = into_view(p.main_scroll, p.main_room, at, view)
         break
@@ -627,6 +630,21 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
     let usable = false
     for s in p.spots { if s.target == focus && s.enabled { usable = true } }
     if usable { p.activate(focus) } else { .Nothing }
+}
+
+/// Passes on what the pointer or the keyboard did.
+pub fn Panel.feel(mut p: Panel, e: WinEvent, now: f64) -> Effect {
+    match e {
+        .Moved { x, y } => p.motion(x, y, now),
+        .Left => p.leave(),
+        .Scrolled { by } => p.wheel(by),
+        .Pressed { x } => return p.press(x, now),
+        .Released => return p.release(now),
+        .Key { sym, ctrl } => return p.key(sym, ctrl, now),
+        .Text { cp } => p.text(cp, now),
+        _ => (),
+    }
+    .Nothing
 }
 
 pub fn Panel.text(mut p: Panel, cp: u32, now: f64) {
