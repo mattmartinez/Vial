@@ -4,6 +4,7 @@ const CGROUPS: str = "/sys/fs/cgroup"
 
 shareable extern service DiskSys {
     fn statvfs(path: std.ffi.CStr, @ptr mut out: [u64]) -> i32 fails { std.os.Errno } = "statvfs"
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate"
 }
 
 struct Usage {
@@ -14,6 +15,7 @@ struct Usage {
 }
 
 struct Counters {
+    boot: str = ""
     at: u64 = 0
     uptime: u64 = 0
     busy: u64 = 0
@@ -37,6 +39,7 @@ struct Load {
 
 @derive(std.Json)
 struct Reading {
+    boot: str = ""
     at: u64
     uptime: u64
     cpu: u64
@@ -148,18 +151,19 @@ fn storage() -> u64 needs { DiskSys } {
     less(raw[2], raw[3]) * raw[1] / 1048576
 }
 
-fn count(before: [Usage]) -> Counters needs { std.sys.Fs, std.sys.Clock, DiskSys } {
+fn count(before: Counters) -> Counters needs { std.sys.Fs, std.sys.Clock, DiskSys } {
     let (busy, total) = processor(read("/proc/stat"))
     let memory = read("/proc/meminfo")
     let all = field(memory, "MemTotal:")
     Counters {
+        boot: if before.boot.is_empty() { read("/proc/sys/kernel/random/boot_id").split("-")[0].clone() } else { before.boot.clone() }
         at: std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
         uptime: number(read("/proc/uptime").split(".")[0])
         busy: busy, total: total, memory: all / 1024
         used: less(all, field(memory, "MemAvailable:")) / 1024
         storage: storage(), moved: traffic(read("/proc/diskstats"))
         stalled: pressure(read("/proc/pressure/memory"))
-        kills: field(read("/proc/vmstat"), "oom_kill "), containers: containers(before)
+        kills: field(read("/proc/vmstat"), "oom_kill "), containers: containers(before.containers)
     }
 }
 
@@ -173,7 +177,7 @@ fn compare(before: Counters, now: Counters) -> Reading {
         loads.push(Load { id: item.id[0..12].clone(), name: item.name.clone(), cpu: less(item.busy, start) / ticks / 100, used: item.used })
     }
     Reading {
-        at: now.at, uptime: now.uptime, cpu: 100 * less(now.busy, before.busy) / ticks
+        boot: now.boot.clone(), at: now.at, uptime: now.uptime, cpu: 100 * less(now.busy, before.busy) / ticks
         memory: now.memory, used: now.used, storage: now.storage
         moved: less(now.moved, before.moved) / 1048576
         stalled: now.stalled, kills: now.kills, containers: loads

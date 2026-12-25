@@ -7,38 +7,79 @@ const SECOND: u64 = 1_000_000_000
 
 fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vial-agent: $text") }
 
-fn append(line: str, flush: bool) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let fd = std.sys.Fs.open(RECORD, .Append)?
-    defer std.sys.close_quiet(move fd)
-    std.sys.Fs.write_all(fd, std.bytes.of_str(line))?
-    if flush { std.sys.Fs.sync(fd, .Ordered)? }
-    if std.sys.Fs.size(fd)? >= LIMIT { std.sys.Fs.rename(RECORD, "$RECORD.old")? }
+struct Line {
+    text: str
+    flush: bool
 }
 
-// A flush reaches the disk, so the last seconds before a crash survive when they matter most.
-fn urgent(before: Reading, now: Reading) -> bool {
-    now.cpu >= 90 || now.stalled > 0 || now.used * 10 >= now.memory * 9 || now.kills > before.kills
-}
-
-fn keep(reading: Reading, flush: bool) -> str needs { std.sys.Fs } {
-    let text = std.json.encode(reading)
+// Sets the space of a whole file aside without changing its size, so a full disk cannot stop the recording.
+fn reserve() needs { std.sys.Fs, std.sys.Stdio, DiskSys } {
     try {
-        std.sys.Fs.write_atomic(LATEST, std.bytes.of_str(text))?
-        append("$text\n", flush)?
-        ""
+        let fd = std.sys.Fs.open(RECORD, .Append)?
+        defer std.sys.close_quiet(move fd)
+        if std.sys.Fs.native_fd(fd).is_some() { let _ = DiskSys.fallocate(std.os.Fd.borrow(fd).raw_fd(), 1, 0, LIMIT.to_i64())? }
     } catch {
-        std.sys.IoError { kind, path } => "${std.sys.IoKind.message(kind)} at $path",
+        std.sys.IoError { kind, .. } => log("cannot reserve space at $RECORD: ${std.sys.IoKind.message(kind)}"),
+        std.os.Errno { code } => log("cannot reserve space at $RECORD: error $code"),
     }
 }
 
-fn record() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, DiskSys } {
+fn append(line: Line) needs { std.sys.Fs, std.sys.Stdio, DiskSys } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(RECORD, .Append)?
+    defer std.sys.close_quiet(move fd)
+    std.sys.Fs.write_all(fd, std.bytes.of_str(line.text))?
+    if line.flush { std.sys.Fs.sync(fd, .Ordered)? }
+    if std.sys.Fs.size(fd)? >= LIMIT {
+        std.sys.Fs.rename(RECORD, "$RECORD.old")?
+        reserve()
+    }
+}
+
+// A flush reaches the disk, so the last seconds before a crash survive when they matter most.
+// The first readings go there at once, so a machine that keeps dying after a start leaves a trace each time.
+fn urgent(before: Reading, now: Reading, turn: u64) -> bool {
+    now.stopped || turn <= 5 || turn % 5 == 0 || now.cpu >= 90 || now.stalled > 0 || now.used * 10 >= now.memory * 9 || now.kills > before.kills
+}
+
+// Logs a problem when it starts and when it is over.
+fn report(problem: std.Result<(), std.sys.IoError>, mut known: str) needs { std.sys.Stdio } {
+    let text = match problem { .Ok(_) => "", .Err(e) => std.sys.IoKind.message(e.kind) }
+    if text == known { return }
+    log(if text.is_empty() { "recording again" } else { "cannot save a reading: $text" })
+    known = text
+}
+
+// Saves the readings one by one, or all that waited while the disk was busy at once.
+fn store(queue: std.sync.Channel<Line>) needs { std.sys.Fs, std.sys.Stdio, DiskSys } {
+    let known = ""
+    while (try std.sync.Channel.recv(queue)).ok() is .Some(line) {
+        while std.sync.Channel.try_recv(queue) is .Ok(next) {
+            line.text.push(next.text)
+            line.flush = line.flush || next.flush
+        }
+        report(try append(line), mut known)
+    }
+}
+
+fn record() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.tasks.Tasks, DiskSys } {
     try {
         let watch = std.sys.Signals.open([.Term, .Int])?
         defer watch.close()?
+        reserve()
+        let queue: std.sync.Channel<Line> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move queue)
         // A crash can leave half a line behind.
-        append("\n", true)?
+        let _ = std.sync.Channel.try_send(queue, Line { text: "\n", flush: true })
         log("recording every second to $RECORD")
-        watch_machine(watch)?
+        // The disk can take many seconds to answer. A task of its own waits for it, so every reading is on time.
+        let end = scope {
+            let writer = fork { store(queue) }
+            let end = try watch_machine(watch, queue)
+            std.sync.Channel.close(queue)
+            std.tasks.Task.join_ok(move writer)
+            end
+        }
+        end?
         log("stopped")
         0
     } catch {
@@ -46,23 +87,21 @@ fn record() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Sign
     }
 }
 
-fn watch_machine(watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, DiskSys } fails { std.sys.IoError } {
-    let before = count([])
+fn watch_machine(watch: std.sys.SignalWatcher, queue: std.sync.Channel<Line>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, DiskSys } fails { std.sys.IoError } {
+    let before = count(Counters {})
     let last = compare(before, before)
-    let failure = ""
+    let known = ""
     let turn: u64 = 0
     let next = std.sys.Clock.now() + SECOND
     loop {
         let signal = std.sys.Signals.wait(watch, .Some(less(next, std.sys.Clock.now())))?
-        let now = count(before.containers)
+        let now = count(before)
         let reading = compare(before, now)
         reading.stopped = signal.is_some()
         turn += 1
-        let problem = keep(reading, reading.stopped || turn % 5 == 0 || urgent(last, reading))
-        if problem != failure {
-            log(if problem.is_empty() { "recording again" } else { "cannot save a reading: $problem" })
-            failure = problem
-        }
+        let text = std.json.encode(reading)
+        report(try std.sys.Fs.write_atomic(LATEST, std.bytes.of_str(text)), mut known)
+        let _ = std.sync.Channel.try_send(queue, Line { text: "$text\n", flush: urgent(last, reading, turn) })
         if reading.stopped { return }
         before = now
         last = reading

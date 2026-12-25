@@ -50,11 +50,11 @@ test "containers are found under both system and user Docker" {
 }
 
 test "the recording rolls over at its size limit" {
-    provide { std.sys.MemFs } {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, DiskSys } {
         std.sys.Fs.make_dir_all("/var/lib/vial")?
-        append("x".repeat(LIMIT), false)?
-        assert std.sys.Fs.exists("$RECORD.old")? && !std.sys.Fs.exists(RECORD)?
-        append("${std.json.encode(at(3))}\n", false)?
+        append(Line { text: "x".repeat(LIMIT), flush: false })?
+        assert std.sys.Fs.exists("$RECORD.old")? && std.sys.Fs.read(RECORD)?.is_empty()
+        append(Line { text: "${std.json.encode(at(3))}\n", flush: false })?
         assert [r.uptime for r in readings(1)] == [3]
     }
 }
@@ -84,6 +84,35 @@ test "history names a crash, a clean stop, a gap, and a kill" {
     assert event(at(50), at(51)).is_empty() && event(clean, at(90)).is_empty()
 }
 
+test "a machine that dies right after it starts still shows a crash" {
+    let first = at(6)
+    first.boot = "aaaaaaaa"
+    let second = at(9)
+    second.boot = "bbbbbbbb"
+    assert event(first, second).starts_with("The machine died")
+    second.boot = "aaaaaaaa"
+    assert event(first, second).is_empty()
+    assert event(at(6), second).is_empty() && event(at(6), first).is_empty()
+}
+
+test "readings that waited for a busy disk are all saved" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, DiskSys } {
+        std.sys.Fs.make_dir_all("/var/lib/vial")?
+        let queue: std.sync.Channel<Line> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move queue)
+        for i in 0..30 { let _ = std.sync.Channel.try_send(queue, Line { text: "${std.json.encode(at(i))}\n", flush: i % 5 == 0 }) }
+        std.sync.Channel.close(queue)
+        store(queue)
+        assert [r.uptime for r in readings(1)] == [i for i in 0..30]
+    }
+}
+
+test "history reads a recording from Vial 0.1.0" {
+    let line = "{\"at\":1798145003,\"uptime\":3,\"cpu\":5,\"memory\":2000,\"used\":500,\"storage\":2448,\"moved\":0,\"stalled\":0,\"kills\":0,\"stopped\":false,\"containers\":[]}"
+    let list = newest(std.bytes.of_str(line), 5)
+    assert list.len() == 1 && list[0].uptime == 3 && list[0].boot.is_empty()
+}
+
 test "history rows show peaks and stop at events" {
     let list = [at(i) for i in 0..20]
     list[3].cpu = 80
@@ -102,5 +131,6 @@ test "flushes reach the disk when trouble starts" {
     busy.cpu = 95
     let full = at(1)
     full.used = 1800
-    assert urgent(at(0), busy) && urgent(at(0), full) && !urgent(at(0), at(1))
+    assert urgent(at(0), busy, 7) && urgent(at(0), full, 7) && !urgent(at(0), at(1), 7)
+    assert urgent(at(0), at(1), 1) && urgent(at(0), at(1), 10)
 }

@@ -28,8 +28,14 @@ fn clock(at: u64, offset: i64) -> str {
     "${text[0..10]} ${text[11..19]}"
 }
 
+// Recordings from Vial 0.1.0 do not name the boot. For them, only the uptime can tell.
+fn rebooted(before: Reading, now: Reading) -> bool {
+    if before.boot.is_empty() || now.boot.is_empty() { return now.uptime < before.uptime }
+    now.boot != before.boot
+}
+
 fn event(before: Reading, now: Reading) -> str {
-    if now.uptime < before.uptime {
+    if rebooted(before, now) {
         if before.stopped { return "The machine shut down and started again." }
         return "The machine died without shutting down, then started again."
     }
