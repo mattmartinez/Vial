@@ -121,7 +121,7 @@ fn shown_name(name: str) -> str {
     let a = name.split("_")
     if a.len() != 6 || a[0] != "k8s" { return name.clone() }
     if a[1] == "POD" { return "" }
-    "${a[2]}/${a[1]}"
+    if a[3] == "default" { "${a[2]}/${a[1]}" } else { "${a[3]}/${a[2]}/${a[1]}" }
 }
 
 // Docker's own file answers even when the daemon hangs, and needs no control of Docker.

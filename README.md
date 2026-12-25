@@ -123,7 +123,7 @@ Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-
 	./vial autostart build
 	./vial autostart build --off
 
-The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. Lima registers the machine as a systemd user service on Linux and as a launch agent on macOS.
+The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before turning autostart off. Lima registers the machine as a systemd user service on Linux and as a launch agent on macOS.
 
 ## Run Kubernetes
 
@@ -133,7 +133,7 @@ The machine starts each time you log in, and `vial status` says so. When you log
 
 This sets up [k3s](https://k3s.io), a small Kubernetes, inside the machine. It needs `kubectl` on your computer and about 500 MiB of the machine's memory.
 
-Kubernetes uses the machine's Docker, so your pods can run an image right after you build it with `vial docker`. Give the image a tag other than `latest`, or Kubernetes looks for it in a registry. Services of type `LoadBalancer` and `NodePort` answer on `127.0.0.1`.
+Kubernetes uses the machine's Docker, so your pods can run an image right after you build it with `vial docker`. Give the image a tag other than `latest`, or Kubernetes looks for it in a registry. Services of type `LoadBalancer` and `NodePort` answer on `127.0.0.1`. On Linux, unprivileged users cannot bind ports below 1024, so use port 1024 or higher for `LoadBalancer` services.
 
 Vial does not change `~/.kube/config`. For other tools such as Helm, use the kubeconfig file that `vial status dev` shows.
 

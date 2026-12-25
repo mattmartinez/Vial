@@ -33,10 +33,11 @@ test "fields, pressure, and disk traffic come from kernel text" {
 test "containers of pods are found by the name of their pod" {
     provide { std.sys.MemFs } {
         let pods = "$CGROUPS/kubepods.slice"
-        let groups: [(str, str, str); 3] = [
+        let groups: [(str, str, str); 4] = [
             ("a", "kubepods-besteffort.slice/kubepods-besteffort-pod1.slice", "k8s_web_shop-7d9f-x2_default_0a-1b_0"),
             ("b", "kubepods-pod2.slice", "k8s_db_db-0_default_2c_1"),
             ("c", "kubepods-pod2.slice", "k8s_POD_db-0_default_2c_1"),
+            ("d", "kubepods-pod3.slice", "k8s_db_db-0_staging_3d_1"),
         ]
         for (letter, group, name) in groups {
             let id = letter.repeat(64)
@@ -44,9 +45,9 @@ test "containers of pods are found by the name of their pod" {
             put("/var/lib/docker/containers/$id/config.v2.json", "{\"Name\":\"/$name\"}")?
         }
         let found = containers([])
-        assert found.len() == 3
+        assert found.len() == 4
         let shown = compare(Counters {}, Counters { containers: found }).containers
-        assert [item.name.clone() for item in shown] == ["shop-7d9f-x2/web", "db-0/db"]
+        assert [item.name.clone() for item in shown] == ["shop-7d9f-x2/web", "db-0/db", "staging/db-0/db"]
     }
 }
 

@@ -52,6 +52,14 @@ fn instance_dir(rows: str, instance: str) -> Option<str> {
     .None
 }
 
+fn profile_dir(p: Profile) -> str {
+    std.path.parent(std.path.parent(p.socket[7..p.socket.len()]) ?? "/") ?? "/"
+}
+
+fn is_protected(p: Profile) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(std.path.join(profile_dir(p), "protected")) ?? false
+}
+
 fn guest(name: str) -> Vec<str> { ["limactl", "shell", "--workdir=/", "vial-$name", "--"] }
 
 fn resource_args(c: Config) -> Vec<str> {
@@ -105,6 +113,32 @@ fn starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     try { std.sys.Fs.exists(login_unit(name))? || std.sys.Fs.exists(login_agent(name))? } catch { std.sys.IoError { .. } => false }
 }
 
+fn dropin_text() -> str needs { std.sys.Env } {
+    let text = "[Unit]\nCollectMode=inactive-or-failed\n[Service]\nKillMode=mixed\nTimeoutStopSec=3min\n"
+    let home = std.sys.Env.var("LIMA_HOME") ?? ""
+    if !home.is_empty() && !home.contains("\n") {
+        let safe = home.replace("\\", "\\\\").replace("\"", "\\\"")
+        text.push("Environment=\"LIMA_HOME=$safe\"\n")
+    }
+    text
+}
+
+fn patch_launchd(name: str) -> Reply needs { std.sys.Process, std.sys.Env } {
+    let plist = login_agent(name)
+    // Lima asks for a background job, and macOS slows down the network of those. Before 2.3.1, a logout also gave the machine only 5 seconds.
+    let standard = run(["plutil", "-replace", "ProcessType", "-string", "Standard", plist.clone()], false)
+    if standard.code != 0 { return standard }
+    let timeout = run(["plutil", "-replace", "ExitTimeOut", "-integer", "60", plist.clone()], false)
+    if timeout.code != 0 { return timeout }
+    let home = std.sys.Env.var("LIMA_HOME") ?? ""
+    if home.is_empty() || home.contains("\n") { return timeout }
+    if run(["plutil", "-extract", "EnvironmentVariables", "xml1", "-o", "/dev/null", plist.clone()], false).code != 0 {
+        let made = run(["plutil", "-insert", "EnvironmentVariables", "-xml", "<dict/>", plist.clone()], false)
+        if made.code != 0 { return made }
+    }
+    run(["plutil", "-replace", "EnvironmentVariables.LIMA_HOME", "-string", home, plist], false)
+}
+
 fn autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let extra = "${login_unit(name)}.d"
     let linux = run(["uname", "-s"], false).out == "Linux"
@@ -112,7 +146,7 @@ fn autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env,
         // A logout stops every process of Lima's unit at once. For QEMU, that is a pulled plug. This leaves the shutdown to Lima. CollectMode lets systemd forget the unit of a deleted machine.
         if on && linux {
             std.sys.Fs.make_dir_all(extra)?
-            std.sys.Fs.write("$extra/vial.conf", std.bytes.of_str("[Unit]\nCollectMode=inactive-or-failed\n[Service]\nKillMode=mixed\nTimeoutStopSec=3min\n"))?
+            std.sys.Fs.write("$extra/vial.conf", std.bytes.of_str(dropin_text()))?
         }
         let r = run(["limactl", "autostart", if on { "enable" } else { "disable" }, "vial-$name"], false)
         if !on || r.code != 0 { std.sys.Fs.remove_tree(extra)?; return r }
@@ -120,10 +154,7 @@ fn autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env,
     } catch {
         std.sys.IoError { path, .. } => return Reply { code: 1, err: "Could not change $path" },
     }
-    // Lima asks for a background job, and macOS slows down the network of those. Before 2.3.1, a logout also gave the machine only 5 seconds.
-    let standard = run(["plutil", "-replace", "ProcessType", "-string", "Standard", login_agent(name)], false)
-    if standard.code != 0 { return standard }
-    run(["plutil", "-replace", "ExitTimeOut", "-integer", "60", login_agent(name)], false)
+    patch_launchd(name)
 }
 
 // Kills a machine that the login service runs or still starts. Lima leaves the service alone, and that would start a new and empty machine.

@@ -84,7 +84,7 @@ case "$1" in
 				if [ "$*" = "shell --workdir=/ vial-web -- sudo cat /etc/rancher/k3s/k3s.yaml" ]; then echo 'kind: Config'; exit; fi
 				test "$6 $7" = "sh -c"
 				case "$8" in
-					*write-kubeconfig-name*) test "$(cat)" = vial-web; echo on > "$stub/cluster" ;;
+					*write-kubeconfig-name*) test "$(cat)" = vial-web; if [ -e "$stub/break-download" ]; then exit 22; fi; echo on > "$stub/cluster" ;;
 					*'disable --quiet --now k3s'*) cat >/dev/null; echo off > "$stub/cluster" ;;
 					*tune2fs*) cat >/dev/null; echo held > "$stub/held" ;;
 					*daemon.json*) cat >/dev/null; echo limited >> "$stub/limits" ;;
@@ -147,20 +147,32 @@ cp "$stub/systemctl" "$stub/launchctl"
 cat > "$stub/plutil" <<'AGENT'
 #!/bin/sh
 set -eu
-test "$1 $5" = "-replace $HOME/Library/LaunchAgents/io.lima-vm.autostart.vial-web.plist"
+plist="$HOME/Library/LaunchAgents/io.lima-vm.autostart.vial-web.plist"
+if [ "$1" = -extract ]; then
+	test "$2 $6" = "EnvironmentVariables $plist"
+	test -e "$stub/has-env"
+	exit 0
+fi
+if [ "$1" = -insert ]; then
+	test "$2 $3 $4 $5" = "EnvironmentVariables -xml <dict/> $plist"
+	touch "$stub/has-env"
+	echo "insert $2" >> "$stub/agent"
+	exit 0
+fi
+test "$1 $5" = "-replace $plist"
 echo "$2 $4" >> "$stub/agent"
 AGENT
 cat > "$stub/kubectl" <<'KUBECTL'
 #!/bin/sh
 set -eu
 if [ "$*" = "version --client" ]; then test ! -e "$stub/no-kubectl"; exit; fi
-test "$1 $2" = "--kubeconfig $stub/data dir/web/kubeconfig.yaml"
-grep -q 'kind: Config' "$2"
-shift 2
+test "${KUBECONFIG:-}" = "$stub/data dir/web/kubeconfig.yaml"
+grep -q 'kind: Config' "$KUBECONFIG"
 case "$*" in
 	*/readyz) ;;
 	'get pods -A') echo pods ;;
 	'apply -f -') cat ;;
+	'my-plugin arg1') echo plugin-ok ;;
 	*) exit 1 ;;
 esac
 KUBECTL
@@ -236,12 +248,20 @@ rm "$stub/no-kubectl"
 touch "$stub/break-guest"
 reject kubernetes web
 rm "$stub/break-guest"
+touch "$stub/break-download"
+if ./vial kubernetes web > "$stub/dl-err" 2>&1; then exit 1; fi
+grep 'Could not download and verify k3s' "$stub/dl-err" >/dev/null
+if grep 'journalctl' "$stub/dl-err"; then exit 1; fi
+rm "$stub/break-download"
 access="$stub/data dir/web/kubeconfig.yaml"
 test ! -e "$access"
+rm -f "$stub/recorder"
 ./vial kubernetes web | grep "KUBECONFIG=$access" >/dev/null
+if [ -e "$agent" ]; then cmp "$agent" "$stub/recorder"; fi
 test "$(cat "$stub/cluster") $(stat -c %a "$access" 2>/dev/null || stat -f %Lp "$access")" = 'on 600'
 ./vial status web | grep "kubeconfig  *$access" >/dev/null
 test "$(./vial kubectl --profile web get pods -A)" = pods
+test "$(./vial kubectl --profile web my-plugin arg1)" = plugin-ok
 test "$(echo pod | ./vial kubectl --profile web apply -f -)" = pod
 ./vial kubernetes web --off
 test "$(cat "$stub/cluster")" = off
@@ -281,16 +301,30 @@ reject start web --disk 10
 ./vial start web --memory 6
 reject _panel autostart web
 reject autostart web --on
-./vial autostart web
+./vial autostart web | grep 'vial restart web' >/dev/null
 ./vial status web | grep 'starts  *at login' >/dev/null
 if [ "$(uname -s)" = Linux ]; then
 	grep KillMode=mixed "$unit.d/vial.conf" >/dev/null
+	LIMA_HOME="$stub/custom lima" ./vial autostart web >/dev/null
+	grep 'Environment="LIMA_HOME='"$stub"'/custom lima"' "$unit.d/vial.conf" >/dev/null
 else
 	test "$(tr '\n' ' ' < "$stub/agent")" = 'ProcessType Standard ExitTimeOut 60 '
+	: > "$stub/agent"
+	LIMA_HOME="$stub/custom lima" ./vial autostart web >/dev/null
+	grep 'insert EnvironmentVariables' "$stub/agent" >/dev/null
+	grep "EnvironmentVariables.LIMA_HOME $stub/custom lima" "$stub/agent" >/dev/null
 fi
+reject autostart web --off
+./vial stop web
 ./vial autostart web --off
 if ./vial status web | grep 'at login' || [ -e "$unit.d" ]; then exit 1; fi
-./vial autostart web
+./vial start web >/dev/null
+./vial autostart web >/dev/null
+touch "$stub/data dir/web/protected"
+reject delete web --force
+test -e "$unit"
+test ! -e "$stub/login-job"
+rm "$stub/data dir/web/protected"
 reject delete web
 test -f "$stub/state"
 reject _panel delete web --force
@@ -302,8 +336,13 @@ test ! -e "$stub/context-vial-web"
 test "$(./vial list --json)" = '[]'
 ./vial start web --cpu 2 --memory 3 --disk 20
 test "$(wc -l < "$stub/builds" | tr -d ' ')" = 2
+./vial autostart web >/dev/null
+./vial stop web
+./vial autostart web --off
+: > "$stub/login-job"
 echo 'unix:///mine.sock' > "$stub/context-vial-web"
 ./vial delete web --force
+test "$(tr '\n' ' ' < "$stub/login-job")" = 'first second '
 test -e "$stub/context-vial-web"
 rm -r "$stub/vialbase-1"
 touch "$stub/no-pin"

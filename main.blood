@@ -75,7 +75,7 @@ fn configure(options: [str]) -> Option<Config> {
         else if k == "--memory" && n >= 2 && n <= 1024 { c.memory = n }
         else if k == "--disk" && n >= 10 && n <= 65536 { c.disk = n }
         else if k == "--mount" && v == "none" { c.mounts = .Some([]) }
-        else if k == "--mount" && v.starts_with("/") && v != "/" && !v.contains(":") && !v.contains(",") && !v.contains("\n") {
+        else if k == "--mount" && v.starts_with("/") && v != "/" && !v.contains(":") && !v.contains(",") && !v.contains("|") && !v.contains("\n") {
             let paths = c.mounts.clone() ?? []
             paths.push(v.clone())
             c.mounts = .Some(paths)
@@ -162,10 +162,11 @@ fn remove(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio,
     if args.len != 1 || args[0] != "--force" {
         return error("This removes ${p.name} with its images, containers and volumes. Run vial delete ${p.name} --force to confirm.")
     }
-    if p.autostart {
-        let _ = autostart(p.name, false)
-        kill_login_job(p.name)
+    if is_protected(p) {
+        return error("${p.name} is protected. Run limactl unprotect vial-${p.name} first.")
     }
+    if p.autostart { let _ = autostart(p.name, false) }
+    kill_login_job(p.name)
     let r = destroy(p.name)
     if r.code == 0 { forget_context(p) }
     finish(r)
@@ -180,25 +181,34 @@ fn switched(op: str, args: [str]) -> Option<bool> needs { std.sys.Stdio } {
 
 fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let .Some(on) = switched("autostart", args) else { return 1 }
+    if !on && p.state != "Stopped" {
+        return error("Run vial stop ${p.name} before turning autostart off.")
+    }
     let r = autostart(p.name, on)
     if r.code != 0 { return finish(r) }
-    say(if on { "${p.name} starts each time you log in. To stop that, run vial autostart ${p.name} --off." } else { "${p.name} no longer starts when you log in." })
+    if !on { say("${p.name} no longer starts when you log in."); return 0 }
+    if p.state == "Running" {
+        say("${p.name} starts each time you log in. Run vial restart ${p.name} so the login service manages this session. To stop that, run vial autostart ${p.name} --off.")
+    } else {
+        say("${p.name} starts each time you log in. To stop that, run vial autostart ${p.name} --off.")
+    }
     0
 }
 
-fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Clock } {
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
     if op == "history" { return history(p.name, args) }
     if op == "kubectl" && p.kubeconfig.is_empty() { return error("Run vial kubernetes ${p.name} first.") }
     let argv: Vec<str> = match op {
         "ssh" => guest(p.name),
-        "kubectl" => ["kubectl", "--kubeconfig", p.kubeconfig.clone()],
+        "kubectl" => ["kubectl"],
         _ => ["docker", "--host", p.socket.clone()],
     }
     for i in 0..args.len {
         if i == 0 && args[i] == "--" { continue }
         argv.push(args[i].clone())
     }
+    if op == "kubectl" { return finish(run_env(argv, true, "KUBECONFIG", p.kubeconfig)) }
     finish(run(argv, true))
 }
 

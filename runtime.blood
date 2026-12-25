@@ -37,8 +37,18 @@ struct Reply {
     err: str = ""
 }
 
-fn run(move argv: Vec<str>, live: bool) -> Reply needs { std.sys.Process } {
+fn with_env(key: str, value: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() {
+        if k != key { entries.push("$k=$v") }
+    }
+    entries.push("$key=$value")
+    entries
+}
+
+fn run_cmd(move argv: Vec<str>, live: bool, move env: Option<Vec<str>>) -> Reply needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
+    cmd.env = env
     try {
         if live {
             // Interactive SSH and docker -i both need the caller's stdin.
@@ -60,6 +70,14 @@ fn run(move argv: Vec<str>, live: bool) -> Reply needs { std.sys.Process } {
     } catch {
         std.sys.IoError { .. } => Reply { code: 1, err: "Could not run ${cmd.program}. Check PATH and try vial doctor." },
     }
+}
+
+fn run(move argv: Vec<str>, live: bool) -> Reply needs { std.sys.Process } {
+    run_cmd(argv, live, .None)
+}
+
+fn run_env(move argv: Vec<str>, live: bool, key: str, value: str) -> Reply needs { std.sys.Process, std.sys.Env } {
+    run_cmd(argv, live, .Some(with_env(key, value)))
 }
 
 fn feed(move argv: Vec<str>, input: [u8]) -> Reply needs { std.sys.Process } {
@@ -95,7 +113,7 @@ fn shown_name(name: str) -> str {
     let a = name.split("_")
     if a.len() != 6 || a[0] != "k8s" { return name.clone() }
     if a[1] == "POD" || a[3] == "kube-system" { return "" }
-    "${a[2]}/${a[1]}"
+    if a[3] == "default" { "${a[2]}/${a[1]}" } else { "${a[3]}/${a[2]}/${a[1]}" }
 }
 
 // After a restart, a pod has new containers next to its old ones. Docker lists the newest first.

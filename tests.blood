@@ -64,7 +64,7 @@ test "the base installs Docker from a pinned signing key" {
 }
 
 test "invalid creation flags never become Lima arguments" {
-    for bad in ["--cpu 0", "--cpu 129", "--memory 1", "--memory 1025", "--disk 9", "--disk -2", "--mount /", "--mount ~/dev", "--mount /x,/y", "--mount /x:w", "--mount", "--foo bar"] {
+    for bad in ["--cpu 0", "--cpu 129", "--memory 1", "--memory 1025", "--disk 9", "--disk -2", "--mount /", "--mount ~/dev", "--mount /x,/y", "--mount /x:w", "--mount /x|y", "--mount", "--foo bar"] {
         let options = bad.split(" ")
         assert configure(options.view_of()) is .None
     }
@@ -83,8 +83,9 @@ test "Docker rows preserve stopped services and port bindings" {
 }
 
 test "containers of Kubernetes show their pod, and its own parts stay hidden" {
-    let rows = parse_containers("a1|k8s_web_shop-7d9f-x2_default_0a-1b_1|running|\na2|k8s_POD_shop-7d9f-x2_default_0a-1b_1|running|\na3|k8s_coredns_coredns-6b_kube-system_2c_1|running|\na4|k8s_tools|running|\na5|k8s_web_shop-7d9f-x2_default_0a-1b_0|exited|")
-    assert ["${r.name} ${r.state}" for r in rows] == ["shop-7d9f-x2/web running", "k8s_tools running"]
+    let rows = parse_containers("a1|k8s_web_shop-7d9f-x2_default_0a-1b_1|running|\na2|k8s_POD_shop-7d9f-x2_default_0a-1b_1|running|\na3|k8s_coredns_coredns-6b_kube-system_2c_1|running|\na4|k8s_tools|running|\na5|k8s_web_shop-7d9f-x2_default_0a-1b_0|exited|\na6|k8s_db_db-0_default_3d_1|running|\na7|k8s_db_db-0_staging_4e_1|running|\na8|k8s_db_db-0_staging_4e_0|exited|")
+    assert ["${r.name} ${r.state}" for r in rows] == ["shop-7d9f-x2/web running", "k8s_tools running", "db-0/db running", "staging/db-0/db running"]
+    assert retire_script().contains("label=io.kubernetes.pod.uid") && !retire_script().contains("name=^k8s_")
 }
 
 test "the kubeconfig sits next to the machine's disk" {
