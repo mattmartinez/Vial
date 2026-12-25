@@ -202,7 +202,8 @@ test "exec frames round-trip with line header and empty payload" {
         let _ = try write_frame(a, FRAME_STDIN_EOF, [])
         let _ = try std.sys.Net.shutdown_write(a)
 
-        let line = try { read_line(b, 4096)? } catch { std.sys.IoError { .. } => .None }
+        let line = read_line_timeout(b, 4096, 1_000_000_000)
+        assert token_eq("abc", "abc") && !token_eq("abc", "abd") && !token_eq("abc", "ab")
         let decoded = try { std.json.decode<ExecRequest>(line ?? "")? } catch { std.json.Bad { .. } => ExecRequest {} }
         assert decoded.argv == ["uname", "-a"] && decoded.cwd == "/"
 

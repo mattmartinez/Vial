@@ -17,6 +17,13 @@ struct NativeConfig {
     memory: u64
     disk: u64
     mounts: Vec<str> = []
+    token: str = ""
+}
+
+@derive(std.Json, Copy)
+struct ProcMeta {
+    pid: u32
+    start: u64
 }
 
 fn use_native() -> bool needs { std.sys.Env } {
@@ -35,6 +42,12 @@ fn native_cache_dir() -> str needs { std.sys.Env } {
     std.path.join(std.sys.cache_dir() ?? "/tmp", "vial/images")
 }
 
+fn cid_lock_dir() -> str needs { std.sys.Env } {
+    let runtime = std.sys.Env.var("XDG_RUNTIME_DIR") ?? ""
+    if !runtime.is_empty() { return std.path.join(runtime, "vial-cids") }
+    std.path.join(std.sys.cache_dir() ?? "/tmp", "vial-cids")
+}
+
 fn native_dir(name: str) -> str needs { std.sys.Env } {
     std.path.join(native_root(), name)
 }
@@ -51,9 +64,43 @@ fn remove_file_quiet(path: str) needs { std.sys.Fs } {
     let _ = (try std.sys.Fs.remove(path)).is_ok()
 }
 
+fn ensure_private_dir(path: str) -> bool needs { std.sys.Fs } {
+    if std.sys.Fs.exists(path) ?? false { return true }
+    if (try std.path.parent(path)).ok() is .Some(parent) {
+        if (try std.sys.Fs.make_dir_all(parent)).is_err() { return false }
+    }
+    (try std.sys.Fs.create_dir_mode(path, 0o700)).is_ok() || (std.sys.Fs.exists(path) ?? false)
+}
+
+fn write_private_file(path: str, move bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    (try std.sys.Fs.write(path, bytes)).is_ok()
+}
+
+fn generate_token() -> str needs { std.sys.Random } {
+    let raw = match try std.sys.Random.bytes(32) {
+        .Ok(b) => b,
+        .Err(_) => return "",
+    }
+    let hex = std.bytes.Bytes.new()
+    for b in raw { hex.push_hex(b.to_u64(), 2, .Lower) }
+    hex.into_str_lossy()
+}
+
 fn host_arch() -> str needs { std.sys.Process } {
     let raw = run(["uname", "-m"], false).out
     if raw == "arm64" { "aarch64" } else if raw.is_empty() { "x86_64" } else { raw }
+}
+
+fn find_aarch64_firmware() -> Option<str> needs { std.sys.Fs } {
+    for path in [
+        "/usr/share/edk2/aarch64/QEMU_EFI.fd",
+        "/usr/share/AAVMF/AAVMF_CODE.fd",
+        "/usr/share/qemu-efi-aarch64/QEMU_EFI.fd",
+        "/usr/share/edk2/arm64/QEMU_EFI.fd",
+    ] {
+        if std.sys.Fs.exists(path) ?? false { return .Some(path.clone()) }
+    }
+    .None
 }
 
 fn cloud_image_info(arch: str) -> Option<(str, str, str)> {
@@ -69,22 +116,56 @@ fn read_native_config(dir: str) -> Option<NativeConfig> needs { std.sys.Fs } {
 }
 
 fn write_native_config(dir: str, cfg: NativeConfig) -> bool needs { std.sys.Fs } {
-    let path = std.path.join(dir, "config.json")
-    (try std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(cfg)}\n").view_of())).is_ok()
+    write_private_file(std.path.join(dir, "config.json"), std.bytes.of_str("${std.json.encode(cfg)}\n"))
 }
 
-fn is_native_running(dir: str) -> bool needs { std.sys.Fs } {
+fn proc_start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } {
+    if pid == 0 { return .None }
+    let stat = std.sys.Fs.read_text("/proc/$pid/stat") ?? ""
+    let close: u64 = 0
+    for i in 0..stat.len() {
+        if stat.byte(i) == 41 { close = i }
+    }
+    if close == 0 || close + 2 >= stat.len() { return .None }
+    let rest = stat[close + 2..stat.len()].clone()
+    let cols: Vec<str> = [w.clone() for w in rest.split(" ") if !w.is_empty()]
+    if cols.len() <= 19 { return .None }
+    (try std.num.parse_u64(cols[19])).ok()
+}
+
+fn write_proc_meta(dir: str, file: str, pid: u32) needs { std.sys.Fs } {
+    let .Some(start) = proc_start_ticks(pid) else { return }
+    let meta = ProcMeta { pid: pid, start: start }
+    let _ = write_private_file(std.path.join(dir, file), std.bytes.of_str("${std.json.encode(meta)}\n"))
+}
+
+fn live_proc_pid(dir: str, file: str) -> Option<u32> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, file)) ?? ""
+    if text.is_empty() { return .None }
+    let .Some(meta) = (try std.json.decode<ProcMeta>(text)).ok() else { return .None }
+    if proc_start_ticks(meta.pid) == .Some(meta.start) { .Some(meta.pid) } else { .None }
+}
+
+fn kill_proc_hard(pid: u32) needs { std.sys.Process } {
+    let _ = run(["kill", "-KILL", "$pid"], false)
+}
+
+fn is_daemon_locked(dir: str) -> bool needs { std.sys.Fs } {
     let lock_path = std.path.join(dir, "daemon.lock")
     if !(std.sys.Fs.exists(lock_path) ?? false) { return false }
-    let fd = match try std.sys.Fs.open(lock_path, .ReadWriteCreate) {
+    let fd = match try std.sys.Fs.open(lock_path, .ReadWrite) {
         .Ok(f) => f,
         .Err(_) => return false,
     }
     defer std.sys.close_quiet(move fd)
-    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+    match try std.sys.Fs.lock(fd, .SharedNonBlocking) {
         .Ok(_) => false,
         .Err(e) => e.kind is .WouldBlock,
     }
+}
+
+fn is_native_running(dir: str) -> bool needs { std.sys.Fs } {
+    is_daemon_locked(dir) || live_proc_pid(dir, "qemu.meta").is_some()
 }
 
 fn has_cid(used: [u32], cid: u32) -> bool {
@@ -107,6 +188,26 @@ fn allocate_cid(root: str) -> u32 needs { std.sys.Fs } {
         if read_native_config(std.path.join(root, entry.name)) is .Some(cfg) { used.push(cfg.cid) }
     }
     next_cid(used.view_of())
+}
+
+fn acquire_host_cid(preferred: u32) -> Option<(std.os.Fd, u32)> needs { std.sys.Env, std.sys.Fs } {
+    let dir = cid_lock_dir()
+    if !ensure_private_dir(dir) { return .None }
+    let first: u32 = if preferred >= 10 { preferred } else { 10 }
+    for step in 0..2000 {
+        let cand: u32 = if step == 0 { first } else { 10 + step.to_u32() - 1 }
+        if step > 0 && cand == first { continue }
+        let path = std.path.join(dir, "cid-$cand.lock")
+        let fd = match try std.sys.Fs.open(path, .ReadWriteCreate) {
+            .Ok(f) => f,
+            .Err(_) => continue,
+        }
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() {
+            return .Some((fd, cand))
+        }
+        std.sys.close_quiet(move fd)
+    }
+    .None
 }
 
 fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
@@ -168,10 +269,26 @@ fn ensure_cloud_image(arch: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.s
     Reply { code: 0, out: path }
 }
 
+fn native_mounts_service() -> str {
+    r#"[Unit]
+Description=Vial host mounts
+After=local-fs.target
+Before=docker.service vial-agent.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/bin/vial-agent mount
+
+[Install]
+WantedBy=multi-user.target
+"#
+}
+
 fn native_agent_service() -> str {
     r#"[Unit]
 Description=Vial guest agent
-After=network.target local-fs.target
+After=network.target local-fs.target vial-mounts.service
 StartLimitIntervalSec=0
 
 [Service]
@@ -179,6 +296,7 @@ ExecStartPre=-/usr/local/bin/vial-sync-agent
 ExecStart=/usr/local/bin/vial-agent serve
 Restart=always
 RestartSec=1
+LimitNOFILE=1048576
 RuntimeDirectory=vial
 StateDirectory=vial
 OOMScoreAdjust=-900
@@ -211,6 +329,7 @@ mkdir -p /mnt/cidata /var/lib/vial
 mount -o ro LABEL=cidata /mnt/cidata
 install -m 755 /mnt/cidata/vial-agent /usr/local/bin/vial-agent
 install -m 755 /mnt/cidata/vial-sync-agent /usr/local/bin/vial-sync-agent
+install -m 644 /mnt/cidata/vial-mounts.service /etc/systemd/system/vial-mounts.service
 install -m 644 /mnt/cidata/vial-agent.service /etc/systemd/system/vial-agent.service
 umount /mnt/cidata
 case $(findmnt -n -o OPTIONS /) in *resuid=65535*) ;; *)
@@ -239,7 +358,7 @@ echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://download.do
 apt-get update
 apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl daemon-reload
-systemctl enable docker.service vial-agent.service
+systemctl enable vial-mounts.service docker.service vial-agent.service
 systemctl stop docker.socket docker.service containerd.service
 rm -f /var/lib/docker/engine-id /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
 truncate -s 0 /etc/machine-id
@@ -255,7 +374,7 @@ systemctl poweroff
 fn profile_user_data() -> str {
     r#"#!/bin/bash
 set -eu
-systemctl start vial-agent.service docker.service || true
+systemctl start vial-mounts.service vial-agent.service docker.service || true
 "#
 }
 
@@ -265,6 +384,7 @@ struct SeedIso {
     hostname: str
     user_data: str
     mounts: Vec<str> = []
+    token: str = ""
 }
 
 fn mount_manifest(mounts: [str]) -> str {
@@ -280,30 +400,52 @@ fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { st
     let files: Vec<vm.IsoFile> = [
         vm.IsoFile { name: "meta-data", mode: 0o100644, data: std.bytes.of_str(meta) },
         vm.IsoFile { name: "user-data", mode: 0o100644, data: std.bytes.of_str(seed.user_data) },
+        vm.IsoFile { name: "vial-mounts.service", mode: 0o100644, data: std.bytes.of_str(native_mounts_service()) },
         vm.IsoFile { name: "vial-agent.service", mode: 0o100644, data: std.bytes.of_str(native_agent_service()) },
         vm.IsoFile { name: "vial-sync-agent", mode: 0o100755, data: std.bytes.of_str(sync_agent_script()) },
         vm.IsoFile { name: "vial-mounts", mode: 0o100644, data: std.bytes.of_str(mount_manifest(seed.mounts.view_of())) },
+        vm.IsoFile { name: "vial-token", mode: 0o100600, data: std.bytes.of_str(if seed.token.is_empty() { "" } else { "${seed.token}\n" }) },
     ]
     if !agent_bytes.is_empty() {
         files.push(vm.IsoFile { name: "vial-agent", mode: 0o100755, data: agent_bytes })
     }
     let iso = vm.build_iso("cidata", files.view_of())
-    (try std.sys.Fs.write_atomic(seed.path, iso.view_of())).is_ok()
+    write_private_file(seed.path, move iso)
 }
 
-fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool) -> Vec<str> {
+fn write_profile_seed(dir: str, name: str, cfg: NativeConfig, move agent_bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let seed = SeedIso {
+        path: std.path.join(dir, "cidata.iso")
+        instance_id: "vial-$name-${cfg.cid}"
+        hostname: "vial-$name"
+        user_data: profile_user_data()
+        mounts: cfg.mounts.clone()
+        token: cfg.token.clone()
+    }
+    write_cidata_iso(seed, move agent_bytes)
+}
+
+priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {
     let argv: Vec<str> = [
         "qemu-system-${cfg.arch}",
-        "-machine", if cfg.arch == "aarch64" { "virt,accel=kvm" } else { "q35,accel=kvm" },
+        "-machine", if cfg.arch == "aarch64" { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm" },
         "-cpu", "host",
         "-smp", "${cfg.cpu}",
         "-m", "${cfg.memory}G",
+    ]
+    if firmware is .Some(fw) {
+        argv.push("-bios")
+        argv.push(fw.clone())
+    }
+    for base in [
         "-drive", "file=$dir/disk.img,if=virtio,format=raw,discard=unmap",
         "-drive", "file=$dir/cidata.iso,media=cdrom,readonly=on",
         "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0",
         "-device", "virtio-rng-pci",
-    ]
+    ] {
+        argv.push(base.clone())
+    }
     if with_vsock {
         argv.push("-device")
         argv.push("vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}")
@@ -319,9 +461,9 @@ fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool) -> Vec<str> {
         "-display", "none",
         "-monitor", "none",
         "-serial", "file:$dir/serial.log",
-        "-no-reboot",
     ] {
         argv.push(extra.clone())
     }
+    if no_reboot { argv.push("-no-reboot") }
     argv
 }

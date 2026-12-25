@@ -1,6 +1,7 @@
 namespace vial
 
 fn native_unit_name(name: str) -> str { "vial-native-$name.service" }
+fn transient_unit_name(name: str) -> str { "vial-run-$name.service" }
 
 fn native_login_unit(name: str) -> str needs { std.sys.Env } {
     std.path.join(std.sys.config_dir() ?? "/", "systemd/user/${native_unit_name(name)}")
@@ -11,18 +12,22 @@ fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
     std.sys.Fs.exists(native_login_unit(name)) ?? false
 }
 
-fn systemd_escape(value: str) -> str {
-    value.replace("\\", "\\\\").replace("\"", "\\\"")
+fn systemd_escape_env(value: str) -> str {
+    value.replace("\\", "\\\\").replace("\"", "\\\"").replace("%", "%%")
 }
 
-fn native_unit_text(name: str, self_bin: str, native_home: str) -> str {
-    let bin = systemd_escape(self_bin)
+fn systemd_escape_exec(value: str) -> str {
+    systemd_escape_env(value).replace("$", "$$$$")
+}
+
+fn native_unit_text(name: str, self_bin: str, resolved_root: str) -> str {
+    let bin = systemd_escape_exec(self_bin)
     let text = "[Unit]\nDescription=Vial virtual machine ($name)\nAfter=default.target\nCollectMode=inactive-or-failed\n\n"
     text.push("[Service]\nType=simple\nExecStart=\"$bin\" _daemon $name\nEnvironment=\"VIAL_ENGINE=native\"\n")
-    if !native_home.is_empty() && !native_home.contains("\n") {
-        text.push("Environment=\"VIAL_NATIVE_HOME=${systemd_escape(native_home)}\"\n")
+    if !resolved_root.is_empty() && !resolved_root.contains("\n") {
+        text.push("Environment=\"VIAL_NATIVE_HOME=${systemd_escape_env(resolved_root)}\"\n")
     }
-    text.push("KillMode=process\nTimeoutStopSec=45s\nRestart=on-failure\nRestartSec=3\n\n")
+    text.push("KillMode=process\nTimeoutStopSec=75s\nRestart=on-failure\nRestartSec=3\n\n")
     text.push("[Install]\nWantedBy=default.target\n")
     text
 }
@@ -40,10 +45,10 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
     }
     let dir = std.path.parent(path) ?? "/"
     let self_bin = std.sys.Process.self_path() ?? "vial"
-    let home = std.sys.Env.var("VIAL_NATIVE_HOME") ?? ""
+    let root = native_root()
     try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(native_unit_text(name, self_bin, home)).view_of())?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(native_unit_text(name, self_bin, root)).view_of())?
     } catch {
         std.sys.IoError { path: p, .. } => return Reply { code: 1, err: "Could not write $p" },
     }
@@ -56,10 +61,11 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
 
 fn native_kill_login_job(name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     if !(std.os.target() is .Linux) { return }
-    let unit = native_unit_name(name)
-    let _ = run(["systemctl", "--user", "disable", unit.clone()], false)
-    let _ = run(["systemctl", "--user", "stop", "--no-block", unit.clone()], false)
-    let _ = run(["systemctl", "--user", "kill", "--signal=KILL", unit], false)
+    for unit in [native_unit_name(name), transient_unit_name(name)] {
+        let _ = run(["systemctl", "--user", "disable", unit.clone()], false)
+        let _ = run(["systemctl", "--user", "stop", "--no-block", unit.clone()], false)
+        let _ = run(["systemctl", "--user", "kill", "--signal=KILL", unit.clone()], false)
+    }
     let path = native_login_unit(name)
     if std.sys.Fs.exists(path) ?? false {
         remove_file_quiet(path)

@@ -3,6 +3,10 @@ namespace agent
 const CIDATA_MOUNT: str = "/mnt/cidata"
 const HOSTS_FILE: str = "/etc/hosts"
 const HOST_ALIAS: str = "10.0.2.2 host.docker.internal"
+const RESOLVED_DIR: str = "/etc/systemd/resolved.conf.d"
+const RESOLVED_CONF: str = "/etc/systemd/resolved.conf.d/vial.conf"
+const RESOLVED_BODY: str = "[Resolve]\nDNSStubListenerExtra=172.17.0.1\n"
+const TOKEN_FILE: str = "/run/vial/token"
 
 fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
     let cmd = std.sys.argv_command(argv)
@@ -12,11 +16,6 @@ fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
         .Err(_) => false,
     }
 }
-
-const RESOLVED_DIR: str = "/etc/systemd/resolved.conf.d"
-const RESOLVED_CONF: str = "/etc/systemd/resolved.conf.d/vial.conf"
-const RESOLVED_BODY: str = "[Resolve]\nDNSStubListenerExtra=172.17.0.1\n"
-const DOCKER_DAEMON_JSON: str = "/etc/docker/daemon.json"
 
 fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
     let text = read(HOSTS_FILE)
@@ -31,18 +30,6 @@ fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
             if (try std.sys.Fs.write_atomic(RESOLVED_CONF, std.bytes.of_str(RESOLVED_BODY).view_of())).is_ok() {
                 let _ = run_quiet(["systemctl", "restart", "systemd-resolved"])
             }
-        }
-    }
-    let daemon = read(DOCKER_DAEMON_JSON)
-    if !daemon.is_empty() && !daemon.contains("\"dns\"") && daemon.contains("\"log-driver\"") {
-        let updated = r#"{
-  "dns": ["172.17.0.1"],
-  "log-driver": "json-file",
-  "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
-}
-"#
-        if (try std.sys.Fs.write_atomic(DOCKER_DAEMON_JSON, std.bytes.of_str(updated).view_of())).is_ok() {
-            let _ = run_quiet(["systemctl", "reload-or-restart", "docker"])
         }
     }
 }
@@ -64,23 +51,47 @@ fn already_mounted(target: str) -> bool needs { std.sys.Process } {
     run_quiet(["mountpoint", "-q", target.clone()])
 }
 
-fn mount_9p(tag: str, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if already_mounted(target) { return }
+fn mount_9p(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if already_mounted(target) { return true }
     if (try std.sys.Fs.make_dir_all(target)).is_err() {
         log("cannot create mount point $target")
-        return
+        return false
     }
     let ok = run_quiet(["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", tag.clone(), target.clone()])
     if !ok { log("cannot mount $tag at $target") }
+    ok
 }
 
-fn setup_guest_runtime() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+fn save_agent_token(raw: str) needs { std.sys.Fs } {
+    let tok = raw.trim()
+    if tok.is_empty() { return }
+    let _ = (try std.sys.Fs.make_dir_all("/run/vial")).is_ok()
+    // std.sys.Fs.write creates new files with 0600 permissions.
+    let _ = (try std.sys.Fs.write(TOKEN_FILE, std.bytes.of_str("$tok\n"))).is_ok()
+}
+
+fn read_agent_token() -> str needs { std.sys.Fs, std.sys.Env } {
+    let from_file = read(TOKEN_FILE).trim()
+    if !from_file.is_empty() { return from_file }
+    (std.sys.Env.var("VIAL_AGENT_TOKEN") ?? "").trim()
+}
+
+fn setup_guest_runtime() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     ensure_host_alias()
-    if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return }
+    let all_ok = true
+    if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return true }
     let mounted_here = !already_mounted(CIDATA_MOUNT) && run_quiet(["mount", "-o", "ro", "LABEL=cidata", CIDATA_MOUNT])
     if mounted_here || already_mounted(CIDATA_MOUNT) {
+        save_agent_token(read("$CIDATA_MOUNT/vial-token"))
         let specs = parse_mount_specs(read("$CIDATA_MOUNT/vial-mounts"))
-        for (tag, target) in specs { mount_9p(tag, target) }
+        for (tag, target) in specs {
+            if !mount_9p(tag, target) { all_ok = false }
+        }
         if mounted_here { let _ = run_quiet(["umount", CIDATA_MOUNT]) }
     }
+    all_ok
+}
+
+fn mount_cmd() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if setup_guest_runtime() { 0 } else { 1 }
 }

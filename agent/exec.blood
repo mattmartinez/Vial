@@ -1,63 +1,112 @@
 namespace agent
 
-const EXEC_POLL_NS: u64 = 5_000_000
 const EXEC_CHUNK: u64 = 16_384
+const EXEC_STDIN_LIMIT: u64 = 262_144
+const EXEC_OUT_LIMIT: u64 = 262_144
+const EXEC_REQ_TIMEOUT_NS: u64 = 2_000_000_000
 
 fn send_error_frame(fd: std.os.Fd, msg: str) needs { std.sys.Net } {
     let _ = vm.write_frame_nb(fd, vm.FRAME_ERR, std.bytes.of_str(msg).view_of())
 }
 
-fn pump_stdin(fd: std.os.Fd, mut in_buf: std.bytes.Bytes, mut child: std.sys.IoChild, mut open: bool) -> bool needs { std.sys.Net, std.sys.Process } {
-    if !open { return true }
-    match try std.sys.Net.recv_upto(fd, mut in_buf, EXEC_CHUNK) {
-        .Ok(0) => { child.close_stdin(); open = false; return true },
-        .Ok(_) => (),
-        .Err(e) => if !(e.kind is .WouldBlock) { child.close_stdin(); open = false; return true },
+struct ExecIo {
+    in_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    stdin_q: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_q: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_armed: bool = false
+    stdin_open: bool = true
+    stdin_eof: bool = false
+    out_open: bool = true
+    err_open: bool = true
+    client_gone: bool = false
+    progress: bool = false
+}
+
+fn drain_stdin_queue(mut io: ExecIo, mut child: std.sys.IoChild) needs { std.sys.Process } {
+    while io.stdin_open && !io.stdin_q.is_empty() {
+        match try child.write_some(io.stdin_q.view_of()) {
+            .Ok(n) if n > 0 => {
+                io.stdin_q.consume(n)
+                io.progress = true
+            },
+            .Ok(_) => break,
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                io.stdin_q.clear()
+                io.stdin_open = false
+                child.close_stdin()
+                break
+            },
+        }
+    }
+    if io.stdin_open && io.stdin_eof && io.stdin_q.is_empty() {
+        child.close_stdin()
+        io.stdin_open = false
+        io.progress = true
+    }
+}
+
+fn pump_exec_sock(fd: std.os.Fd, mut io: ExecIo, mut child: std.sys.IoChild) needs { std.sys.Net, std.sys.Process } {
+    if io.stdin_q.len() < EXEC_STDIN_LIMIT {
+        match try std.sys.Net.recv_upto(fd, mut io.in_buf, EXEC_CHUNK) {
+            .Ok(0) => { io.client_gone = true; return },
+            .Ok(_) => io.progress = true,
+            .Err(e) => if !(e.kind is .WouldBlock) { io.client_gone = true; return },
+        }
     }
     loop {
-        match vm.pop_frame(mut in_buf) {
-            .NeedMore => return true,
-            .Invalid => return false,
+        match vm.pop_frame(mut io.in_buf) {
+            .NeedMore => break,
+            .Invalid => { io.client_gone = true; return },
             .Ready { frame } => {
-                if frame.tag == vm.FRAME_STDIN && !frame.data.is_empty() {
-                    let wrote = try { child.write_all(frame.data.view_of())?; true } catch { std.sys.IoError { .. } => false }
-                    if !wrote { open = false }
+                io.progress = true
+                if frame.tag == vm.FRAME_STDIN && io.stdin_open && !frame.data.is_empty() {
+                    io.stdin_q.push_bytes(frame.data.view_of())
                 } else if frame.tag == vm.FRAME_STDIN_EOF {
-                    child.close_stdin()
-                    open = false
+                    io.stdin_eof = true
                 }
             },
         }
     }
+    drain_stdin_queue(mut io, mut child)
 }
 
-fn flush_child_stream(fd: std.os.Fd, mut buf: std.bytes.Bytes, tag: u8) -> bool needs { std.sys.Net } {
+fn flush_exec_out(fd: std.os.Fd, mut io: ExecIo) -> bool needs { std.sys.Net } {
+    let before = io.out_q.len()
+    if !vm.flush_nonblocking(fd, mut io.out_q) { return false }
+    if io.out_q.len() < before { io.progress = true }
+    true
+}
+
+fn queue_child_stream(fd: std.os.Fd, mut buf: std.bytes.Bytes, tag: u8, mut io: ExecIo) -> bool needs { std.sys.Net } {
     if buf.is_empty() { return true }
-    let ok = vm.write_frame_nb(fd, tag, buf.view_of())
+    vm.push_frames_chunked(mut io.out_q, tag, buf.view_of())
     buf.clear()
-    ok
+    flush_exec_out(fd, mut io)
 }
 
-@derive(Copy)
-priv struct ChildStreams {
-    out_open: bool = true
-    err_open: bool = true
-}
-
-priv fn drain_child_out(fd: std.os.Fd, mut child: std.sys.IoChild, mut st: ChildStreams, wait_ns: u64) -> bool needs { std.sys.Net } {
+fn drain_child_out(fd: std.os.Fd, mut child: std.sys.IoChild, mut io: ExecIo, wait_ns: u64) -> bool needs { std.sys.Net } {
+    if !flush_exec_out(fd, mut io) { return false }
+    if io.out_q.len() >= EXEC_OUT_LIMIT { return true }
     let buf = std.bytes.Bytes.new()
-    if st.out_open {
+    if io.out_open {
         match try child.read_stdout_within(mut buf, wait_ns) {
-            .Ok(0) => st.out_open = false,
-            .Ok(_) => if !flush_child_stream(fd, mut buf, vm.FRAME_STDOUT) { return false },
-            .Err(e) => if !(e.kind is .TimedOut) { st.out_open = false },
+            .Ok(0) => io.out_open = false,
+            .Ok(_) => {
+                io.progress = true
+                if !queue_child_stream(fd, mut buf, vm.FRAME_STDOUT, mut io) { return false }
+            },
+            .Err(e) => if !(e.kind is .TimedOut) { io.out_open = false },
         }
     }
-    if st.err_open {
+    if io.err_open && io.out_q.len() < EXEC_OUT_LIMIT {
         match try child.read_stderr_within(mut buf, 0) {
-            .Ok(0) => st.err_open = false,
-            .Ok(_) => if !flush_child_stream(fd, mut buf, vm.FRAME_STDERR) { return false },
-            .Err(e) => if !(e.kind is .TimedOut) { st.err_open = false },
+            .Ok(0) => io.err_open = false,
+            .Ok(_) => {
+                io.progress = true
+                if !queue_child_stream(fd, mut buf, vm.FRAME_STDERR, mut io) { return false }
+            },
+            .Err(e) => if !(e.kind is .TimedOut) { io.err_open = false },
         }
     }
     true
@@ -71,35 +120,92 @@ fn exit_code(status: std.sys.Exit) -> u8 {
     }
 }
 
-fn run_exec_child(fd: std.os.Fd, move child: std.sys.IoChild) needs { std.sys.Net, std.sys.Process } {
-    let in_buf = std.bytes.Bytes.new()
-    let stdin_open = true
-    let streams = ChildStreams {}
-    let ok = try { std.sys.Net.set_nonblocking(fd, true)?; true } catch { std.sys.IoError { .. } => false }
-    if !ok { child.abort(); return }
-    let finished: Option<u8> = .None
-    while finished is .None {
-        if !pump_stdin(fd, mut in_buf, mut child, mut stdin_open) { child.abort(); return }
-        if !drain_child_out(fd, mut child, mut streams, EXEC_POLL_NS) { child.abort(); return }
-        let waited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
-        if waited is .Some(st) { finished = .Some(exit_code(st)) }
+fn sync_exec_interest(fd: std.os.Fd, mut poller: std.sys.Poller, mut io: ExecIo) needs { std.sys.Poll } {
+    let want = !io.out_q.is_empty()
+    if want == io.write_armed { return }
+    let interest = if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)).is_ok() {
+        io.write_armed = want
     }
-    while streams.out_open || streams.err_open {
-        if !drain_child_out(fd, mut child, mut streams, 1_000_000) { break }
+}
+
+fn exec_wait_step(fd: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild, mut io: ExecIo) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    sync_exec_interest(fd, mut poller, mut io)
+    let events: Vec<std.sys.PollEvent> = []
+    let can_read_out = (io.out_open || io.err_open) && io.out_q.len() < EXEC_OUT_LIMIT
+    let sock_wait: u64 = if can_read_out { 2_000_000 } else { 50_000_000 }
+    let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(sock_wait))).ok() ?? 0
+    if n > 0 {
+        if !flush_exec_out(fd, mut io) { return false }
+        pump_exec_sock(fd, mut io, mut child)
+        if io.client_gone { return false }
+    }
+    if can_read_out {
+        let out_wait: u64 = if io.progress { 0 } else { 2_000_000 }
+        if !drain_child_out(fd, mut child, mut io, out_wait) { return false }
+    } else if n > 0 && !io.progress {
+        std.sys.Clock.sleep(std.time.millis(2))
+    }
+    true
+}
+
+fn open_poller_or_abort(move child: std.sys.IoChild) -> Option<(std.sys.Poller, std.sys.IoChild)> needs { std.sys.Poll, std.sys.Process } {
+    match try std.sys.Poll.open() {
+        .Ok(p) => .Some((p, child)),
+        .Err(_) => { child.abort(); .None },
+    }
+}
+
+fn abort_exec_group(move child: std.sys.IoChild, pgid: u32, reaped: bool) needs { std.sys.Process } {
+    child.abort()
+    if reaped && pgid > 0 { let _ = run_quiet(["kill", "-KILL", "-$pgid"]) }
+}
+
+fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+    let .Some((poller, child)) = open_poller_or_abort(move spawned) else { return }
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { child.abort(); return }
+
+    let pgid = child.pid()
+    let io = ExecIo {}
+    let finished: Option<u8> = .None
+    while finished is .None || io.out_open || io.err_open {
+        io.progress = false
+        if !flush_exec_out(fd, mut io) { abort_exec_group(move child, pgid, finished.is_some()); return }
+        pump_exec_sock(fd, mut io, mut child)
+        if io.client_gone { abort_exec_group(move child, pgid, finished.is_some()); return }
+        if !drain_child_out(fd, mut child, mut io, 0) { abort_exec_group(move child, pgid, finished.is_some()); return }
+        if !io.progress && !exec_wait_step(fd, mut poller, mut child, mut io) {
+            abort_exec_group(move child, pgid, finished.is_some())
+            return
+        }
+        if finished is .None {
+            let waited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
+            if waited is .Some(st) { finished = .Some(exit_code(st)) }
+        }
     }
     let code = match try child.wait() {
         .Ok(st) => exit_code(st),
         .Err(_) => finished ?? 1,
     }
-    let _ = vm.write_frame_nb(fd, vm.FRAME_EXIT, [code])
+    vm.push_frame(mut io.out_q, vm.FRAME_EXIT, [code])
+    let _ = vm.flush_blocking(fd, mut io.out_q)
 }
 
-fn handle_exec(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, PtySys } {
+fn handle_exec(move fd: std.os.Fd, expected_token: str, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
     defer std.sys.close_quiet(move fd)
-    let line = try { vm.read_line(fd, 65_536)? } catch { std.sys.IoError { .. } => return }
-    let .Some(raw_req) = line else { return }
+    let .Some(raw_req) = vm.read_line_timeout(fd, 65_536, EXEC_REQ_TIMEOUT_NS) else { return }
     let req = try { std.json.decode<vm.ExecRequest>(raw_req)? } catch {
         std.json.Bad { .. } => { send_error_frame(fd, "invalid exec request"); return },
+    }
+    if expected_token.is_empty() || !vm.token_eq(req.token, expected_token) {
+        send_error_frame(fd, "unauthorized")
+        return
     }
     if req.tty {
         run_exec_pty(fd, req)
@@ -108,6 +214,8 @@ fn handle_exec(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Process, std.sys
     let argv: Vec<str> = if req.argv.is_empty() { ["/bin/bash", "-l"] } else { req.argv.clone() }
     let cmd = std.sys.argv_command(argv)
     if !req.cwd.is_empty() { cmd.cwd = req.cwd.clone() }
+    let env_copy: Vec<str> = [e.clone() for e in base_env]
+    if !env_copy.is_empty() { cmd.env = .Some(env_copy) }
     let child = try {
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
             stdin: .Pipe, stdout: .Capture, stderr: .Capture,

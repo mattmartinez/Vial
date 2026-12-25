@@ -87,7 +87,7 @@ fn configure(options: [str]) -> Option<Config> {
     .Some(c)
 }
 
-fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, VsockConnectSys } {
+fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     if use_native() {
         let result = native_boot(name)
         if result.code != 0 { return finish(result) }
@@ -129,7 +129,7 @@ fn describe(p: Profile) -> str {
     msg
 }
 
-fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.tasks.Tasks, VsockConnectSys } {
+fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, VsockConnectSys } {
     if json {
         let out: Vec<Profile> = if use_native() {
             [native_inspected(p) for p in rows]
@@ -143,7 +143,7 @@ fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sy
     }
 }
 
-fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, VsockConnectSys } {
+fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, VsockConnectSys } {
     let native = use_native()
     if op == "stop" || op == "restart" {
         if p.state != "Stopped" {
@@ -161,7 +161,7 @@ fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sy
     start(p.name)
 }
 
-fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, VsockConnectSys } {
     let native = use_native()
     if op == "status" {
         if std.sys.Stdio.is_tty(1) { say(banner()) }
@@ -177,7 +177,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     attach(p, op, args)
 }
 
-fn remove(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+fn remove(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll } {
     if args.len != 1 || args[0] != "--force" {
         return error("This removes ${p.name} with its images, containers and volumes. Run vial delete ${p.name} --force to confirm.")
     }
@@ -219,7 +219,7 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
     0
 }
 
-fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
+fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Tty, VsockConnectSys } {
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
     if op == "history" { return history(p.name, args) }
     if op == "ssh" && use_native() { return native_exec(p.name, args) }
@@ -237,7 +237,7 @@ fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.s
     finish(run(argv, true))
 }
 
-fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, VsockConnectSys } {
+fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     let .Some(cfg) = configure(args) else { return error(option_help()) }
     if p.state != "Stopped" { return error("Run vial stop ${p.name} before changing its resources.") }
     if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }
@@ -256,7 +256,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
     finish(run([beside("vial-panel"), std.sys.Process.self_path() ?? ""], true))
 }
 
-fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
     let op = args[0]
     if op == "_panel" { return panel_request(args) }
@@ -292,7 +292,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     dispatch(op, name, args.slice(i, args.len()), json)
 }
 
-fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
+fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     let native = use_native()
     let rows: Vec<Profile> = if native {
         native_profiles()

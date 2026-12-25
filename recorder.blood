@@ -79,7 +79,7 @@ fn install_recorder(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.F
     if r.code != 0 { let _ = error("Could not update the recorder in $name, so vial history may have no new readings. ${r.err}") }
 }
 
-fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, VsockConnectSys } {
+fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     let minutes = "10"
     let format = "${std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0}"
     let i: u64 = 0

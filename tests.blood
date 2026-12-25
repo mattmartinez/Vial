@@ -112,17 +112,26 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert next_cid([]) == 10
     assert next_cid([10, 11, 13]) == 12
     let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b", "/data"] }
-    let argv = qemu_argv("/tmp/v", cfg, true)
+    let argv = qemu_argv("/tmp/v", cfg, true, false, .None)
     assert argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
     assert argv.contains("file=/tmp/v/disk.img,if=virtio,format=raw,discard=unmap")
     assert argv.contains("local,id=vialfs0,path=/work/a b,security_model=none")
     assert argv.contains("virtio-9p-pci,fsdev=vialfs0,mount_tag=vial0")
     assert argv.contains("virtio-9p-pci,fsdev=vialfs1,mount_tag=vial1")
+    assert !argv.contains("-no-reboot")
     assert mount_manifest(cfg.mounts.view_of()) == "vial0\t/work/a b\nvial1\t/data\n"
-    assert !qemu_argv("/tmp/v", cfg, false).contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
-    let unit = native_unit_text("web", "/opt/my bin/vial", "/var/vial home")
-    assert unit.contains("ExecStart=\"/opt/my bin/vial\" _daemon web")
+    let base_argv = qemu_argv("/tmp/v", cfg, false, true, .None)
+    assert !base_argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
+    assert base_argv.contains("-no-reboot")
+    let arm_cfg = NativeConfig { name: "arm", cid: 10, arch: "aarch64", cpu: 2, memory: 2, disk: 10 }
+    let arm_argv = qemu_argv("/tmp/v", arm_cfg, true, false, .Some("/usr/share/edk2/aarch64/QEMU_EFI.fd"))
+    assert arm_argv.contains("virt,accel=kvm,gic-version=host")
+    assert arm_argv.contains("/usr/share/edk2/aarch64/QEMU_EFI.fd")
+    let unit = native_unit_text("web", "/opt/my$$bin%/vial", "/var/vial%home")
+    assert unit.contains("ExecStart=\"/opt/my$$$$bin%%/vial\" _daemon web")
     assert unit.contains("KillMode=process")
     assert unit.contains("CollectMode=inactive-or-failed")
-    assert unit.contains("Environment=\"VIAL_NATIVE_HOME=/var/vial home\"")
+    assert unit.contains("Environment=\"VIAL_NATIVE_HOME=/var/vial%%home\"")
+    assert native_agent_service().contains("LimitNOFILE=1048576")
+    assert native_mounts_service().contains("Before=docker.service")
 }

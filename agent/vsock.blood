@@ -1,9 +1,12 @@
 namespace agent
 
+const HOST_CID: u32 = 2
+
 shareable extern service VsockListenSys {
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn bind(fd: i32, addr: vm.SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "bind"
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+    fn getpeername(fd: i32, mut addr: vm.SockAddrVm, @ptr mut len: [u32]) -> i32 fails { std.os.Errno } = "getpeername"
 }
 
 fn vsock_listen(cid: u32, port: u32, backlog: i32, nonblock: bool) -> std.os.Fd needs { VsockListenSys, std.sys.Fs } fails { std.sys.IoError } {
@@ -23,4 +26,16 @@ fn vsock_listen(cid: u32, port: u32, backlog: i32, nonblock: bool) -> std.os.Fd 
         std.os.Errno { code } => fail std.sys.io_of(code, label),
     }
     fd
+}
+
+fn vsock_peer_allowed(fd: std.os.Fd) -> bool needs { VsockListenSys } {
+    if !(std.os.target() is .Linux) { return true }
+    let peer = vm.vm_addr(0, 0)
+    let len: [u32; 1] = [vm.SOCKADDR_VM_LEN]
+    let ok = try {
+        let _ = VsockListenSys.getpeername(fd.borrow().raw_fd(), mut peer, mut len)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if !ok { return false }
+    peer.family.to_i32() == vm.AF_VSOCK && peer.cid == HOST_CID
 }

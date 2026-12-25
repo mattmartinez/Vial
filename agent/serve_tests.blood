@@ -22,8 +22,8 @@ test "exec handler streams stdin, stdout, stderr, and exit code" {
         defer std.sys.close_quiet(move client)
         let raw_server = std.os.into_raw(move server)
         scope {
-            let worker = fork { handle_exec(std.os.from_raw(raw_server)) }
-            let req = vm.ExecRequest { argv: ["cat"], cwd: "/" }
+            let worker = fork { handle_exec(std.os.from_raw(raw_server), "test-tok", []) }
+            let req = vm.ExecRequest { token: "test-tok", argv: ["cat"], cwd: "/" }
             let _ = try std.sys.Net.send(client, std.bytes.of_str("${std.json.encode(req)}\n").view_of())
             let _ = try vm.write_frame(client, vm.FRAME_STDIN, std.bytes.of_str("from-host\n").view_of())
             let _ = try vm.write_frame(client, vm.FRAME_STDIN_EOF, [])
@@ -58,4 +58,8 @@ test "mount spec parser handles spaces and ignores invalid lines" {
     assert specs.len() == 2
     assert specs[0].0 == "vial0" && specs[0].1 == "/work/my repo"
     assert specs[1].0 == "vial2" && specs[1].1 == "/data"
+    assert strip_auth_prefix("abc123 ping", "abc123") == .Some("ping")
+    assert strip_auth_prefix("wrong ping", "abc123") is .None
+    assert strip_auth_prefix("ping", "") is .None
+    assert processor("") == (0, 0)
 }

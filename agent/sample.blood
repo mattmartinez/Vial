@@ -70,7 +70,9 @@ fn field(text: str, key: str) -> u64 {
 fn less(a: u64, b: u64) -> u64 { if a > b { a - b } else { 0 } }
 
 fn processor(stat: str) -> (u64, u64) {
-    let ticks = [number(word) for word in stat.lines()[0].split(" ") if !word.is_empty()]
+    let lines = stat.lines()
+    if lines.is_empty() { return (0, 0) }
+    let ticks = [number(word) for word in lines[0].split(" ") if !word.is_empty()]
     if ticks.len() < 9 { return (0, 0) }
     let busy = ticks[1] + ticks[2] + ticks[3] + ticks[6] + ticks[7] + ticks[8]
     (busy, busy + ticks[4] + ticks[5])

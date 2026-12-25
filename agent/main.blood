@@ -63,12 +63,13 @@ pub fn main() -> u8 {
         let args = std.os.args()
         let op = if args.is_empty() { "" } else { args[0].clone() }
         if op == "_pty-exec" && args.len() >= 3 { return pty_exec_helper(args[1..args.len()]) }
+        if op == "mount" { return mount_cmd() }
         if op == "install" { return install() }
         if op == "record" { return record() }
         if op == "serve" { return serve() }
         if op == "latest" { return latest() }
         if op == "history" && args.len() == 3 { return history(args[1..3]) }
-        std.sys.Stdio.eprintln("usage: vial-agent install | record | serve | latest | history MINUTES json|OFFSET")
+        std.sys.Stdio.eprintln("usage: vial-agent install | mount | record | serve | latest | history MINUTES json|OFFSET")
         2
     }
 }

@@ -8,6 +8,7 @@ const TIOCSCTTY: u64 = 0x540E
 const PTY_TOK_MASTER: u64 = 1
 const PTY_TOK_SOCK: u64 = 2
 const PTY_WAIT_NS: u64 = 25_000_000
+const PTY_Q_LIMIT: u64 = 131_072
 
 @repr(C)
 @derive(Copy)
@@ -26,6 +27,7 @@ shareable extern service PtySys {
     fn ioctl_u32(fd: i32, req: u64, @ptr mut out: [u32]) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl_ws(fd: i32, req: u64, ws: PtyWinsize) -> i32 fails { std.os.Errno } = "ioctl"
     fn ioctl_int(fd: i32, req: u64, arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
+    fn write_raw(fd: i32, buf: [u8]) -> i64 fails { std.os.Errno } = "write"
 }
 
 fn open_pty(cols: u16, rows: u16) -> (std.os.Fd, str) needs { PtySys, std.sys.Fs } fails { std.sys.IoError } {
@@ -54,19 +56,32 @@ fn set_pty_size(master: std.os.Fd, cols: u16, rows: u16) needs { PtySys } {
     let _ = (try PtySys.ioctl_ws(master.borrow().raw_fd(), TIOCSWINSZ, ws)).is_ok()
 }
 
-fn with_term_env() -> Vec<str> needs { std.sys.Env } {
+fn with_guest_env(want_term: bool) -> Vec<str> needs { std.sys.Env } {
     let entries: Vec<str> = []
     let has_term = false
+    let has_home = false
     for (k, v) in std.sys.Env.vars() {
         if k == "TERM" && !v.is_empty() { has_term = true }
+        if k == "HOME" && !v.is_empty() { has_home = true }
         entries.push("$k=$v")
     }
-    if !has_term { entries.push("TERM=xterm-256color") }
+    if want_term && !has_term { entries.push("TERM=xterm-256color") }
+    if !has_home { entries.push("HOME=/root") }
     entries
+}
+
+fn reset_oom_score() needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open("/proc/self/oom_score_adj", .WriteOnly) {
+        .Ok(f) => f,
+        .Err(_) => return,
+    }
+    defer std.sys.close_quiet(move fd)
+    let _ = (try std.sys.Fs.write_all(fd, std.bytes.of_str("0").view_of())).is_ok()
 }
 
 fn pty_exec_helper(args: [str]) -> u8 needs { PtySys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals } {
     if args.len < 2 { return 2 }
+    reset_oom_score()
     let slave_path = args[0]
     let cwd = args[1]
     let argv: Vec<str> = []
@@ -90,7 +105,7 @@ fn pty_exec_helper(args: [str]) -> u8 needs { PtySys, std.sys.Fs, std.sys.Proces
     let sigs = (try std.sys.Signals.open([.Int, .Quit])).ok()
     let cmd = std.sys.argv_command(argv)
     if !cwd.is_empty() { cmd.cwd = cwd.clone() }
-    cmd.env = .Some(with_term_env())
+    cmd.env = .Some(with_guest_env(true))
     let code: u8 = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
         stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
         own_group: false, reset_sigpipe: true
@@ -108,19 +123,38 @@ fn pty_exec_helper(args: [str]) -> u8 needs { PtySys, std.sys.Fs, std.sys.Proces
     code
 }
 
-fn pump_pty_sock(fd: std.os.Fd, master: std.os.Fd, mut in_buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, PtySys } {
-    match try std.sys.Net.recv_upto(fd, mut in_buf, EXEC_CHUNK) {
-        .Ok(0) => return false,
-        .Ok(_) => (),
-        .Err(e) => if !(e.kind is .WouldBlock) { return false },
+fn flush_pty_input(master: std.os.Fd, mut q: std.bytes.Bytes) needs { PtySys } {
+    let mfd = master.borrow().raw_fd()
+    while !q.is_empty() {
+        let res = try PtySys.write_raw(mfd, q.view_of())
+        match res {
+            .Ok(n) if n > 0 => q.consume(n.to_u64()),
+            .Ok(_) => break,
+            .Err(std.os.Errno { code }) => {
+                if code == std.os.EINTR { continue }
+                if code == std.os.EAGAIN { break }
+                q.clear()
+                break
+            },
+        }
+    }
+}
+
+fn pump_pty_sock(fd: std.os.Fd, master: std.os.Fd, mut in_buf: std.bytes.Bytes, mut pty_q: std.bytes.Bytes) -> bool needs { std.sys.Net, PtySys } {
+    if pty_q.len() < PTY_Q_LIMIT {
+        match try std.sys.Net.recv_upto(fd, mut in_buf, EXEC_CHUNK) {
+            .Ok(0) => return false,
+            .Ok(_) => (),
+            .Err(e) => if !(e.kind is .WouldBlock) { return false },
+        }
     }
     loop {
         match vm.pop_frame(mut in_buf) {
-            .NeedMore => return true,
+            .NeedMore => break,
             .Invalid => return false,
             .Ready { frame } => {
                 if frame.tag == vm.FRAME_STDIN && !frame.data.is_empty() {
-                    let _ = (try std.sys.Fs.write_all(master, frame.data.view_of())).is_ok()
+                    pty_q.push_bytes(frame.data.view_of())
                 } else if frame.tag == vm.FRAME_RESIZE {
                     if vm.decode_resize(frame.data.view_of()) is .Some((cols, rows)) {
                         set_pty_size(master, cols, rows)
@@ -129,30 +163,56 @@ fn pump_pty_sock(fd: std.os.Fd, master: std.os.Fd, mut in_buf: std.bytes.Bytes) 
             },
         }
     }
+    flush_pty_input(master, mut pty_q)
+    true
 }
 
 fn drain_pty_master(fd: std.os.Fd, master: std.os.Fd, mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Net } {
     out_buf.clear()
     match try std.sys.Fs.read_some(master, mut out_buf) {
         .Ok(0) => false,
-        .Ok(_) => vm.write_frame_nb(fd, vm.FRAME_STDOUT, out_buf.view_of()),
+        .Ok(_) => vm.write_frames_chunked(fd, vm.FRAME_STDOUT, out_buf.view_of()),
         .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+priv fn update_pty_watches(mut poller: std.sys.Poller, master: std.os.Fd, fd: std.os.Fd, pty_q: std.bytes.Bytes, mut master_w: bool, mut sock_r: bool) needs { std.sys.Poll } {
+    let want_w = !pty_q.is_empty()
+    if want_w != master_w {
+        let interest = if want_w { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if (try std.sys.Poll.modify(mut poller, master.borrow().raw_fd(), std.sys.Token { raw: PTY_TOK_MASTER }, interest)).is_ok() {
+            master_w = want_w
+        }
+    }
+    let want_r = pty_q.len() < PTY_Q_LIMIT
+    if want_r != sock_r {
+        let ok = if want_r {
+            (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: PTY_TOK_SOCK }, std.sys.Interest.of(.Readable))).is_ok()
+        } else {
+            (try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())).is_ok()
+        }
+        if ok { sock_r = want_r }
     }
 }
 
 fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild) -> Option<u8> needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let in_buf = std.bytes.Bytes.new()
+    let pty_q = std.bytes.Bytes.new()
     let out_buf = std.bytes.Bytes.new()
     let events: Vec<std.sys.PollEvent> = []
     let pty_open = true
+    let master_w = false
+    let sock_r = true
     let finished: Option<u8> = .None
     while finished is .None {
+        update_pty_watches(mut poller, master, fd, pty_q, mut master_w, mut sock_r)
         let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(PTY_WAIT_NS))).ok() ?? 0
         for i in 0..n {
-            let tok = events[i].token.raw
-            if tok == PTY_TOK_MASTER && pty_open {
-                if !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
-            } else if tok == PTY_TOK_SOCK && !pump_pty_sock(fd, master, mut in_buf) {
+            let ev = events[i]
+            if ev.token.raw == PTY_TOK_MASTER {
+                if ev.writable { flush_pty_input(master, mut pty_q) }
+                if (ev.readable || ev.hangup) && pty_open && !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
+            } else if ev.token.raw == PTY_TOK_SOCK && !pump_pty_sock(fd, master, mut in_buf, mut pty_q) {
                 return .None
             }
         }
@@ -183,10 +243,7 @@ fn run_exec_pty(fd: std.os.Fd, req: vm.ExecRequest) needs { PtySys, std.sys.Fs, 
         .Ok(c) => c,
         .Err(_) => { send_error_frame(fd, "cannot launch pseudo-terminal command"); return },
     }
-    let poller = match try std.sys.Poll.open() {
-        .Ok(p) => p,
-        .Err(_) => { child.abort(); return },
-    }
+    let .Some((poller, child)) = open_poller_or_abort(move child) else { return }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
 
     let setup = try {

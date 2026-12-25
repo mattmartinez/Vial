@@ -3,9 +3,17 @@ namespace vial
 const DAEMON_TOK_SIGNAL: u64 = 1
 const DAEMON_TOK_CONTROL: u64 = 2
 const DAEMON_TOK_DOCKER: u64 = 3
+const DAEMON_TOK_CTRL_BASE: u64 = 100
+const MAX_CTRL_PENDING: u64 = 16
+const DAEMON_TOK_FWD_BASE: u64 = 200
+const MAX_FWD_PENDING: u64 = 64
 const DAEMON_TOK_PORT_BASE: u64 = 1000
 const MAX_FORWARD_PORTS: u64 = 128
-const PORT_SYNC_NS: u64 = 1_000_000_000
+
+const DAEMON_TICK_NS: u64 = 200_000_000
+const CTRL_TIMEOUT_NS: u64 = 1_000_000_000
+const FWD_TIMEOUT_NS: u64 = 2_000_000_000
+const GRACEFUL_STOP_NS: u64 = 60_000_000_000
 
 @derive(Copy)
 struct ForwardSlot {
@@ -14,9 +22,26 @@ struct ForwardSlot {
     raw: i32 = -1
 }
 
+struct CtrlPending {
+    active: bool = false
+    raw: i32 = -1
+    deadline: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct FwdPending {
+    active: bool = false
+    client_raw: i32 = -1
+    guest_raw: i32 = -1
+    deadline: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
 struct DaemonState {
     relay: vm.Relay = vm.Relay.new()
     forwards: Vec<ForwardSlot> = []
+    ctrl_pending: Vec<CtrlPending> = []
+    fwd_pending: Vec<FwdPending> = []
 }
 
 fn daemon_log(msg: str) needs { std.sys.Stdio } {
@@ -39,7 +64,35 @@ fn close_forward(mut poller: std.sys.Poller, mut slot: ForwardSlot) needs { std.
     }
 }
 
+fn close_ctrl_pending(mut poller: std.sys.Poller, mut p: CtrlPending) needs { std.sys.Poll, std.sys.Fs } {
+    if !p.active { return }
+    p.active = false
+    let raw = p.raw
+    p.raw = -1
+    vm.deregister_and_close(mut poller, raw)
+    p.buf.clear()
+}
+
+fn close_fwd_pending(mut poller: std.sys.Poller, mut p: FwdPending) needs { std.sys.Poll, std.sys.Fs } {
+    if !p.active { return }
+    p.active = false
+    if p.guest_raw >= 0 {
+        let graw = p.guest_raw
+        p.guest_raw = -1
+        let _ = (try std.sys.Poll.deregister(mut poller, graw)).is_ok()
+        std.sys.close_quiet(std.os.from_raw(graw))
+    }
+    if p.client_raw >= 0 {
+        let craw = p.client_raw
+        p.client_raw = -1
+        std.sys.close_quiet(std.os.from_raw(craw))
+    }
+    p.buf.clear()
+}
+
 fn close_daemon_state(mut st: DaemonState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut st.ctrl_pending { close_ctrl_pending(mut poller, mut p) }
+    for f in mut st.fwd_pending { close_fwd_pending(mut poller, mut f) }
     for slot in mut st.forwards { close_forward(mut poller, mut slot) }
     if st.relay.active_count() > 0 { st.relay.close_all(mut poller) }
 }
@@ -51,7 +104,7 @@ fn has_forward(st: DaemonState, port: u16) -> bool {
     false
 }
 
-fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
     let idx: u64 = MAX_FORWARD_PORTS
     for i in 0..st.forwards.len() {
         if !st.forwards[i].active { idx = i; break }
@@ -65,7 +118,7 @@ fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 128 }
     let ln = match try std.sys.Net.listen(addr, opts) {
         .Ok(fd) => fd,
-        .Err(_) => return,
+        .Err(e) => { daemon_log("could not bind 127.0.0.1:$port (${std.sys.IoKind.message(e.kind)})"); return },
     }
     let ready = try {
         std.sys.Net.set_nonblocking(ln, true)?
@@ -76,37 +129,41 @@ fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs
     st.forwards[idx] = ForwardSlot { active: true, port: port, raw: std.os.into_raw(move ln) }
 }
 
-fn sync_guest_clock(cid: u32, guest_at: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Fs, VsockConnectSys } {
+fn reconcile_forwards(mut st: DaemonState, mut poller: std.sys.Poller, wanted: [u16]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let floor = min_host_port()
+    for slot in mut st.forwards {
+        let keep = for p in wanted { if p == slot.port { break true } } else { false }
+        if slot.active && !keep { close_forward(mut poller, mut slot) }
+    }
+    for port in wanted {
+        if port >= floor && !has_forward(st, port) { add_forward(mut st, mut poller, port) }
+    }
+}
+
+fn sync_guest_clock(cid: u32, token: str, guest_at: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
     if guest_at == 0 { return }
     let host_at = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
     let diff = if host_at > guest_at { host_at - guest_at } else { guest_at - host_at }
     if diff > 3 {
-        let _ = native_control_query(cid, "time $host_at")
+        let _ = native_control_query(cid, token, "time $host_at", 2_000_000_000)
     }
 }
 
-fn sync_forwards(mut st: DaemonState, mut poller: std.sys.Poller, cid: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
-    let .Some(raw_json) = native_control_query(cid, "status") else { return }
-    let status = match try std.json.decode<vm.AgentStatus>(raw_json.trim()) {
-        .Ok(s) => s,
-        .Err(_) => return,
-    }
-    sync_guest_clock(cid, status.at)
-    let wanted = status.ports
-    let floor = min_host_port()
-    for slot in mut st.forwards {
-        if slot.active && !wanted.contains(slot.port) {
-            close_forward(mut poller, mut slot)
+fn guest_poller_worker(cid: u32, token: str, stop_ch: std.sync.Channel<u8>, ports_ch: std.sync.Channel<Vec<u16>>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+    loop {
+        match std.sync.Channel.recv_timeout(stop_ch, 1_000_000_000) {
+            .Ok(_) => return,
+            .Err(.Closed) => return,
+            .Err(_) => (),
         }
-    }
-    for port in wanted {
-        if port >= floor && !has_forward(st, port) {
-            add_forward(mut st, mut poller, port)
-        }
+        let .Some(raw_json) = native_control_query(cid, token, "status", 2_000_000_000) else { continue }
+        let .Some(status) = (try std.json.decode<vm.AgentStatus>(raw_json.trim())).ok() else { continue }
+        sync_guest_clock(cid, token, status.at)
+        let _ = std.sync.Channel.try_send(ports_ch, status.ports)
     }
 }
 
-fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, cid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, cid: u32, token: str) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
     loop {
         let client = match try std.sys.Net.accept_nonblocking(ln) {
             .Ok(fd) => fd,
@@ -116,14 +173,20 @@ fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: st
             .Ok(fd) => fd,
             .Err(_) => { std.sys.close_quiet(move client); continue },
         }
+        if (try std.sys.Net.send(guest_fd, std.bytes.of_str("$token\n").view_of())).is_err() {
+            std.sys.close_quiet(move client)
+            std.sys.close_quiet(move guest_fd)
+            continue
+        }
         let _ = (try st.relay.add(mut poller, move client, move guest_fd)).is_ok()
     }
 }
 
-fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: u64, cid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: u64, cid: u32, token: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
     if idx >= st.forwards.len() || !st.forwards[idx].active { return }
     let port = st.forwards[idx].port
     let raw_ln = st.forwards[idx].raw
+    let req_line = "$token $port\n"
     loop {
         let ln = std.os.from_raw(raw_ln)
         let accepted = try std.sys.Net.accept_nonblocking(ln)
@@ -136,28 +199,160 @@ fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: 
             .Ok(fd) => fd,
             .Err(_) => { std.sys.close_quiet(move client); continue },
         }
-        let ready = try {
-            std.sys.Net.send(guest_fd, std.bytes.of_str("$port\n").view_of())?
-            let reply = vm.read_line(guest_fd, 64)?
-            match reply { .Some(text) => text == "ok", .None => false }
+        let sent = try {
+            std.sys.Net.send(guest_fd, std.bytes.of_str(req_line).view_of())?
+            std.sys.Net.set_nonblocking(guest_fd, true)?
+            true
         } catch { std.sys.IoError { .. } => false }
-        if !ready {
+        if !sent {
             std.sys.close_quiet(move client)
             std.sys.close_quiet(move guest_fd)
             continue
         }
-        let _ = (try st.relay.add(mut poller, move client, move guest_fd)).is_ok()
+        let slot: u64 = MAX_FWD_PENDING
+        for i in 0..st.fwd_pending.len() {
+            if !st.fwd_pending[i].active { slot = i; break }
+        }
+        if slot == MAX_FWD_PENDING {
+            if st.fwd_pending.len() >= MAX_FWD_PENDING {
+                std.sys.close_quiet(move client)
+                std.sys.close_quiet(move guest_fd)
+                continue
+            }
+            slot = st.fwd_pending.len()
+            st.fwd_pending.push(FwdPending {})
+        }
+        let graw = std.os.into_raw(move guest_fd)
+        if (try std.sys.Poll.register(mut poller, graw, std.sys.Token { raw: DAEMON_TOK_FWD_BASE + slot }, std.sys.Interest.of(.Readable))).is_err() {
+            std.sys.close_quiet(move client)
+            std.sys.close_quiet(std.os.from_raw(graw))
+            continue
+        }
+        st.fwd_pending[slot] = FwdPending {
+            active: true, client_raw: std.os.into_raw(move client), guest_raw: graw,
+            deadline: now + FWD_TIMEOUT_NS, buf: std.bytes.Bytes.new()
+        }
     }
 }
 
-fn stop_qemu(dir: str, move child: std.sys.IoChild) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Process } {
+fn find_nl(buf: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == 10 { return .Some(i) }
+    }
+    .None
+}
+
+fn step_fwd_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if slot >= st.fwd_pending.len() || !st.fwd_pending[slot].active { return }
+    let graw = st.fwd_pending[slot].guest_raw
+    let gfd = std.os.from_raw(graw)
+    let room = if st.fwd_pending[slot].buf.len() < 64 { 64 - st.fwd_pending[slot].buf.len() } else { 0 }
+    let r = try std.sys.Net.recv_upto(gfd, mut st.fwd_pending[slot].buf, room)
+    let _ = std.os.into_raw(move gfd)
+    let eof = match r {
+        .Ok(0) => true,
+        .Ok(_) => false,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    let nl = find_nl(st.fwd_pending[slot].buf)
+    if nl is .None {
+        if eof || st.fwd_pending[slot].buf.len() >= 64 { close_fwd_pending(mut poller, mut st.fwd_pending[slot]) }
+        return
+    }
+    let idx = nl ?? 0
+    let reply = (try st.fwd_pending[slot].buf.to_str_range(0, idx)).ok() ?? ""
+    let tail: Vec<u8> = []
+    if idx + 1 < st.fwd_pending[slot].buf.len() {
+        for b in st.fwd_pending[slot].buf.view_range(idx + 1, st.fwd_pending[slot].buf.len()) { tail.push(b) }
+    }
+    let craw = st.fwd_pending[slot].client_raw
+    st.fwd_pending[slot].active = false
+    st.fwd_pending[slot].client_raw = -1
+    st.fwd_pending[slot].guest_raw = -1
+    st.fwd_pending[slot].buf.clear()
+    let _ = (try std.sys.Poll.deregister(mut poller, graw)).is_ok()
+    let client = std.os.from_raw(craw)
+    let guest = std.os.from_raw(graw)
+    if reply.trim() != "ok" {
+        std.sys.close_quiet(move client)
+        std.sys.close_quiet(move guest)
+        return
+    }
+    if !tail.is_empty() && (try std.sys.Net.send(client, tail.view_of())).is_err() {
+        std.sys.close_quiet(move client)
+        std.sys.close_quiet(move guest)
+        return
+    }
+    let _ = (try st.relay.add(mut poller, move client, move guest)).is_ok()
+}
+
+fn accept_ctrl_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    loop {
+        let client = match try std.sys.Net.accept_nonblocking(ln) {
+            .Ok(fd) => fd,
+            .Err(_) => break,
+        }
+        let slot: u64 = MAX_CTRL_PENDING
+        for i in 0..st.ctrl_pending.len() {
+            if !st.ctrl_pending[i].active { slot = i; break }
+        }
+        if slot == MAX_CTRL_PENDING {
+            if st.ctrl_pending.len() >= MAX_CTRL_PENDING { std.sys.close_quiet(move client); continue }
+            slot = st.ctrl_pending.len()
+            st.ctrl_pending.push(CtrlPending {})
+        }
+        let raw = std.os.into_raw(move client)
+        if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: DAEMON_TOK_CTRL_BASE + slot }, std.sys.Interest.of(.Readable))).is_err() {
+            std.sys.close_quiet(std.os.from_raw(raw))
+            continue
+        }
+        st.ctrl_pending[slot] = CtrlPending {
+            active: true, raw: raw, deadline: now + CTRL_TIMEOUT_NS, buf: std.bytes.Bytes.new()
+        }
+    }
+}
+
+fn step_ctrl_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if slot >= st.ctrl_pending.len() || !st.ctrl_pending[slot].active { return .None }
+    let raw = st.ctrl_pending[slot].raw
+    let fd = std.os.from_raw(raw)
+    let room = if st.ctrl_pending[slot].buf.len() < 128 { 128 - st.ctrl_pending[slot].buf.len() } else { 0 }
+    let r = try std.sys.Net.recv_upto(fd, mut st.ctrl_pending[slot].buf, room)
+    let _ = std.os.into_raw(move fd)
+    let eof = match r {
+        .Ok(0) => true,
+        .Ok(_) => false,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    let nl = find_nl(st.ctrl_pending[slot].buf)
+    if nl is .None {
+        if eof || st.ctrl_pending[slot].buf.len() >= 128 { close_ctrl_pending(mut poller, mut st.ctrl_pending[slot]) }
+        return .None
+    }
+    let idx = nl ?? 0
+    let cmd = ((try st.ctrl_pending[slot].buf.to_str_range(0, idx)).ok() ?? "").trim()
+    st.ctrl_pending[slot].active = false
+    st.ctrl_pending[slot].raw = -1
+    st.ctrl_pending[slot].buf.clear()
+    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+    let client = std.os.from_raw(raw)
+    if cmd == "stop" {
+        let _ = (try std.sys.Net.send(client, std.bytes.of_str("stopping\n").view_of())).is_ok()
+        return .Some(client)
+    }
+    let _ = (try std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())).is_ok()
+    std.sys.close_quiet(move client)
+    .None
+}
+
+fn stop_qemu(dir: str, move child: std.sys.IoChild) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process } {
     if (try child.try_wait()).ok() is .Some(.Some(_)) {
         let _ = (try child.wait()).is_ok()
         return
     }
     let qmp = std.path.join(dir, "qmp.sock")
     let _ = qmp_powerdown(qmp)
-    if (try child.wait_within(30_000_000_000)).ok() is .Some(.Some(_)) {
+    if (try child.wait_within(GRACEFUL_STOP_NS)).ok() is .Some(.Some(_)) {
         let _ = (try child.wait()).is_ok()
         return
     }
@@ -167,25 +362,6 @@ fn stop_qemu(dir: str, move child: std.sys.IoChild) needs { std.sys.Unix, std.sy
         return
     }
     child.abort()
-}
-
-fn handle_daemon_control(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Fs } {
-    loop {
-        let client = match try std.sys.Net.accept_nonblocking(ln) {
-            .Ok(fd) => fd,
-            .Err(_) => return .None,
-        }
-        let cmd = match try {
-            std.sys.Net.set_nonblocking(client, false)?
-            vm.read_line(client, 128)?
-        } {
-            .Ok(.Some(text)) => text,
-            _ => "",
-        }
-        if cmd == "stop" { return .Some(client) }
-        let _ = (try std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())).is_ok()
-        std.sys.close_quiet(move client)
-    }
 }
 
 priv enum DaemonEvent {
@@ -198,10 +374,12 @@ priv fn dispatch_daemon_event(
     mut st: DaemonState,
     mut poller: std.sys.Poller,
     cid: u32,
+    token: str,
     watch: std.sys.SignalWatcher,
     ctrl_ln: std.os.Fd,
     docker_ln: std.os.Fd,
     ev: std.sys.PollEvent,
+    now: u64,
 ) -> DaemonEvent needs { std.sys.Fs, std.sys.Signals, std.sys.Net, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
     if st.relay.handle(mut poller, ev) { return .Continue }
     let tok = ev.token.raw
@@ -209,42 +387,48 @@ priv fn dispatch_daemon_event(
         return if std.sys.Signals.try_recv(watch)?.is_some() { .Stop } else { .Continue }
     }
     if tok == DAEMON_TOK_CONTROL {
-        return match handle_daemon_control(ctrl_ln) {
-            .Some(fd) => .StopReply { fd },
-            .None => .Continue,
-        }
-    }
-    if tok == DAEMON_TOK_DOCKER {
-        accept_docker_clients(mut st, mut poller, docker_ln, cid)
+        accept_ctrl_clients(mut st, mut poller, ctrl_ln, now)
+    } else if tok == DAEMON_TOK_DOCKER {
+        accept_docker_clients(mut st, mut poller, docker_ln, cid, token)
+    } else if tok >= DAEMON_TOK_CTRL_BASE && tok < DAEMON_TOK_CTRL_BASE + MAX_CTRL_PENDING {
+        if step_ctrl_pending(mut st, mut poller, tok - DAEMON_TOK_CTRL_BASE) is .Some(fd) { return .StopReply { fd } }
+    } else if tok >= DAEMON_TOK_FWD_BASE && tok < DAEMON_TOK_FWD_BASE + MAX_FWD_PENDING {
+        step_fwd_pending(mut st, mut poller, tok - DAEMON_TOK_FWD_BASE)
     } else if tok >= DAEMON_TOK_PORT_BASE && tok < DAEMON_TOK_PORT_BASE + MAX_FORWARD_PORTS {
-        accept_forward_clients(mut st, mut poller, tok - DAEMON_TOK_PORT_BASE, cid)
+        accept_forward_clients(mut st, mut poller, tok - DAEMON_TOK_PORT_BASE, cid, token, now)
     }
     .Continue
 }
 
+fn sweep_daemon_pending(mut st: DaemonState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut st.ctrl_pending { if p.active && now >= p.deadline { close_ctrl_pending(mut poller, mut p) } }
+    for f in mut st.fwd_pending { if f.active && now >= f.deadline { close_fwd_pending(mut poller, mut f) } }
+}
+
 fn daemon_loop(
     cid: u32,
+    token: str,
     watch: std.sys.SignalWatcher,
     mut poller: std.sys.Poller,
     ctrl_ln: std.os.Fd,
     docker_ln: std.os.Fd,
+    ports_ch: std.sync.Channel<Vec<u16>>,
     mut child: std.sys.IoChild,
-) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
+) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
     let st = DaemonState {}
     defer close_daemon_state(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []
-    let next_sync = std.sys.Clock.now() + PORT_SYNC_NS
     loop {
         if (try child.try_wait()).ok() is .Some(.Some(_)) { return .None }
-        let now = std.sys.Clock.now()
-        if now >= next_sync {
-            sync_forwards(mut st, mut poller, cid)
-            next_sync = now + PORT_SYNC_NS
+        while std.sync.Channel.try_recv(ports_ch) is .Ok(wanted) {
+            reconcile_forwards(mut st, mut poller, wanted.view_of())
         }
-        let wait_ns = if next_sync > now { next_sync - now } else { 0 }
-        let n = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        let now = std.sys.Clock.now()
+        sweep_daemon_pending(mut st, mut poller, now)
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(DAEMON_TICK_NS))?
+        let ev_now = std.sys.Clock.now()
         for i in 0..n {
-            match dispatch_daemon_event(mut st, mut poller, cid, watch, ctrl_ln, docker_ln, events[i])? {
+            match dispatch_daemon_event(mut st, mut poller, cid, token, watch, ctrl_ln, docker_ln, events[i], ev_now)? {
                 .Continue => (),
                 .Stop => return .None,
                 .StopReply { fd } => return .Some(fd),
@@ -253,25 +437,66 @@ fn daemon_loop(
     }
 }
 
+fn acquire_daemon_lock(lock_path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(lock_path, .ReadWriteCreate) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    for _ in 0..10 {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return .Some(fd) }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sys.close_quiet(move fd)
+    .None
+}
+
 fn cleanup_daemon_sockets(dir: str) needs { std.sys.Fs } {
     remove_file_quiet(std.path.join(dir, "sock/docker.sock"))
     remove_file_quiet(std.path.join(dir, "daemon.sock"))
     remove_file_quiet(std.path.join(dir, "qmp.sock"))
+    remove_file_quiet(std.path.join(dir, "qemu.meta"))
+    remove_file_quiet(std.path.join(dir, "daemon.meta"))
 }
 
-fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, VsockConnectSys } {
+fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     let dir = native_dir(name)
     let .Some(cfg) = read_native_config(dir) else {
         daemon_log("missing config in $dir")
         return 1
     }
+    if cfg.token.is_empty() {
+        cfg.token = generate_token()
+        if cfg.token.is_empty() { daemon_log("cannot generate agent token"); return 1 }
+        let _ = write_native_config(dir, cfg)
+    }
+    let fw: Option<str> = if cfg.arch == "aarch64" {
+        let found = find_aarch64_firmware()
+        if found is .None { daemon_log("missing ARM64 UEFI firmware (QEMU_EFI.fd)"); return 1 }
+        found
+    } else { .None }
+
+    if !ensure_private_dir(std.path.join(dir, "sock")) { daemon_log("cannot create sock dir"); return 1 }
+    let .Some(lock_fd) = acquire_daemon_lock(std.path.join(dir, "daemon.lock")) else {
+        daemon_log("already running")
+        return 1
+    }
+    defer std.sys.close_quiet(move lock_fd)
+
+    let .Some((cid_lock, active_cid)) = acquire_host_cid(cfg.cid) else {
+        daemon_log("no free vsock CID available")
+        return 1
+    }
+    defer std.sys.close_quiet(move cid_lock)
+    if active_cid != cfg.cid {
+        cfg.cid = active_cid
+        let _ = write_native_config(dir, cfg)
+    }
+
     try {
-        std.sys.Fs.make_dir_all(std.path.join(dir, "sock"))?
-        let lock_fd = std.sys.Fs.open(std.path.join(dir, "daemon.lock"), .ReadWriteCreate)?
-        defer std.sys.close_quiet(move lock_fd)
-        std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?
         cleanup_daemon_sockets(dir)
         defer cleanup_daemon_sockets(dir)
+        let my_pid = std.os.current_pid()
+        write_proc_meta(dir, "daemon.meta", my_pid)
 
         let watch = std.sys.Signals.open([.Term, .Int])?
         defer watch.close()?
@@ -292,24 +517,32 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         std.sys.Poll.register_fd(mut poller, docker_ln.borrow(), std.sys.Token { raw: DAEMON_TOK_DOCKER }, std.sys.Interest.of(.Readable))?
 
         let agent_bytes = read_local_agent() ?? []
-        let seed = SeedIso {
-            path: std.path.join(dir, "cidata.iso")
-            instance_id: "vial-$name-${cfg.cid}"
-            hostname: "vial-$name"
-            user_data: profile_user_data()
-            mounts: cfg.mounts.clone()
-        }
-        let _ = write_cidata_iso(seed, move agent_bytes)
+        let _ = write_profile_seed(dir, name, cfg, move agent_bytes)
 
-        let qcmd = std.sys.argv_command(qemu_argv(dir, cfg, true))
+        let qcmd = std.sys.argv_command(qemu_argv(dir, cfg, true, false, fw))
         let qemu_log = std.path.join(dir, "qemu.log")
         let child = std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .File { path: qemu_log.clone(), append: false },
+            stdin: .Null, stdout: .File { path: qemu_log, append: false },
             stderr: .MergeStdout, own_group: true, reset_sigpipe: true
         })?
-        let stop_client: Option<std.os.Fd> = match try daemon_loop(cfg.cid, watch, mut poller, ctrl_ln, docker_ln, mut child) {
-            .Ok(client) => client,
-            .Err(_) => .None,
+        write_proc_meta(dir, "qemu.meta", child.pid())
+
+        let stop_ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
+        defer std.sync.Channel.release(move stop_ch)
+        let ports_ch: std.sync.Channel<Vec<u16>> = std.sync.Channel.new(4)
+        defer std.sync.Channel.release(move ports_ch)
+        let active_tok = cfg.token.clone()
+        let cid_copy = cfg.cid
+
+        let stop_client: Option<std.os.Fd> = scope {
+            let poller_task = fork { guest_poller_worker(cid_copy, active_tok, stop_ch, ports_ch) }
+            let res: Option<std.os.Fd> = match try daemon_loop(cid_copy, active_tok, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut child) {
+                .Ok(client) => client,
+                .Err(_) => .None,
+            }
+            std.sync.Channel.close(stop_ch)
+            std.tasks.Task.join_ok(move poller_task)
+            res
         }
         stop_qemu(dir, move child)
         match stop_client {

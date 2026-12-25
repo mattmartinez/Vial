@@ -2,7 +2,20 @@ namespace vial
 
 const TTY_TOK_STDIN: u64 = 1
 const TTY_TOK_SOCK: u64 = 2
+const TTY_TOK_SIGNAL: u64 = 3
 const TTY_POLL_NS: u64 = 100_000_000
+const PIPE_POLL_NS: u64 = 50_000_000
+const HOST_OUT_LIMIT: u64 = 65_536
+
+struct HostStream {
+    in_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    out_q: std.bytes.Bytes = std.bytes.Bytes.new()
+    sock_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    stdin_open: bool = true
+    stdin_polled: bool = false
+    stdin_armed: bool = false
+    write_armed: bool = false
+}
 
 fn current_winsize() -> (u16, u16) needs { std.sys.Tty } {
     let stdin_fd = std.os.from_raw(0)
@@ -28,8 +41,8 @@ fn leave_raw_stdin(mode: Option<std.sys.TtyMode>) needs { std.sys.Tty } {
     let _ = std.os.into_raw(move stdin_fd)
 }
 
-fn drain_tty_frames(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
-    match try std.sys.Net.recv_upto(fd, mut buf, 16_384) {
+fn drain_exec_frames(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
+    match try std.sys.Net.recv_upto(fd, mut buf, 32_768) {
         .Ok(0) => return .Some(1),
         .Ok(_) => (),
         .Err(e) => if !(e.kind is .WouldBlock) { return .Some(1) },
@@ -40,7 +53,7 @@ fn drain_tty_frames(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u8> needs
             .Invalid => return .Some(1),
             .Ready { frame } => {
                 if frame.tag == vm.FRAME_STDOUT && !frame.data.is_empty() {
-                    let _ = (try std.sys.Stdio.write_out(frame.data.view_of())).is_ok()
+                    if (try std.sys.Stdio.write_out(frame.data.view_of())).is_err() { return .Some(141) }
                 } else if frame.tag == vm.FRAME_STDERR && !frame.data.is_empty() {
                     let _ = (try std.sys.Stdio.write_err_bytes(frame.data.view_of())).is_ok()
                 } else if frame.tag == vm.FRAME_ERR {
@@ -54,58 +67,169 @@ fn drain_tty_frames(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u8> needs
     }
 }
 
-fn forward_tty_stdin(fd: std.os.Fd, mut in_buf: std.bytes.Bytes) -> bool needs { std.sys.Stdio, std.sys.Net } {
-    in_buf.clear()
-    match try std.sys.Stdio.read_in_max(mut in_buf, 4096) {
-        .Ok(k) if k > 0 => vm.write_frame_nb(fd, vm.FRAME_STDIN, in_buf.view_of()),
-        _ => vm.write_frame_nb(fd, vm.FRAME_STDIN_EOF, []),
+fn sync_host_poll(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream) needs { std.sys.Poll } {
+    let want_write = !st.out_q.is_empty()
+    if want_write != st.write_armed {
+        let interest = if want_write { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: TTY_TOK_SOCK }, interest)).is_ok() {
+            st.write_armed = want_write
+        }
+    }
+    if !st.stdin_polled { return }
+    let want_stdin = st.stdin_open && st.out_q.len() < HOST_OUT_LIMIT
+    if want_stdin == st.stdin_armed { return }
+    if want_stdin {
+        if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))).is_ok() {
+            st.stdin_armed = true
+        }
+    } else {
+        let _ = (try std.sys.Poll.deregister(mut poller, 0)).is_ok()
+        st.stdin_armed = false
     }
 }
 
-fn tty_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, cols: u16, rows: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
-    let in_buf = std.bytes.Bytes.new()
-    let sock_buf = std.bytes.Bytes.new()
+fn queue_stdin_chunk(fd: std.os.Fd, mut st: HostStream, max_bytes: u64) -> bool needs { std.sys.Stdio, std.sys.Net } {
+    st.in_buf.clear()
+    match try std.sys.Stdio.read_in_max(mut st.in_buf, max_bytes) {
+        .Ok(k) if k > 0 => vm.push_frame(mut st.out_q, vm.FRAME_STDIN, st.in_buf.view_of()),
+        _ => {
+            st.stdin_open = false
+            vm.push_frame(mut st.out_q, vm.FRAME_STDIN_EOF, [])
+        },
+    }
+    vm.flush_nonblocking(fd, mut st.out_q)
+}
+
+fn step_sock_event(fd: std.os.Fd, mut st: HostStream, ev: std.sys.PollEvent) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
+    if ev.writable && !vm.flush_nonblocking(fd, mut st.out_q) { return .Some(1) }
+    if ev.readable || ev.hangup || ev.error {
+        return drain_exec_frames(fd, mut st.sock_buf)
+    }
+    .None
+}
+
+fn dispatch_tty_event(fd: std.os.Fd, watch: std.sys.SignalWatcher, mut st: HostStream, ev: std.sys.PollEvent) -> Option<u8> needs { std.sys.Net, std.sys.Signals, std.sys.Stdio } {
+    let tok = ev.token.raw
+    if tok == TTY_TOK_SIGNAL {
+        if (try std.sys.Signals.try_recv(watch)).ok() is .Some(.Some(_)) { return .Some(143) }
+    } else if tok == TTY_TOK_STDIN && st.stdin_open {
+        if !queue_stdin_chunk(fd, mut st, 4096) { return .Some(1) }
+    } else if tok == TTY_TOK_SOCK {
+        return step_sock_event(fd, mut st, ev)
+    }
+    .None
+}
+
+fn sync_tty_resize(fd: std.os.Fd, mut st: HostStream, mut last_cols: u16, mut last_rows: u16) -> bool needs { std.sys.Net, std.sys.Tty } {
+    let (now_cols, now_rows) = current_winsize()
+    if now_cols == last_cols && now_rows == last_rows { return true }
+    last_cols = now_cols
+    last_rows = now_rows
+    let payload = vm.encode_resize(now_cols, now_rows)
+    vm.push_frame(mut st.out_q, vm.FRAME_RESIZE, payload.view_of())
+    vm.flush_nonblocking(fd, mut st.out_q)
+}
+
+fn tty_relay_loop(fd: std.os.Fd, watch: std.sys.SignalWatcher, mut poller: std.sys.Poller, cols: u16, rows: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+    let st = HostStream { stdin_open: true, stdin_polled: true, stdin_armed: true }
     let events: Vec<std.sys.PollEvent> = []
     let last_cols = cols
     let last_rows = rows
     loop {
+        sync_host_poll(fd, mut poller, mut st)
         let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(TTY_POLL_NS))).ok() ?? 0
         for i in 0..n {
-            let tok = events[i].token.raw
-            if tok == TTY_TOK_STDIN && !forward_tty_stdin(fd, mut in_buf) { return 1 }
-            if tok == TTY_TOK_SOCK {
-                if drain_tty_frames(fd, mut sock_buf) is .Some(code) { return code }
-            }
+            if dispatch_tty_event(fd, watch, mut st, events[i]) is .Some(code) { return code }
         }
-        let (now_cols, now_rows) = current_winsize()
-        if now_cols != last_cols || now_rows != last_rows {
-            last_cols = now_cols
-            last_rows = now_rows
-            let payload = vm.encode_resize(now_cols, now_rows)
-            if !vm.write_frame_nb(fd, vm.FRAME_RESIZE, payload.view_of()) { return 1 }
+        if !sync_tty_resize(fd, mut st, mut last_cols, mut last_rows) { return 1 }
+    }
+}
+
+fn send_exec_req(fd: std.os.Fd, req: vm.ExecRequest, err_msg: str) -> bool needs { std.sys.Net, std.sys.Stdio } {
+    if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())).is_err() {
+        let _ = error(err_msg)
+        return false
+    }
+    true
+}
+
+fn open_exec_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Net, std.sys.Poll } {
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return .None,
+    }
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TTY_TOK_SOCK }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { return .Some(poller) }
+    let _ = (try std.sys.Poll.close(mut poller)).is_ok()
+    .None
+}
+
+fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+    let (cols, rows) = current_winsize()
+    let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: true, cols: cols, rows: rows }
+    if !send_exec_req(fd, req, "Could not send interactive exec request.") { return 1 }
+    let watch = match try std.sys.Signals.open([.Term, .Hup]) {
+        .Ok(w) => w,
+        .Err(_) => return 1,
+    }
+    defer { let _ = (try watch.close()).is_ok() }
+
+    let saved = enter_raw_stdin()
+    defer leave_raw_stdin(saved)
+    let .Some(poller) = open_exec_poller(fd) else { return 1 }
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    let ready = try {
+        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))?
+        if std.sys.Signals.poll_fd(watch) is .Some(sfd) {
+            std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TTY_TOK_SIGNAL }, std.sys.Interest.of(.Readable))?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ready { return 1 }
+    tty_relay_loop(fd, watch, mut poller, cols, rows)
+}
+
+fn dispatch_pipe_event(fd: std.os.Fd, mut st: HostStream, ev: std.sys.PollEvent) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
+    let tok = ev.token.raw
+    if tok == TTY_TOK_STDIN && st.stdin_open {
+        if !queue_stdin_chunk(fd, mut st, 32_768) { return .Some(1) }
+    } else if tok == TTY_TOK_SOCK {
+        return step_sock_event(fd, mut st, ev)
+    }
+    .None
+}
+
+fn pipe_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let direct_stdin = st.stdin_open && !st.stdin_polled && st.out_q.len() < HOST_OUT_LIMIT
+        if direct_stdin && !queue_stdin_chunk(fd, mut st, 32_768) { return 1 }
+        sync_host_poll(fd, mut poller, mut st)
+        let wait_ns: u64 = if direct_stdin { 0 } else { PIPE_POLL_NS }
+        let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))).ok() ?? 0
+        for i in 0..n {
+            if dispatch_pipe_event(fd, mut st, events[i]) is .Some(code) { return code }
         }
     }
 }
 
-fn native_exec_tty(fd: std.os.Fd, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio, std.sys.Tty } {
-    let (cols, rows) = current_winsize()
-    let req = vm.ExecRequest { argv: argv.clone(), cwd: "/", tty: true, cols: cols, rows: rows }
-    if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())).is_err() {
-        return error("Could not send interactive exec request.")
-    }
-    let saved = enter_raw_stdin()
-    defer leave_raw_stdin(saved)
-    let poller = match try std.sys.Poll.open() {
-        .Ok(p) => p,
-        .Err(_) => return 1,
-    }
+fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+    let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: false }
+    if !send_exec_req(fd, req, "Could not send exec request.") { return 1 }
+    let .Some(poller) = open_exec_poller(fd) else { return 1 }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
-    let ready = try {
-        std.sys.Net.set_nonblocking(fd, true)?
-        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))?
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: TTY_TOK_SOCK }, std.sys.Interest.of(.Readable))?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !ready { return 1 }
-    tty_relay_loop(fd, mut poller, cols, rows)
+
+    let st = HostStream { stdin_open: !std.sys.Stdio.is_tty(0) }
+    if !st.stdin_open {
+        vm.push_frame(mut st.out_q, vm.FRAME_STDIN_EOF, [])
+        let _ = vm.flush_nonblocking(fd, mut st.out_q)
+    } else if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))).is_ok() {
+        st.stdin_polled = true
+        st.stdin_armed = true
+    }
+    pipe_relay_loop(fd, mut poller, mut st)
 }

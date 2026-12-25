@@ -1,6 +1,6 @@
 Package {
     name: "vm"
     version: "0.1.0"
-    caps: [.Fs, .Net]
-    test_caps: [.Fs, .Net, .Process, .Stdio]
+    caps: [.Fs, .Net, .Clock]
+    test_caps: [.Fs, .Net, .Clock, .Process, .Stdio]
 }

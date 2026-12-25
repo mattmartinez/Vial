@@ -2,7 +2,8 @@ namespace vm
 
 pub const RELAY_TOKEN_BASE: u64 = 1_000_000
 const BUF_CAP: u64 = 65_536
-const MAX_SLOTS: u64 = 65_535
+const MAX_SLOTS: u64 = 400
+const SLOT_MASK: u64 = 65_535
 
 const WATCH_NONE: u8 = 0
 const WATCH_READ: u8 = 1
@@ -214,7 +215,7 @@ pub fn Relay.handle(mut r: Relay, mut poller: std.sys.Poller, ev: std.sys.PollEv
     if ev.token.raw < RELAY_TOKEN_BASE { return false }
     let off = ev.token.raw - RELAY_TOKEN_BASE
     let is_b = (off & 1) == 1
-    let slot = (off >> 1) & MAX_SLOTS
+    let slot = (off >> 1) & SLOT_MASK
     let gen = off >> 17
     if slot >= r.slots.len() || !r.slots[slot].active || r.slots[slot].gen != gen { return true }
     if is_b {

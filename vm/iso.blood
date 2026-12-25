@@ -56,7 +56,7 @@ fn push_px(mut w: std.bytes.Writer, mode: u32, links: u32, ino: u32) {
 
 fn push_nm(mut w: std.bytes.Writer, name: str) {
     let raw = std.bytes.of_str(name)
-    let len = std.num.min(raw.len(), 200)
+    let len = std.num.min(raw.len(), 150)
     w.push_u8(78)
     w.push_u8(77)
     w.push_u8((5 + len).to_u8())

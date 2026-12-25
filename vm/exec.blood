@@ -10,9 +10,11 @@ pub const FRAME_EXIT: u8 = 3
 pub const FRAME_ERR: u8 = 4
 
 pub const MAX_FRAME: u64 = 1_048_576
+pub const CHUNK_SIZE: u64 = 65_536
 
 @derive(std.Json)
 pub struct ExecRequest {
+    pub token: str = ""
     pub argv: Vec<str> = []
     pub cwd: str = "/"
     pub tty: bool = false
@@ -46,6 +48,15 @@ pub struct Frame {
     pub data: Vec<u8>
 }
 
+pub fn token_eq(a: str, b: str) -> bool {
+    if a.len() != b.len() { return false }
+    let diff: u8 = 0
+    for i in 0..a.len() {
+        diff = diff | (a.byte(i) ^ b.byte(i))
+    }
+    diff == 0
+}
+
 pub fn write_frame(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
     if data.len > MAX_FRAME { fail std.sys.io_of(std.os.EINVAL, "frame") }
     let hdr = std.bytes.Writer.with_capacity(5)
@@ -62,6 +73,57 @@ pub fn write_frame_nb(fd: std.os.Fd, tag: u8, data: [u8]) -> bool needs { std.sy
         std.sys.Net.set_nonblocking(fd, true)?
         true
     } catch { std.sys.IoError { .. } => false }
+}
+
+pub fn write_frames_chunked(fd: std.os.Fd, tag: u8, data: [u8]) -> bool needs { std.sys.Net } {
+    if data.len == 0 { return true }
+    let off: u64 = 0
+    while off < data.len {
+        let end = std.num.min(off + CHUNK_SIZE, data.len)
+        if !write_frame_nb(fd, tag, data[off..end]) { return false }
+        off = end
+    }
+    true
+}
+
+pub fn push_frame(mut buf: std.bytes.Bytes, tag: u8, data: [u8]) {
+    let hdr = std.bytes.Writer.with_capacity(5)
+    hdr.push_u8(tag)
+    hdr.push_u32_be(data.len.to_u32())
+    buf.push_bytes(hdr.view_of())
+    if data.len > 0 { buf.push_bytes(data) }
+}
+
+pub fn push_frames_chunked(mut buf: std.bytes.Bytes, tag: u8, data: [u8]) {
+    let off: u64 = 0
+    while off < data.len {
+        let end = std.num.min(off + CHUNK_SIZE, data.len)
+        push_frame(mut buf, tag, data[off..end])
+        off = end
+    }
+}
+
+pub fn flush_nonblocking(fd: std.os.Fd, mut out_q: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    while !out_q.is_empty() {
+        match try std.sys.Net.send_from(fd, out_q, 0) {
+            .Ok(0) => return false,
+            .Ok(n) => out_q.consume(n),
+            .Err(e) => if e.kind is .WouldBlock { return true } else { return false },
+        }
+    }
+    true
+}
+
+pub fn flush_blocking(fd: std.os.Fd, mut out_q: std.bytes.Bytes) -> bool needs { std.sys.Net } {
+    if out_q.is_empty() { return true }
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, out_q.view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    out_q.clear()
+    ok
 }
 
 pub enum FramePop {
@@ -132,10 +194,31 @@ pub fn decode_resize(data: [u8]) -> Option<(u16, u16)> {
     .Some((cols, rows))
 }
 
-pub fn read_line(fd: std.os.Fd, max_len: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+fn wait_readable(fd: std.os.Fd, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => return false,
+    }
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    if (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))).is_err() {
+        return false
+    }
+    let events: Vec<std.sys.PollEvent> = []
+    let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(deadline - now))).ok() ?? 0
+    n > 0
+}
+
+pub fn read_line_timeout(fd: std.os.Fd, max_len: u64, timeout_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
     let buf = std.bytes.Bytes.new()
     while buf.len() < max_len {
-        let n = std.sys.Net.recv_upto(fd, mut buf, 1)?
+        if !wait_readable(fd, deadline) { return .None }
+        let n = match try std.sys.Net.recv_upto(fd, mut buf, 1) {
+            .Ok(k) => k,
+            .Err(e) => if e.kind is .WouldBlock { continue } else { return .None },
+        }
         if n == 0 {
             if buf.is_empty() { return .None }
             break
@@ -147,4 +230,25 @@ pub fn read_line(fd: std.os.Fd, max_len: u64) -> Option<str> needs { std.sys.Net
     }
     if !buf.is_empty() && buf.byte(buf.len() - 1) == 13 { buf.truncate(buf.len() - 1) }
     .Some(buf.into_str_lossy())
+}
+
+pub fn read_all_timeout(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < max_bytes {
+        if !wait_readable(fd, deadline) { return .None }
+        let room = std.num.min(16_384, max_bytes - buf.len())
+        let n = match try std.sys.Net.recv_upto(fd, mut buf, room) {
+            .Ok(k) => k,
+            .Err(e) => if e.kind is .WouldBlock { continue } else { return .None },
+        }
+        if n == 0 { break }
+    }
+    .Some(buf.into_str_lossy())
+}
+
+pub fn deregister_and_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Fs } {
+    if raw < 0 { return }
+    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+    std.sys.close_quiet(std.os.from_raw(raw))
 }

@@ -1,29 +1,40 @@
 namespace vial
 
-fn qmp_command(sock_path: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+const QMP_TIMEOUT_NS: u64 = 2_000_000_000
+
+fn qmp_command(sock_path: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let fd = match try std.sys.Unix.connect(sock_path) {
         .Ok(f) => f,
         .Err(_) => return false,
     }
     defer std.sys.close_quiet(move fd)
-    try {
-        let greeting = vm.read_line(fd, 8192)?
-        if greeting is .None { return false }
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { return false }
+    if vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS) is .None { return false }
+    let sent_caps = try {
+        std.sys.Net.set_nonblocking(fd, false)?
         std.sys.Net.send(fd, std.bytes.of_str("{\"execute\":\"qmp_capabilities\"}\n").view_of())?
-        let _ = vm.read_line(fd, 8192)?
-        std.sys.Net.send(fd, std.bytes.of_str("{\"execute\":\"$cmd\"}\n").view_of())?
-        let reply = vm.read_line(fd, 8192)?
-        match reply {
-            .Some(text) => text.contains("\"return\""),
-            .None => false,
-        }
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
     } catch { std.sys.IoError { .. } => false }
+    if !sent_caps { return false }
+    if vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS) is .None { return false }
+    let sent_cmd = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, std.bytes.of_str("{\"execute\":\"$cmd\"}\n").view_of())?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent_cmd { return false }
+    match vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS) {
+        .Some(text) => text.contains("\"return\""),
+        .None => false,
+    }
 }
 
-fn qmp_powerdown(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+fn qmp_powerdown(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     qmp_command(sock_path, "system_powerdown")
 }
 
-fn qmp_quit(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+fn qmp_quit(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     qmp_command(sock_path, "quit")
 }
