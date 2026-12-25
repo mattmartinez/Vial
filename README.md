@@ -125,6 +125,22 @@ Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-
 
 The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. Lima registers the machine as a systemd user service on Linux and as a launch agent on macOS.
 
+## Run Kubernetes
+
+	./vial kubernetes dev
+	./vial kubectl --profile dev get nodes
+	./vial kubernetes dev --off
+
+This sets up [k3s](https://k3s.io), a small Kubernetes, inside the machine. It needs `kubectl` on your computer and about 500 MiB of the machine's memory.
+
+Kubernetes uses the machine's Docker, so your pods can run an image right after you build it with `vial docker`. Give the image a tag other than `latest`, or Kubernetes looks for it in a registry. Services of type `LoadBalancer` and `NodePort` answer on `127.0.0.1`.
+
+Vial does not change `~/.kube/config`. For other tools such as Helm, use the kubeconfig file that `vial status dev` shows.
+
+	export KUBECONFIG="$HOME/.lima/vial-dev/kubeconfig.yaml"
+
+`--off` stops Kubernetes and frees its memory. The next `vial kubernetes dev` brings back everything that ran in it.
+
 ## See what a machine recorded
 
 Each machine keeps a recording of itself, like the black box in an aircraft. Every second, a small recorder called `vial-agent` saves CPU, memory, disk, and per-container use to the machine's own disk. The recording survives a crash. Start the machine again and read it back.

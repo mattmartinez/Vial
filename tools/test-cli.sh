@@ -18,9 +18,9 @@ case "$1" in
 			if [ -d "$stub/$name" ]; then echo "$name|Stopped|aarch64|2|2147483648|10737418240|$stub/$name"; fi
 		done
 		if [ -f "$stub/state" ]; then
-			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|/data dir/web|/work/a b|/data"
+			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|$stub/data dir/web|/work/a b|/data"
 		fi
-		if [ -e "$stub/twin" ]; then echo 'vial-twin|Running|aarch64|2|3221225472|21474836480|/data dir/twin'; fi ;;
+		if [ -e "$stub/twin" ]; then echo "vial-twin|Running|aarch64|2|3221225472|21474836480|$stub/data dir/twin"; fi ;;
 	create)
 		test "$*" = "create -y --name=vialbase-draft --cpus=2 --memory=2 --disk=10 --mount-none -"
 		test ! -e "$stub/vialbase-draft"
@@ -81,8 +81,11 @@ case "$1" in
 		test "$4" = --
 		case "$5" in
 			sudo)
+				if [ "$*" = "shell --workdir=/ vial-web -- sudo cat /etc/rancher/k3s/k3s.yaml" ]; then echo 'kind: Config'; exit; fi
 				test "$6 $7" = "sh -c"
 				case "$8" in
+					*write-kubeconfig-name*) test "$(cat)" = vial-web; echo on > "$stub/cluster" ;;
+					*'disable --quiet --now k3s'*) cat >/dev/null; echo off > "$stub/cluster" ;;
 					*tune2fs*) cat >/dev/null; echo held > "$stub/held" ;;
 					*daemon.json*) cat >/dev/null; echo limited >> "$stub/limits" ;;
 					*) cat > "$stub/recorder" ;;
@@ -122,7 +125,7 @@ if [ "$1" = context ]; then
 	exit
 fi
 test "$1" = --host
-test "$2" = 'unix:///data dir/web/sock/docker.sock'
+test "$2" = "unix://$stub/data dir/web/sock/docker.sock"
 shift 2
 case "$1" in
 	ps) echo '123456789abc|api|running|127.0.0.1:8080->80/tcp' ;;
@@ -147,7 +150,22 @@ set -eu
 test "$1 $5" = "-replace $HOME/Library/LaunchAgents/io.lima-vm.autostart.vial-web.plist"
 echo "$2 $4" >> "$stub/agent"
 AGENT
-chmod +x "$stub/limactl" "$stub/docker" "$stub/systemctl" "$stub/launchctl" "$stub/plutil"
+cat > "$stub/kubectl" <<'KUBECTL'
+#!/bin/sh
+set -eu
+if [ "$*" = "version --client" ]; then test ! -e "$stub/no-kubectl"; exit; fi
+test "$1 $2" = "--kubeconfig $stub/data dir/web/kubeconfig.yaml"
+grep -q 'kind: Config' "$2"
+shift 2
+case "$*" in
+	*/readyz) ;;
+	'get pods -A') echo pods ;;
+	'apply -f -') cat ;;
+	*) exit 1 ;;
+esac
+KUBECTL
+chmod +x "$stub/limactl" "$stub/docker" "$stub/systemctl" "$stub/launchctl" "$stub/plutil" "$stub/kubectl"
+mkdir -p "$stub/data dir/web"
 echo colima > "$stub/context"
 
 reject() {
@@ -173,7 +191,7 @@ rm "$stub/break-clone"
 ./vial _panel create web 2 3 20
 test "$(cat "$stub/held")" = held
 reject start web --cpu 1
-test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
+test "$(./vial socket web)" = "unix://$stub/data dir/web/sock/docker.sock"
 ./vial status web | grep -A 1 'mounts  */work/a b' | grep '^  */data' >/dev/null
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
 	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and
@@ -208,6 +226,26 @@ if [ -e "$agent" ]; then
 	grep 'Could not update the recorder in web' "$stub/trouble" >/dev/null
 	rm "$stub/break-guest"
 fi
+reject kubectl --profile web get pods -A
+reject kubernetes web --on
+reject _panel kubernetes web
+touch "$stub/no-kubectl"
+reject kubernetes web
+test ! -e "$stub/cluster"
+rm "$stub/no-kubectl"
+touch "$stub/break-guest"
+reject kubernetes web
+rm "$stub/break-guest"
+access="$stub/data dir/web/kubeconfig.yaml"
+test ! -e "$access"
+./vial kubernetes web | grep "KUBECONFIG=$access" >/dev/null
+test "$(cat "$stub/cluster") $(stat -c %a "$access" 2>/dev/null || stat -f %Lp "$access")" = 'on 600'
+./vial status web | grep "kubeconfig  *$access" >/dev/null
+test "$(./vial kubectl --profile web get pods -A)" = pods
+test "$(echo pod | ./vial kubectl --profile web apply -f -)" = pod
+./vial kubernetes web --off
+test "$(cat "$stub/cluster")" = off
+test ! -e "$access"
 touch "$stub/recorder"
 test "$(TZ=UTC ./vial history web)" = 'history 10 0'
 test "$(TZ=America/Regina ./vial history web --minutes 60)" = 'history 60 -21600'

@@ -82,6 +82,16 @@ test "Docker rows preserve stopped services and port bindings" {
     assert describe(p).contains("jobs")
 }
 
+test "containers of Kubernetes show their pod, and its own parts stay hidden" {
+    let rows = parse_containers("a1|k8s_web_shop-7d9f-x2_default_0a-1b_1|running|\na2|k8s_POD_shop-7d9f-x2_default_0a-1b_1|running|\na3|k8s_coredns_coredns-6b_kube-system_2c_1|running|\na4|k8s_tools|running|\na5|k8s_web_shop-7d9f-x2_default_0a-1b_0|exited|")
+    assert ["${r.name} ${r.state}" for r in rows] == ["shop-7d9f-x2/web running", "k8s_tools running"]
+}
+
+test "the kubeconfig sits next to the machine's disk" {
+    let p = profiles("vial-web|Running|aarch64|4|1|1|/home/a b/.lima/vial-web")[0].clone()
+    assert kubeconfig_path(p) == "/home/a b/.lima/vial-web/kubeconfig.yaml"
+}
+
 test "panel accepts only short or full hexadecimal container IDs" {
     assert container_id("aabb11223344")
     assert container_id("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")

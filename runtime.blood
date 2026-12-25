@@ -20,6 +20,7 @@ struct Profile {
     memory: u64 = 0
     disk: u64 = 0
     socket: str = ""
+    kubeconfig: str = ""
     mounts: Vec<str> = []
     cpu: u64 = 0
     used: u64 = 0
@@ -89,12 +90,25 @@ fn valid_name(s: str) -> bool {
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 
+// Kubernetes names a container k8s_CONTAINER_POD_NAMESPACE_UID_ATTEMPT. The ones that only serve Kubernetes itself get no name.
+fn shown_name(name: str) -> str {
+    let a = name.split("_")
+    if a.len() != 6 || a[0] != "k8s" { return name.clone() }
+    if a[1] == "POD" || a[3] == "kube-system" { return "" }
+    "${a[2]}/${a[1]}"
+}
+
+// After a restart, a pod has new containers next to its old ones. Docker lists the newest first.
 fn parse_containers(rows: str) -> Vec<Container> {
     let items: Vec<Container> = []
+    let seen: Vec<str> = [""]
     for line in rows.lines() {
         let a = line.split("|")
         if a.len() != 4 { continue }
-        items.push(Container { id: a[0].clone(), name: a[1].clone(),
+        let name = shown_name(a[1])
+        if seen.contains(name) { continue }
+        seen.push(name.clone())
+        items.push(Container { id: a[0].clone(), name: name,
             state: a[2].clone(), ports: a[3].clone() })
     }
     items

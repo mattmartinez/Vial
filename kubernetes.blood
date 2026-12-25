@@ -1,0 +1,113 @@
+namespace vial
+
+// It sits next to the machine's disk, so vial delete removes both.
+fn kubeconfig_path(p: Profile) -> str {
+    let dir = std.path.parent(std.path.parent(p.socket[7..p.socket.len()]) ?? "/") ?? "/"
+    std.path.join(dir, "kubeconfig.yaml")
+}
+
+// k3s uses the machine's Docker, so an image from docker build is ready for a pod. Its kubelet would delete images that no
+// container uses when the disk fills up. Those can be the only copy of someone's work, so both settings that allow this are off.
+// The port must be free on the computer too, because Lima forwards it under the same number. This range is outside the ones
+// that Linux, macOS, and Kubernetes pick from themselves. k3s cannot change its port later, so the first one stays.
+fn cluster_script() -> str {
+    r#"set -eu
+if ! systemctl is-enabled --quiet k3s 2>/dev/null; then
+    case $(uname -m) in
+        x86_64) file=k3s sum=ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107 ;;
+        *) file=k3s-arm64 sum=01b36617b995c4f796072a711c52eb82631cb7340e0de07884b80ff6125118f0 ;;
+    esac
+    program=/usr/local/bin/k3s
+    if ! echo "$sum  $program" | sha256sum --check >/dev/null 2>&1; then
+        curl -fsSL --retry 3 -o "$program.new" "https://github.com/k3s-io/k3s/releases/download/v1.37.4+k3s1/$file"
+        echo "$sum  $program.new" | sha256sum --check --quiet
+        chmod 755 "$program.new"
+        mv "$program.new" "$program"
+        ln -sf k3s /usr/local/bin/kubectl
+    fi
+    config=/etc/rancher/k3s/config.yaml
+    mkdir -p /etc/rancher/k3s
+    touch $config
+    port=$(sed -n 's/^https-listen-port: //p' $config)
+    cat > $config <<END
+docker: true
+disable: [traefik, gateway-api-crd]
+https-listen-port: ${port:-$(shuf -i 20000-29999 -n 1)}
+write-kubeconfig-name: $(cat)
+kubelet-arg:
+- image-gc-high-threshold=100
+- eviction-hard=memory.available<100Mi
+END
+    cat > /etc/systemd/system/k3s.service <<'END'
+[Unit]
+Description=Kubernetes
+Wants=network-online.target
+After=network-online.target docker.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/k3s server
+Delegate=yes
+KillMode=process
+Restart=always
+RestartSec=5
+TimeoutStartSec=infinity
+
+[Install]
+WantedBy=multi-user.target
+END
+    systemctl daemon-reload
+fi
+systemctl enable --quiet --now k3s
+for _ in $(seq 90); do
+    if kubectl wait --for=condition=Ready node --all --timeout=1s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then exit; fi
+    sleep 1
+done
+exit 1"#
+}
+
+// k3s leaves its network behind. The old rules would still catch the ports of its services.
+fn retire_script() -> str {
+    r#"set -eu
+systemctl disable --quiet --now k3s
+docker ps -aq --filter name=^k8s_ | xargs -r docker rm -f >/dev/null
+for link in cni0 flannel.1; do ip link delete "$link" 2>/dev/null || true; done
+for tables in iptables ip6tables; do "$tables-save" | grep -v -i -E 'KUBE-|CNI-|flannel' | "$tables-restore"; done
+rm -rf /var/lib/cni"#
+}
+
+fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+    let .Some(on) = switched("kubernetes", args) else { return 1 }
+    if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
+    let path = kubeconfig_path(p)
+    if !on {
+        let r = as_root(p.name, retire_script(), [])
+        if r.code != 0 { return error("Could not turn Kubernetes off in ${p.name}. ${r.err}") }
+        if (try std.sys.Fs.remove_tree(path)).is_err() { return error("Could not remove $path") }
+        say("Kubernetes is off in ${p.name}. To bring it back with everything in it, run vial kubernetes ${p.name}.")
+        return 0
+    }
+    if run(["kubectl", "version", "--client"], false).code != 0 { return error("Install kubectl on this computer first.") }
+    if p.kubeconfig.is_empty() { say("Setting up Kubernetes in ${p.name}.") }
+    let r = as_root(p.name, cluster_script(), std.bytes.of_str("vial-${p.name}").view_of())
+    if r.code != 0 { return error("Kubernetes did not start in ${p.name}. For its log, run vial ssh ${p.name} -- sudo journalctl -u k3s. ${r.err}") }
+    let ask = guest(p.name)
+    for a in ["sudo", "cat", "/etc/rancher/k3s/k3s.yaml"] { ask.push(a.clone()) }
+    let access = run(ask, false)
+    if access.code != 0 { return finish(access) }
+    if (try std.sys.Fs.write(path, std.bytes.of_str("${access.out}\n"))).is_err() { return error("Could not write $path") }
+    if !answers(path) {
+        return error("Kubernetes runs in ${p.name}, but kubectl cannot reach it. If another program uses the port in $path, end that program and run vial restart ${p.name}.")
+    }
+    say("Kubernetes runs in ${p.name}. Try vial kubectl --profile ${p.name} get nodes\nFor other tools, run export KUBECONFIG=$path")
+    0
+}
+
+// Lima needs a few seconds to notice a new port.
+fn answers(path: str) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for _ in 0..20 {
+        if run(["kubectl", "--kubeconfig", path.clone(), "--request-timeout=3s", "get", "--raw", "/readyz"], false).code == 0 { return true }
+        std.sys.Clock.sleep(std.time.millis(1000))
+    }
+    false
+}

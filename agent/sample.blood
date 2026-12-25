@@ -106,7 +106,22 @@ fn container_groups() -> Vec<str> needs { std.sys.Fs } {
         if !name.starts_with("user-") || !name.ends_with(".slice") { continue }
         dirs.push("$CGROUPS/user.slice/$name/user@${name[5..name.len() - 6]}.service/user.slice")
     }
+    // Each pod has a slice of its own, either right here or inside the slice for its class.
+    let pods = "$CGROUPS/kubepods.slice"
+    for outer in names(pods) {
+        if !outer.ends_with(".slice") { continue }
+        dirs.push("$pods/$outer")
+        for inner in names("$pods/$outer") { if inner.ends_with(".slice") { dirs.push("$pods/$outer/$inner") } }
+    }
     dirs
+}
+
+// Kubernetes names a container k8s_CONTAINER_POD_NAMESPACE_UID_ATTEMPT. The one that only holds a pod's network gets no name.
+fn shown_name(name: str) -> str {
+    let a = name.split("_")
+    if a.len() != 6 || a[0] != "k8s" { return name.clone() }
+    if a[1] == "POD" { return "" }
+    "${a[2]}/${a[1]}"
 }
 
 // Docker's own file answers even when the daemon hangs, and needs no control of Docker.
@@ -116,7 +131,7 @@ fn container_name(id: str) -> str needs { std.sys.Fs } {
     for root in roots {
         let config = read("$root/containers/$id/config.v2.json")
         let name = try { std.json.Cursor.new(std.bytes.of_str(config)).field("Name")?.as_str()? } catch { std.json.Bad { .. } => "/" }
-        if name.len() > 1 { return name[1..name.len()].clone() }
+        if name.len() > 1 { return shown_name(name[1..name.len()].clone()) }
     }
     id[0..12].clone()
 }
@@ -171,6 +186,7 @@ fn compare(before: Counters, now: Counters) -> Reading {
     let ticks = std.num.max(less(now.total, before.total), 1)
     let loads: Vec<Load> = []
     for item in now.containers {
+        if item.name.is_empty() { continue }
         let start: u64 = 0
         for old in before.containers { if old.id == item.id { start = old.busy } }
         // A tick is 10,000 microseconds, and ticks cover every core.

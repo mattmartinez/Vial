@@ -15,9 +15,12 @@ fn usage() -> str {
   vial ssh [name] [-- command ...]
   vial autostart [name] [--off]
                          Start this VM each time you log in
+  vial kubernetes [name] [--off]
+                         Run Kubernetes in this VM
   vial use [name]        Point plain docker commands at this VM
   vial socket [name]     Print the Docker endpoint for this VM
   vial docker [--profile name] COMMAND ...
+  vial kubectl [--profile name] COMMAND ...
   vial ui                Open the Serum control panel
   vial doctor            Check the local toolchain
 
@@ -105,6 +108,7 @@ fn describe(p: Profile) -> str {
         msg.push("\nCPU          ${p.cpu}%\nmemory       ${p.used} / ${p.memory} MiB\ndisk         ${p.storage} / ${p.disk} MiB")
     }
     msg.push("\nsocket       ${p.socket}")
+    if !p.kubeconfig.is_empty() { msg.push("\nkubeconfig   ${p.kubeconfig}") }
     if !p.mounts.is_empty() { msg.push("\nmounts       ${std.text.join(p.mounts, "\n             ")}") }
     if !p.warning.is_empty() { msg.push("\n${p.warning}") }
     if p.state == "Running" && !p.warning.contains("Docker unavailable") {
@@ -136,6 +140,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     if op == "socket" { say(p.socket); return 0 }
     if op == "use" { return use_profile(p) }
     if op == "autostart" { return register(p, args) }
+    if op == "kubernetes" { return kubernetes(p, args) }
     if op == "stop" || op == "restart" {
         if p.state != "Stopped" {
             let r = halt(p.name)
@@ -166,9 +171,15 @@ fn remove(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio,
     finish(r)
 }
 
+fn switched(op: str, args: [str]) -> Option<bool> needs { std.sys.Stdio } {
+    if args.is_empty() { return .Some(true) }
+    if args.len == 1 && args[0] == "--off" { return .Some(false) }
+    let _ = error("The only option of $op is --off.")
+    .None
+}
+
 fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
-    let on = args.is_empty()
-    if !on && (args.len != 1 || args[0] != "--off") { return error("The only option of autostart is --off.") }
+    let .Some(on) = switched("autostart", args) else { return 1 }
     let r = autostart(p.name, on)
     if r.code != 0 { return finish(r) }
     say(if on { "${p.name} starts each time you log in. To stop that, run vial autostart ${p.name} --off." } else { "${p.name} no longer starts when you log in." })
@@ -178,9 +189,12 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
 fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
     if op == "history" { return history(p.name, args) }
-    let argv: Vec<str> = if op == "ssh" {
-        guest(p.name)
-    } else { ["docker", "--host", p.socket.clone()] }
+    if op == "kubectl" && p.kubeconfig.is_empty() { return error("Run vial kubernetes ${p.name} first.") }
+    let argv: Vec<str> = match op {
+        "ssh" => guest(p.name),
+        "kubectl" => ["kubectl", "--kubeconfig", p.kubeconfig.clone()],
+        _ => ["docker", "--host", p.socket.clone()],
+    }
     for i in 0..args.len {
         if i == 0 && args[i] == "--" { continue }
         argv.push(args[i].clone())
@@ -214,13 +228,13 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     if op == "--version" { say("vial 0.1.0"); return 0 }
     if op == "doctor" { return doctor() }
     if op == "ui" { return launch_panel() }
-    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart"]
+    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart", "kubernetes", "kubectl"]
     if !commands.contains(op) {
         return error("Unknown command. Run vial --help.")
     }
     let name = "default"
     let i: u64 = 1
-    if op == "docker" {
+    if op == "docker" || op == "kubectl" {
         if args.len() > 1 && args[1] == "--profile" {
             if args.len() < 3 { return error("--profile needs a name") }
             name = args[2].clone()
@@ -232,7 +246,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     }
     if !valid_name(name) { return error("Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit.") }
     let json = op == "list" && args.len() == 2 && args[1] == "--json"
-    let flexible: Vec<str> = ["start", "ssh", "docker", "delete", "history", "autostart"]
+    let flexible: Vec<str> = ["start", "ssh", "docker", "delete", "history", "autostart", "kubernetes", "kubectl"]
     if !json && !flexible.contains(op) && i < args.len() {
         return error("Unexpected options for $op")
     }
@@ -243,7 +257,11 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
     let result = inventory()
     if result.code != 0 { return finish(result) }
     let rows = profiles(result.out)
-    for p in mut rows { p.autostart = starts_at_login(p.name) }
+    for p in mut rows {
+        p.autostart = starts_at_login(p.name)
+        let access = kubeconfig_path(p)
+        if std.sys.Fs.exists(access) ?? false { p.kubeconfig = access }
+    }
     if op == "list" { list_all(rows, json); return 0 }
     for p in rows {
         if p.name == name {

@@ -1,9 +1,5 @@
 # Vial TODO
 
-## Next
-
-- [ ] Run Kubernetes in a machine.
-
 ## Any time
 
 - [ ] Make the panel work with screen readers, starting with VoiceOver on macOS.

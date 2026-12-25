@@ -30,6 +30,26 @@ test "fields, pressure, and disk traffic come from kernel text" {
     assert traffic(" 253       1 vda1 1 0 99 0 1 0 99 0\n 253       0 vda 10 0 2000 5 20 0 4000 6 0 1 2") == 3072000
 }
 
+test "containers of pods are found by the name of their pod" {
+    provide { std.sys.MemFs } {
+        let pods = "$CGROUPS/kubepods.slice"
+        let groups: [(str, str, str); 3] = [
+            ("a", "kubepods-besteffort.slice/kubepods-besteffort-pod1.slice", "k8s_web_shop-7d9f-x2_default_0a-1b_0"),
+            ("b", "kubepods-pod2.slice", "k8s_db_db-0_default_2c_1"),
+            ("c", "kubepods-pod2.slice", "k8s_POD_db-0_default_2c_1"),
+        ]
+        for (letter, group, name) in groups {
+            let id = letter.repeat(64)
+            put("$pods/$group/docker-$id.scope/cpu.stat", "usage_usec 5\n")?
+            put("/var/lib/docker/containers/$id/config.v2.json", "{\"Name\":\"/$name\"}")?
+        }
+        let found = containers([])
+        assert found.len() == 3
+        let shown = compare(Counters {}, Counters { containers: found }).containers
+        assert [item.name.clone() for item in shown] == ["shop-7d9f-x2/web", "db-0/db"]
+    }
+}
+
 test "containers are found under both system and user Docker" {
     provide { std.sys.MemFs } {
         let web = "b".repeat(64)
