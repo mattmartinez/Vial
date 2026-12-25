@@ -1,5 +1,11 @@
 # Vial
 
+[![CI](https://github.com/mattmartinez/Vial/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Vial/actions/workflows/ci.yml)
+[![Blood Security](https://github.com/mattmartinez/Vial/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Vial/actions/workflows/blood-security.yml)
+[![Latest release](https://img.shields.io/github/v/release/mattmartinez/Vial?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Vial/releases/latest)
+[![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
+[![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
+
 Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line, the runtime, and the panel are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
 
 ## Serum
@@ -102,6 +108,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks.
 	tools/check.sh
 	tools/build.sh
 	tools/test-cli.sh
+
+[SECURITY.md](SECURITY.md) explains the security scan and how to report a problem.
 
 ## License
 
