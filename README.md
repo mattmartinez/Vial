@@ -93,7 +93,7 @@ The first start builds a base disk on your computer. It downloads the official U
 
 ## Work with profiles
 
-Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration. To change a stopped profile, pass new options to `vial start`. Disks only grow. Vial holds back 64 MiB of each disk for the system, so a machine can start again after a container fills the rest. Docker's own log files can still use that space.
+Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration. To change a stopped profile, pass new options to `vial start`. Disks only grow. Vial holds back 128 MiB of each disk for the system, so a machine can start again after a container fills the rest. Docker's logs can use that space too, so each new container keeps at most the newest 30 MB of its log. To change that limit, edit `/etc/docker/daemon.json` in the machine, then restart the machine. Vial never overwrites that file.
 
 	./vial start build --cpu 2 --memory 4 --disk 30
 	./vial docker --profile build ps

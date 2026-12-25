@@ -17,25 +17,52 @@ ld -pie --gc-sections --defsym=__dso_handle=main -s -z relro -z now --dynamic-li
     "$lib/Scrt1.o" "$lib/crti.o" $(find "$objects" -name '*.o') "-L$lib" -lc "$lib/crtn.o""#
 }
 
+fn as_root(name: str, script: str, input: [u8]) -> Reply needs { std.sys.Process } {
+    let argv = guest(name)
+    for a in ["sudo", "sh", "-c"] { argv.push(a.clone()) }
+    argv.push(script.clone())
+    feed(argv, input)
+}
+
 // Ubuntu's image holds no space back, so a container could fill the disk until not even Docker could start again.
-// This keeps 64 MiB for the system's own services. Root usually owns such a reserve, but containers run as root too.
+// This keeps 128 MiB for the system's own services. Root usually owns such a reserve, but containers run as root too.
 // So it belongs to user 65535, which nothing runs as. tune2fs writes past the journal, and after a crash the journal
 // would bring the old numbers back. A short freeze empties it.
 fn reserve_script() -> str {
     r#"set -e
 case $(findmnt -n -o OPTIONS /) in *resuid=65535*) exit ;; esac
-tune2fs -r 16384 -u 65535 "$(findmnt -n -o SOURCE /)" >/dev/null
+tune2fs -r 32768 -u 65535 "$(findmnt -n -o SOURCE /)" >/dev/null
 mount -o remount,resuid=65535 /
 fsfreeze -f /
 fsfreeze -u /"#
 }
 
-// Readies a machine that has just started.
 fn prepare(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
-    let argv = guest(name)
-    for a in ["sudo", "sh", "-c", reserve_script()] { argv.push(a.clone()) }
-    if feed(argv, []).code != 0 { let _ = error("Could not hold disk space back in $name, so a full disk may stop its next start.") }
+    if as_root(name, reserve_script(), []).code != 0 { let _ = error("Could not hold disk space back in $name, so a full disk may stop its next start.") }
     install_recorder(name)
+}
+
+// Docker can write its logs into the space held back, so each new container keeps at most 30 MB of them. The parts are
+// small, because up to two of them are not compressed. Docker reads this file only when it starts. With no container
+// running, it restarts right away. Otherwise the next boot applies it.
+fn log_script() -> str {
+    r#"set -e
+file=/etc/docker/daemon.json
+if [ -e "$file" ]; then exit; fi
+mkdir -p /etc/docker
+cat > "$file.new" <<'JSON'
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
+}
+JSON
+mv "$file.new" "$file"
+if [ -z "$(docker ps -q)" ]; then systemctl restart docker; fi"#
+}
+
+// Only for a machine that has just booted. On a running one, the restart could break off an image build.
+fn limit_logs(name: str) needs { std.sys.Process, std.sys.Stdio } {
+    if as_root(name, log_script(), []).code != 0 { let _ = error("Could not limit Docker's logs in $name, so they may fill the disk.") }
 }
 
 // A build without a recorder for this machine still works. The guest probe covers the live numbers.
@@ -47,9 +74,8 @@ fn install_recorder(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.F
         write = link_script()
     }
     if !(std.sys.Fs.exists(file) ?? false) { return }
-    let argv = guest(name)
-    for a in ["sudo", "sh", "-c", "set -e\nexec 9>/run/vial-agent.lock\nflock 9\nnew=$RECORDER.new\n$write\nchmod 755 \"$$new\"\n\"$$new\" install"] { argv.push(a.clone()) }
-    let r = feed(argv, (std.sys.Fs.read(file) ?? []).view_of())
+    let script = "set -e\nexec 9>/run/vial-agent.lock\nflock 9\nnew=$RECORDER.new\n$write\nchmod 755 \"$$new\"\n\"$$new\" install"
+    let r = as_root(name, script, (std.sys.Fs.read(file) ?? []).view_of())
     if r.code != 0 { let _ = error("Could not update the recorder in $name, so vial history may have no new readings. ${r.err}") }
 }
 

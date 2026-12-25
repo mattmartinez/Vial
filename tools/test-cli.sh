@@ -74,6 +74,7 @@ case "$1" in
 				test "$6 $7" = "sh -c"
 				case "$8" in
 					*tune2fs*) cat >/dev/null; echo held > "$stub/held" ;;
+					*daemon.json*) cat >/dev/null; echo limited >> "$stub/limits" ;;
 					*) cat > "$stub/recorder" ;;
 				esac
 				test ! -e "$stub/break-guest" ;;
@@ -188,7 +189,12 @@ test "$(echo next | { ./vial history web >/dev/null; cat; })" = next
 reject history web --minutes 0
 reject history web --minutes
 reject _panel history web
+test "$(cat "$stub/limits")" = limited
 ./vial _panel restart web
+test "$(wc -l < "$stub/limits" | tr -d ' ')" = 2
+touch "$stub/break-guest"
+./vial restart web 2>&1 | grep "Could not limit Docker's logs in web" >/dev/null
+rm "$stub/break-guest"
 ./vial _panel stop web
 reject ssh web -- cat
 reject history web

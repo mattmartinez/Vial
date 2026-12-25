@@ -78,6 +78,7 @@ fn configure(options: [str]) -> Option<Config> {
 fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let result = boot(name)
     if result.code != 0 { return finish(result) }
+    limit_logs(name)
     prepare(name)
     say("Vial · $name started. Try vial docker --profile $name ps")
     0
