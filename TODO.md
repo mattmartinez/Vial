@@ -17,6 +17,18 @@
 - [ ] Build an archive for Linux on ARM.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
+## Calls to other libraries
+
+All three programs are in Blood. On Linux they link only libc, and the macOS panel also links Apple's frameworks. Blood's own library calls libc too, so a program without libc needs a change in Blood first.
+
+Vial makes these calls itself:
+
+- [ ] Replace `mmap`, `munmap`, `memcpy`, `memfd_create`, `ftruncate`, `lseek`, and `close` in the Linux panel with file calls from Blood's library.
+- [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel. Blood's library cannot pass an open file to another program yet.
+- [ ] Replace `statvfs` and `fallocate` in the recorder. Blood's library covers neither yet.
+
+The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurface, QuartzCore, and the Objective-C runtime, and it copies its picture with `memcpy`. These calls stay, because macOS shows windows only through its own frameworks.
+
 ## Someday
 
 - [ ] Run machines without Lima. `engine.blood` already holds every call to it.
