@@ -3,7 +3,6 @@ namespace agent
 const EXEC_CHUNK: u64 = 16_384
 const EXEC_STDIN_LIMIT: u64 = 262_144
 const EXEC_OUT_LIMIT: u64 = 262_144
-const EXEC_REQ_TIMEOUT_NS: u64 = 2_000_000_000
 
 fn send_error_frame(fd: std.os.Fd, msg: str) needs { std.sys.Net } {
     let _ = vm.write_frame_nb(fd, vm.FRAME_ERR, std.bytes.of_str(msg).view_of())
@@ -13,6 +12,7 @@ struct ExecIo {
     in_buf: std.bytes.Bytes = std.bytes.Bytes.new()
     stdin_q: std.bytes.Bytes = std.bytes.Bytes.new()
     out_q: std.bytes.Bytes = std.bytes.Bytes.new()
+    read_armed: bool = true
     write_armed: bool = false
     stdin_open: bool = true
     stdin_eof: bool = false
@@ -120,12 +120,21 @@ fn exit_code(status: std.sys.Exit) -> u8 {
     }
 }
 
+priv fn exec_interest(want_r: bool, want_w: bool) -> std.sys.Interest {
+    if want_r && want_w { return std.sys.Interest.of(.Readable).with(.Writable) }
+    if want_r { return std.sys.Interest.of(.Readable) }
+    if want_w { return std.sys.Interest.of(.Writable) }
+    std.sys.Interest.empty()
+}
+
 fn sync_exec_interest(fd: std.os.Fd, mut poller: std.sys.Poller, mut io: ExecIo) needs { std.sys.Poll } {
-    let want = !io.out_q.is_empty()
-    if want == io.write_armed { return }
-    let interest = if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let want_r = io.stdin_q.len() < EXEC_STDIN_LIMIT
+    let want_w = !io.out_q.is_empty()
+    if want_r == io.read_armed && want_w == io.write_armed { return }
+    let interest = exec_interest(want_r, want_w)
     if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)).is_ok() {
-        io.write_armed = want
+        io.read_armed = want_r
+        io.write_armed = want_w
     }
 }
 
@@ -135,6 +144,12 @@ fn exec_wait_step(fd: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.
     let can_read_out = (io.out_open || io.err_open) && io.out_q.len() < EXEC_OUT_LIMIT
     let sock_wait: u64 = if can_read_out { 2_000_000 } else { 50_000_000 }
     let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(sock_wait))).ok() ?? 0
+    for i in 0..n {
+        if events[i].hangup || events[i].error {
+            io.client_gone = true
+            return false
+        }
+    }
     if n > 0 {
         if !flush_exec_out(fd, mut io) { return false }
         pump_exec_sock(fd, mut io, mut child)
@@ -161,7 +176,7 @@ fn abort_exec_group(move child: std.sys.IoChild, pgid: u32, reaped: bool) needs 
     if reaped && pgid > 0 { let _ = run_quiet(["kill", "-KILL", "-$pgid"]) }
 }
 
-fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild, tail: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
     let .Some((poller, child)) = open_poller_or_abort(move spawned) else { return }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let ok = try {
@@ -173,6 +188,8 @@ fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild) needs { std.sys.
 
     let pgid = child.pid()
     let io = ExecIo {}
+    if tail.len > 0 { io.in_buf.push_bytes(tail) }
+    vm.push_frame(mut io.out_q, vm.FRAME_READY, [])
     let finished: Option<u8> = .None
     while finished is .None || io.out_open || io.err_open {
         io.progress = false
@@ -197,18 +214,9 @@ fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild) needs { std.sys.
     let _ = vm.flush_blocking(fd, mut io.out_q)
 }
 
-fn handle_exec(move fd: std.os.Fd, expected_token: str, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
-    defer std.sys.close_quiet(move fd)
-    let .Some(raw_req) = vm.read_line_timeout(fd, 65_536, EXEC_REQ_TIMEOUT_NS) else { return }
-    let req = try { std.json.decode<vm.ExecRequest>(raw_req)? } catch {
-        std.json.Bad { .. } => { send_error_frame(fd, "invalid exec request"); return },
-    }
-    if expected_token.is_empty() || !vm.token_eq(req.token, expected_token) {
-        send_error_frame(fd, "unauthorized")
-        return
-    }
+fn handle_exec_parsed(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8], base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
     if req.tty {
-        run_exec_pty(fd, req)
+        run_exec_pty(fd, req, tail)
         return
     }
     let argv: Vec<str> = if req.argv.is_empty() { ["/bin/bash", "-l"] } else { req.argv.clone() }
@@ -227,5 +235,12 @@ fn handle_exec(move fd: std.os.Fd, expected_token: str, base_env: [str]) needs {
             return
         },
     }
-    run_exec_child(fd, move child)
+    reset_pid_oom_score(child.pid())
+    run_exec_child(fd, move child, tail)
+}
+
+fn handle_exec_job(job: ExecJob, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
+    let fd = std.os.from_raw(job.raw)
+    defer std.sys.close_quiet(move fd)
+    handle_exec_parsed(fd, job.req, job.tail.view_of(), base_env)
 }

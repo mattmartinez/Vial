@@ -70,13 +70,19 @@ fn with_guest_env(want_term: bool) -> Vec<str> needs { std.sys.Env } {
     entries
 }
 
-fn reset_oom_score() needs { std.sys.Fs } {
-    let fd = match try std.sys.Fs.open("/proc/self/oom_score_adj", .WriteOnly) {
+fn write_oom_score(path: str) needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(path, .WriteOnly) {
         .Ok(f) => f,
         .Err(_) => return,
     }
     defer std.sys.close_quiet(move fd)
     let _ = (try std.sys.Fs.write_all(fd, std.bytes.of_str("0").view_of())).is_ok()
+}
+
+fn reset_oom_score() needs { std.sys.Fs } { write_oom_score("/proc/self/oom_score_adj") }
+
+fn reset_pid_oom_score(pid: u32) needs { std.sys.Fs } {
+    if pid > 0 { write_oom_score("/proc/$pid/oom_score_adj") }
 }
 
 fn pty_exec_helper(args: [str]) -> u8 needs { PtySys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals } {
@@ -186,17 +192,35 @@ priv fn update_pty_watches(mut poller: std.sys.Poller, master: std.os.Fd, fd: st
     }
     let want_r = pty_q.len() < PTY_Q_LIMIT
     if want_r != sock_r {
-        let ok = if want_r {
-            (try std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: PTY_TOK_SOCK }, std.sys.Interest.of(.Readable))).is_ok()
-        } else {
-            (try std.sys.Poll.deregister(mut poller, fd.borrow().raw_fd())).is_ok()
+        let interest = if want_r { std.sys.Interest.of(.Readable) } else { std.sys.Interest.empty() }
+        if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: PTY_TOK_SOCK }, interest)).is_ok() {
+            sock_r = want_r
         }
-        if ok { sock_r = want_r }
     }
 }
 
-fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild) -> Option<u8> needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+priv fn step_pty_event(
+    fd: std.os.Fd,
+    master: std.os.Fd,
+    ev: std.sys.PollEvent,
+    mut in_buf: std.bytes.Bytes,
+    mut pty_q: std.bytes.Bytes,
+    mut out_buf: std.bytes.Bytes,
+    mut pty_open: bool,
+) -> bool needs { PtySys, std.sys.Fs, std.sys.Net } {
+    if ev.token.raw == PTY_TOK_MASTER {
+        if ev.writable { flush_pty_input(master, mut pty_q) }
+        if (ev.readable || ev.hangup) && pty_open && !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
+        return true
+    }
+    if ev.token.raw != PTY_TOK_SOCK { return true }
+    if ev.hangup || ev.error { return false }
+    pump_pty_sock(fd, master, mut in_buf, mut pty_q)
+}
+
+fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild, tail: [u8]) -> Option<u8> needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
     let in_buf = std.bytes.Bytes.new()
+    if tail.len > 0 { in_buf.push_bytes(tail) }
     let pty_q = std.bytes.Bytes.new()
     let out_buf = std.bytes.Bytes.new()
     let events: Vec<std.sys.PollEvent> = []
@@ -204,17 +228,12 @@ fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, 
     let master_w = false
     let sock_r = true
     let finished: Option<u8> = .None
+    if !in_buf.is_empty() && !pump_pty_sock(fd, master, mut in_buf, mut pty_q) { return .None }
     while finished is .None {
         update_pty_watches(mut poller, master, fd, pty_q, mut master_w, mut sock_r)
         let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(PTY_WAIT_NS))).ok() ?? 0
         for i in 0..n {
-            let ev = events[i]
-            if ev.token.raw == PTY_TOK_MASTER {
-                if ev.writable { flush_pty_input(master, mut pty_q) }
-                if (ev.readable || ev.hangup) && pty_open && !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
-            } else if ev.token.raw == PTY_TOK_SOCK && !pump_pty_sock(fd, master, mut in_buf, mut pty_q) {
-                return .None
-            }
+            if !step_pty_event(fd, master, events[i], mut in_buf, mut pty_q, mut out_buf, mut pty_open) { return .None }
         }
         if (try child.try_wait()).ok() is .Some(.Some(st)) { finished = .Some(exit_code(st)) }
     }
@@ -225,7 +244,7 @@ fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, 
     finished
 }
 
-fn run_exec_pty(fd: std.os.Fd, req: vm.ExecRequest) needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+fn run_exec_pty(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8]) needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let cols = if req.cols > 0 { req.cols } else { 80 }
     let rows = if req.rows > 0 { req.rows } else { 24 }
     let (master, slave_path) = try { open_pty(cols, rows)? } catch {
@@ -254,8 +273,9 @@ fn run_exec_pty(fd: std.os.Fd, req: vm.ExecRequest) needs { PtySys, std.sys.Fs, 
         true
     } catch { std.sys.IoError { .. } => false }
     if !setup { child.abort(); return }
+    let _ = vm.write_frame_nb(fd, vm.FRAME_READY, [])
 
-    let .Some(finished) = pty_relay_loop(fd, master, mut poller, mut child) else { child.abort(); return }
+    let .Some(finished) = pty_relay_loop(fd, master, mut poller, mut child, tail) else { child.abort(); return }
     let code = match try std.sys.IoChild.wait(move child) {
         .Ok(st) => exit_code(st),
         .Err(_) => finished,

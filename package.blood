@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "vial.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler, .Tty, .Random]
-    ffi: .Some { value: Ffi { symbols: ["socket", "connect"] } }
+    ffi: .Some { value: Ffi { symbols: ["socket", "connect", "getsockopt"] } }
     deps: [
         Dep { name: "vm", caps: [.Fs, .Net, .Clock] },
     ]

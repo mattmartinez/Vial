@@ -30,11 +30,17 @@ fn use_native() -> bool needs { std.sys.Env } {
     (std.sys.Env.var("VIAL_ENGINE") ?? "") == "native"
 }
 
-fn native_root() -> str needs { std.sys.Env } {
+fn abs_path(path: str) -> str needs { std.sys.Fs } {
+    if std.path.is_abs(path) { return std.path.normalize(path) }
+    let base = (try std.path.resolve(".")).ok() ?? "/"
+    std.path.normalize(std.path.join(base, path))
+}
+
+fn native_root() -> str needs { std.sys.Env, std.sys.Fs } {
     let custom = std.sys.Env.var("VIAL_NATIVE_HOME") ?? ""
-    if !custom.is_empty() { return custom }
+    if !custom.is_empty() { return abs_path(custom) }
     let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
-    if !xdg.is_empty() { return std.path.join(xdg, "vial/vms") }
+    if !xdg.is_empty() { return abs_path(std.path.join(xdg, "vial/vms")) }
     std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/share/vial/vms")
 }
 
@@ -48,16 +54,26 @@ fn cid_lock_dir() -> str needs { std.sys.Env } {
     std.path.join(std.sys.cache_dir() ?? "/tmp", "vial-cids")
 }
 
-fn native_dir(name: str) -> str needs { std.sys.Env } {
+fn native_dir(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(native_root(), name)
 }
 
-fn native_base_dir() -> str needs { std.sys.Env } {
+fn native_base_dir() -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(native_root(), "_base")
 }
 
-fn native_base_disk() -> str needs { std.sys.Env } {
+fn native_base_disk() -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(native_base_dir(), "$BASE.img")
+}
+
+fn harden_vm_permissions(dir: str) needs { std.sys.Process, std.sys.Fs } {
+    let _ = run(["chmod", "700", dir.clone()], false)
+    let sock = std.path.join(dir, "sock")
+    if std.sys.Fs.exists(sock) ?? false { let _ = run(["chmod", "700", sock], false) }
+    for f in ["config.json", "disk.img", "cidata.iso"] {
+        let p = std.path.join(dir, f)
+        if std.sys.Fs.exists(p) ?? false { let _ = run(["chmod", "600", p], false) }
+    }
 }
 
 fn remove_file_quiet(path: str) needs { std.sys.Fs } {
@@ -323,7 +339,10 @@ fi
 fn base_user_data() -> str {
     r#"#!/bin/bash
 set -eu -o pipefail
-trap 'echo VIAL_BASE_FAIL > /dev/ttyS0; sync; systemctl poweroff' ERR
+CON=/dev/ttyS0
+[ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
+[ -w "$CON" ] || CON=/dev/console
+trap 'echo VIAL_BASE_FAIL > "$CON" 2>/dev/null || true; sync || true; systemctl poweroff' ERR
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /mnt/cidata /var/lib/vial
 mount -o ro LABEL=cidata /mnt/cidata
@@ -350,7 +369,7 @@ curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$key"
 fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" {print $10; exit}')
 if [ "$fingerprint" != 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]; then
   rm -f "$key"
-  echo "Unexpected Docker signing key $fingerprint" > /dev/ttyS0
+  echo "Unexpected Docker signing key $fingerprint" > "$CON" 2>/dev/null || true
   exit 1
 fi
 . /etc/os-release
@@ -366,7 +385,7 @@ apt-get clean
 cloud-init clean --logs
 fstrim / || true
 sync
-echo VIAL_BASE_OK > /dev/ttyS0
+echo VIAL_BASE_OK > "$CON" 2>/dev/null || true
 systemctl poweroff
 "#
 }
@@ -416,7 +435,7 @@ fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { st
 fn write_profile_seed(dir: str, name: str, cfg: NativeConfig, move agent_bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
     let seed = SeedIso {
         path: std.path.join(dir, "cidata.iso")
-        instance_id: "vial-$name-${cfg.cid}"
+        instance_id: "vial-$name"
         hostname: "vial-$name"
         user_data: profile_user_data()
         mounts: cfg.mounts.clone()

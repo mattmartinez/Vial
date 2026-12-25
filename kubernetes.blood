@@ -74,7 +74,7 @@ for tables in iptables ip6tables; do "$tables-save" | grep -v -i -E 'KUBE-|CNI-|
 rm -rf /var/lib/cni"#
 }
 
-fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, VsockConnectSys } {
+fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     let .Some(on) = switched("kubernetes", args) else { return 1 }
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
     let native = use_native()

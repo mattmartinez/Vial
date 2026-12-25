@@ -7,30 +7,56 @@ const TOK_DOCKER: u64 = 2
 const TOK_CONTROL: u64 = 3
 const TOK_TCP: u64 = 4
 const TOK_EXEC: u64 = 5
-const TOK_PENDING_BASE: u64 = 100
-const MAX_PENDING: u64 = 64
-const TOK_DIAL_BASE: u64 = 200
-const MAX_DIALING: u64 = 64
+
+const TOK_DOCK_PEND_BASE: u64 = 1000
+const MAX_DOCK_PENDING: u64 = 128
+const TOK_CTRL_PEND_BASE: u64 = 2000
+const MAX_CTRL_PENDING: u64 = 64
+const TOK_TCP_PEND_BASE: u64 = 3000
+const MAX_TCP_PENDING: u64 = 256
+const TOK_EXEC_PEND_BASE: u64 = 4000
+const MAX_EXEC_PENDING: u64 = 64
+const TOK_DIAL_BASE: u64 = 5000
+const MAX_DIALING: u64 = 256
+
+const DOCKER_RELAY_BASE: u64 = 1_000_000_000_000
+const PORT_RELAY_BASE: u64 = 2_000_000_000_000
 
 const KIND_CONTROL: u8 = 1
 const KIND_TCP: u8 = 2
 const KIND_DOCKER: u8 = 3
-const MAX_HANDSHAKE: u64 = 256
+const KIND_EXEC: u8 = 4
+
 const HANDSHAKE_TIMEOUT_NS: u64 = 2_000_000_000
 const DIAL_TIMEOUT_NS: u64 = 2_000_000_000
 const EXEC_WORKERS: u64 = 16
+const MAX_EXEC_LINE: u64 = 131_072
 
 struct HistJob {
     raw: i32
     line: str
 }
 
+struct ExecJob {
+    raw: i32
+    req: vm.ExecRequest
+    tail: Vec<u8>
+}
+
 struct Pending {
     active: bool = false
     raw: i32 = -1
-    kind: u8 = 0
     deadline: u64 = 0
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct PendingPool {
+    tok_base: u64
+    cap: u64
+    max_line: u64
+    kind: u8
+    active: u64 = 0
+    slots: Vec<Pending> = []
 }
 
 struct Dialing {
@@ -45,14 +71,32 @@ struct Dialing {
 
 struct ServeState {
     token: str = ""
-    pending: Vec<Pending> = []
+    docker_pool: PendingPool = PendingPool { tok_base: TOK_DOCK_PEND_BASE, cap: MAX_DOCK_PENDING, max_line: 256, kind: KIND_DOCKER }
+    ctrl_pool: PendingPool = PendingPool { tok_base: TOK_CTRL_PEND_BASE, cap: MAX_CTRL_PENDING, max_line: 256, kind: KIND_CONTROL }
+    tcp_pool: PendingPool = PendingPool { tok_base: TOK_TCP_PEND_BASE, cap: MAX_TCP_PENDING, max_line: 256, kind: KIND_TCP }
+    exec_pool: PendingPool = PendingPool { tok_base: TOK_EXEC_PEND_BASE, cap: MAX_EXEC_PENDING, max_line: MAX_EXEC_LINE, kind: KIND_EXEC }
     dialing: Vec<Dialing> = []
-    relay: vm.Relay = vm.Relay.new()
+    dialing_active: u64 = 0
+    docker_relay: vm.Relay = vm.Relay.with_limits(DOCKER_RELAY_BASE, 128)
+    port_relay: vm.Relay = vm.Relay.with_limits(PORT_RELAY_BASE, 512)
+    docker_armed: bool = true
+    ctrl_armed: bool = true
+    tcp_armed: bool = true
+    exec_armed: bool = true
+    docker_paused_logged: bool = false
+    port_paused_logged: bool = false
     before: Counters = Counters {}
     last: Option<Reading> = .None
     nat_ports: Vec<u16> = []
     turn: u64 = 0
     known_err: str = ""
+}
+
+fn sync_agent_budgets(mut st: ServeState) needs { std.sys.Fs } {
+    let text = read("/proc/self/limits")
+    let (dmax, pmax) = vm.relay_budgets(vm.parse_nofile_limit(text))
+    st.docker_relay.set_max_slots(dmax)
+    st.port_relay.set_max_slots(pmax)
 }
 
 fn read_nat_ports() -> Vec<u16> needs { std.sys.Fs, std.sys.Process } {
@@ -82,9 +126,9 @@ fn hist_worker(jobs: std.sync.Channel<HistJob>) needs { std.sys.Fs, std.sys.Net 
     }
 }
 
-fn exec_worker(jobs: std.sync.Channel<i32>, permits: std.sync.Channel<u8>, token: str, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, PtySys } {
-    while (try std.sync.Channel.recv(jobs)).ok() is .Some(raw) {
-        handle_exec(std.os.from_raw(raw), token, base_env.view_of())
+fn exec_worker(jobs: std.sync.Channel<ExecJob>, permits: std.sync.Channel<u8>, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, PtySys } {
+    while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
+        handle_exec_job(job, base_env.view_of())
         let _ = std.sync.Channel.try_send(permits, 1)
     }
 }
@@ -100,68 +144,124 @@ fn strip_auth_prefix(line: str, expected: str) -> Option<str> {
     .Some(trimmed[idx + 1..trimmed.len()].trim())
 }
 
-fn close_pending(mut poller: std.sys.Poller, mut p: Pending) needs { std.sys.Poll, std.sys.Fs } {
-    if !p.active { return }
-    p.active = false
-    let raw = p.raw
-    p.raw = -1
+fn close_pool_slot(mut poller: std.sys.Poller, mut pool: PendingPool, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
+    if slot >= pool.slots.len() || !pool.slots[slot].active { return }
+    pool.slots[slot].active = false
+    if pool.active > 0 { pool.active -= 1 }
+    let raw = pool.slots[slot].raw
+    pool.slots[slot].raw = -1
     vm.deregister_and_close(mut poller, raw)
-    p.buf.clear()
+    pool.slots[slot].buf.clear()
 }
 
-fn close_dialing(mut poller: std.sys.Poller, mut d: Dialing, send_err: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    if !d.active { return }
-    d.active = false
-    if d.target_raw >= 0 {
-        let traw = d.target_raw
-        d.target_raw = -1
-        let _ = (try std.sys.Poll.deregister(mut poller, traw)).is_ok()
-        std.sys.close_quiet(std.os.from_raw(traw))
-    }
-    if d.client_raw >= 0 {
-        let craw = d.client_raw
-        d.client_raw = -1
-        if send_err { send_text_and_close(std.os.from_raw(craw), "err\n") }
-        else { std.sys.close_quiet(std.os.from_raw(craw)) }
-    }
-    d.tail.clear()
+fn close_pool_all(mut poller: std.sys.Poller, mut pool: PendingPool) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..pool.slots.len() { close_pool_slot(mut poller, mut pool, i) }
 }
 
-fn add_pending(mut st: ServeState, mut poller: std.sys.Poller, move fd: std.os.Fd, kind: u8, now: u64) needs { std.sys.Poll, std.sys.Fs } {
-    let slot: u64 = MAX_PENDING
-    for i in 0..st.pending.len() {
-        if !st.pending[i].active { slot = i; break }
+fn close_dialing(mut st: ServeState, mut poller: std.sys.Poller, slot: u64, send_err: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    if slot >= st.dialing.len() || !st.dialing[slot].active { return }
+    st.dialing[slot].active = false
+    if st.dialing_active > 0 { st.dialing_active -= 1 }
+    let traw = st.dialing[slot].target_raw
+    st.dialing[slot].target_raw = -1
+    vm.deregister_and_close(mut poller, traw)
+    let craw = st.dialing[slot].client_raw
+    st.dialing[slot].client_raw = -1
+    if craw >= 0 {
+        let client = std.os.from_raw(craw)
+        if send_err { send_text_and_close(move client, "err\n") }
+        else { std.sys.close_quiet(move client) }
     }
-    if slot == MAX_PENDING {
-        if st.pending.len() >= MAX_PENDING { std.sys.close_quiet(move fd); return }
-        slot = st.pending.len()
-        st.pending.push(Pending {})
+    st.dialing[slot].tail.clear()
+}
+
+fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    close_pool_all(mut poller, mut st.docker_pool)
+    close_pool_all(mut poller, mut st.ctrl_pool)
+    close_pool_all(mut poller, mut st.tcp_pool)
+    close_pool_all(mut poller, mut st.exec_pool)
+    for i in 0..st.dialing.len() { close_dialing(mut st, mut poller, i, false) }
+    if st.docker_relay.active_count() > 0 { st.docker_relay.close_all(mut poller) }
+    if st.port_relay.active_count() > 0 { st.port_relay.close_all(mut poller) }
+}
+
+priv fn set_serve_armed(mut poller: std.sys.Poller, ln: std.os.Fd, tok: u64, want: bool, mut armed: bool) needs { std.sys.Poll } {
+    if want == armed { return }
+    armed = vm.set_fd_armed(mut poller, ln.borrow().raw_fd(), tok, want)
+}
+
+fn sync_serve_listeners(
+    mut st: ServeState,
+    mut poller: std.sys.Poller,
+    docker_ln: std.os.Fd,
+    control_ln: std.os.Fd,
+    tcp_ln: std.os.Fd,
+    exec_ln: std.os.Fd,
+) needs { std.sys.Poll, std.sys.Stdio } {
+    let want_dock = st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_capacity()
+    set_serve_armed(mut poller, docker_ln, TOK_DOCKER, want_dock, mut st.docker_armed)
+    if !want_dock && !st.docker_paused_logged {
+        log("docker relay limit reached; pausing accepts")
+        st.docker_paused_logged = true
+    } else if want_dock {
+        st.docker_paused_logged = false
+    }
+
+    let want_ctrl = st.ctrl_pool.active < st.ctrl_pool.cap
+    set_serve_armed(mut poller, control_ln, TOK_CONTROL, want_ctrl, mut st.ctrl_armed)
+
+    let want_tcp = st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_capacity()
+    set_serve_armed(mut poller, tcp_ln, TOK_TCP, want_tcp, mut st.tcp_armed)
+    if !want_tcp && !st.port_paused_logged {
+        log("port forward limit reached; pausing accepts")
+        st.port_paused_logged = true
+    } else if want_tcp {
+        st.port_paused_logged = false
+    }
+
+    let want_exec = st.exec_pool.active < st.exec_pool.cap
+    set_serve_armed(mut poller, exec_ln, TOK_EXEC, want_exec, mut st.exec_armed)
+}
+
+fn add_pool_client(mut poller: std.sys.Poller, mut pool: PendingPool, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
+        std.sys.close_quiet(move fd)
+        return
+    }
+    let slot: u64 = pool.cap
+    for i in 0..pool.slots.len() {
+        if !pool.slots[i].active { slot = i; break }
+    }
+    if slot == pool.cap {
+        if pool.slots.len() >= pool.cap {
+            std.sys.close_quiet(move fd)
+            return
+        }
+        slot = pool.slots.len()
+        pool.slots.push(Pending {})
     }
     let raw = std.os.into_raw(move fd)
-    let reg = (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOK_PENDING_BASE + slot }, std.sys.Interest.of(.Readable))).is_ok()
-    if !reg { std.sys.close_quiet(std.os.from_raw(raw)); return }
-    st.pending[slot] = Pending {
-        active: true, raw: raw, kind: kind,
-        deadline: now + HANDSHAKE_TIMEOUT_NS, buf: std.bytes.Bytes.new()
+    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: pool.tok_base + slot }, std.sys.Interest.of(.Readable))).is_err() {
+        std.sys.close_quiet(std.os.from_raw(raw))
+        return
     }
+    pool.slots[slot] = Pending { active: true, raw: raw, deadline: now + HANDSHAKE_TIMEOUT_NS, buf: std.bytes.Bytes.new() }
+    pool.active += 1
 }
 
 fn finish_tcp_relay(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, move target: std.os.Fd, tail: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let ready = try {
+    let ok = try {
         std.sys.Net.set_nonblocking(client, false)?
         std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())?
-        if tail.len > 0 {
-            std.sys.Net.set_nonblocking(target, false)?
-            std.sys.Net.send(target, tail)?
-        }
+        if tail.len > 0 { std.sys.Net.send(target, tail)? }
         true
     } catch { std.sys.IoError { .. } => false }
-    if !ready {
+    if !ok {
         std.sys.close_quiet(move client)
         std.sys.close_quiet(move target)
         return
     }
-    let _ = (try st.relay.add(mut poller, move client, move target)).is_ok()
+    let _ = (try st.port_relay.add(mut poller, move client, move target)).is_ok()
 }
 
 fn start_loopback_dial(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, port: u16, tried_v6: bool, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
@@ -196,6 +296,7 @@ fn start_loopback_dial(mut st: ServeState, mut poller: std.sys.Poller, move clie
                 active: true, client_raw: std.os.into_raw(move client), target_raw: traw,
                 port: port, tried_v6: tried_v6, deadline: now + DIAL_TIMEOUT_NS, tail: tail
             }
+            st.dialing_active += 1
         },
         .Err(_) => {
             if !tried_v6 { start_loopback_dial(mut st, mut poller, move client, port, true, move tail, now) }
@@ -215,6 +316,7 @@ fn step_dialing(mut st: ServeState, mut poller: std.sys.Poller, slot: u64, now: 
     st.dialing[slot].client_raw = -1
     st.dialing[slot].target_raw = -1
     st.dialing[slot].tail.clear()
+    if st.dialing_active > 0 { st.dialing_active -= 1 }
     let _ = (try std.sys.Poll.deregister(mut poller, traw)).is_ok()
 
     let target = std.os.from_raw(traw)
@@ -241,7 +343,7 @@ fn connect_docker_relay(mut st: ServeState, mut poller: std.sys.Poller, move cli
         std.sys.close_quiet(move target)
         return
     }
-    let _ = (try st.relay.add(mut poller, move client, move target)).is_ok()
+    let _ = (try st.docker_relay.add(mut poller, move client, move target)).is_ok()
 }
 
 fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
@@ -251,9 +353,60 @@ fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
     .None
 }
 
-fn dispatch_pending(mut st: ServeState, mut poller: std.sys.Poller, hist_q: std.sync.Channel<HistJob>, kind: u8, raw: i32, line: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+fn dispatch_exec_line(
+    st: ServeState,
+    exec_q: std.sync.Channel<ExecJob>,
+    permits: std.sync.Channel<u8>,
+    raw: i32,
+    line: str,
+    move tail: Vec<u8>,
+) needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let req = try { std.json.decode<vm.ExecRequest>(line)? } catch {
+        std.json.Bad { .. } => {
+            send_error_frame(fd, "invalid exec request")
+            std.sys.close_quiet(move fd)
+            return
+        },
+    }
+    if st.token.is_empty() || !vm.token_eq(req.token, st.token) {
+        send_error_frame(fd, "unauthorized")
+        std.sys.close_quiet(move fd)
+        return
+    }
+    if std.sync.Channel.try_recv(permits) is .Err(_) {
+        send_error_frame(fd, "too many concurrent guest sessions")
+        std.sys.close_quiet(move fd)
+        return
+    }
+    let out_raw = std.os.into_raw(move fd)
+    if std.sync.Channel.try_send(exec_q, ExecJob { raw: out_raw, req: req, tail: tail }) is .Err(_) {
+        let _ = std.sync.Channel.try_send(permits, 1)
+        std.sys.close_quiet(std.os.from_raw(out_raw))
+    }
+}
+
+fn dispatch_pending(
+    mut st: ServeState,
+    mut poller: std.sys.Poller,
+    hist_q: std.sync.Channel<HistJob>,
+    exec_q: std.sync.Channel<ExecJob>,
+    permits: std.sync.Channel<u8>,
+    kind: u8,
+    raw: i32,
+    line: str,
+    move tail: Vec<u8>,
+    now: u64,
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+    if kind == KIND_EXEC {
+        dispatch_exec_line(st, exec_q, permits, raw, line, move tail)
+        return
+    }
     if kind == KIND_DOCKER {
-        if !vm.token_eq(line.trim(), st.token) { std.sys.close_quiet(std.os.from_raw(raw)); return }
+        if st.token.is_empty() || !vm.token_eq(line.trim(), st.token) {
+            std.sys.close_quiet(std.os.from_raw(raw))
+            return
+        }
         connect_docker_relay(mut st, mut poller, std.os.from_raw(raw), tail.view_of())
         return
     }
@@ -282,38 +435,45 @@ fn dispatch_pending(mut st: ServeState, mut poller: std.sys.Poller, hist_q: std.
     send_text_and_close(std.os.from_raw(raw), reply)
 }
 
-fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, hist_q: std.sync.Channel<HistJob>, slot: u64, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process } {
-    if slot >= st.pending.len() || !st.pending[slot].active { return }
-    let raw = st.pending[slot].raw
+struct ReadyLine {
+    kind: u8
+    raw: i32
+    line: str
+    tail: Vec<u8>
+}
+
+fn step_pool_slot(mut poller: std.sys.Poller, mut pool: PendingPool, slot: u64) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if slot >= pool.slots.len() || !pool.slots[slot].active { return .None }
+    let raw = pool.slots[slot].raw
     let fd = std.os.from_raw(raw)
-    let room = less(MAX_HANDSHAKE, st.pending[slot].buf.len())
-    let read_res = try std.sys.Net.recv_upto(fd, mut st.pending[slot].buf, room)
+    let room = less(pool.max_line, pool.slots[slot].buf.len())
+    let read_res = try std.sys.Net.recv_upto(fd, mut pool.slots[slot].buf, room)
     let _ = std.os.into_raw(move fd)
     let hit_eof = match read_res {
         .Ok(0) => true,
         .Ok(_) => false,
         .Err(e) => !(e.kind is .WouldBlock),
     }
-    let nl = find_newline(st.pending[slot].buf)
+    let nl = find_newline(pool.slots[slot].buf)
     if nl is .None {
-        if hit_eof || st.pending[slot].buf.len() >= MAX_HANDSHAKE {
-            close_pending(mut poller, mut st.pending[slot])
+        if hit_eof || pool.slots[slot].buf.len() >= pool.max_line {
+            close_pool_slot(mut poller, mut pool, slot)
         }
-        return
+        return .None
     }
     let idx = nl ?? 0
-    let parsed_line = (try st.pending[slot].buf.to_str_range(0, idx)).ok()
+    let parsed_line = (try pool.slots[slot].buf.to_str_range(0, idx)).ok()
     let tail: Vec<u8> = []
-    if idx + 1 < st.pending[slot].buf.len() {
-        for b in st.pending[slot].buf.view_range(idx + 1, st.pending[slot].buf.len()) { tail.push(b) }
+    if idx + 1 < pool.slots[slot].buf.len() {
+        for b in pool.slots[slot].buf.view_range(idx + 1, pool.slots[slot].buf.len()) { tail.push(b) }
     }
-    let kind = st.pending[slot].kind
-    st.pending[slot].active = false
-    st.pending[slot].raw = -1
-    st.pending[slot].buf.clear()
+    pool.slots[slot].active = false
+    pool.slots[slot].raw = -1
+    pool.slots[slot].buf.clear()
+    if pool.active > 0 { pool.active -= 1 }
     let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
-    let .Some(line) = parsed_line else { std.sys.close_quiet(std.os.from_raw(raw)); return }
-    dispatch_pending(mut st, mut poller, hist_q, kind, raw, line, move tail, now)
+    let .Some(line) = parsed_line else { std.sys.close_quiet(std.os.from_raw(raw)); return .None }
+    .Some(ReadyLine { kind: pool.kind, raw: raw, line: line, tail: tail })
 }
 
 fn accept_allowed(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Fs, VsockListenSys } {
@@ -327,34 +487,15 @@ fn accept_allowed(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.s
     }
 }
 
-fn accept_docker(mut st: ServeState, mut poller: std.sys.Poller, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
-    while accept_allowed(ln) is .Some(client) {
-        add_pending(mut st, mut poller, move client, KIND_DOCKER, now)
-    }
-}
-
-fn accept_exec(ln: std.os.Fd, exec_q: std.sync.Channel<i32>, permits: std.sync.Channel<u8>) needs { std.sys.Net, std.sys.Fs, VsockListenSys } {
-    while accept_allowed(ln) is .Some(client) {
-        if std.sync.Channel.try_recv(permits) is .Err(_) {
-            send_error_frame(client, "too many concurrent guest sessions")
-            std.sys.close_quiet(move client)
-            continue
-        }
-        let raw = std.os.into_raw(move client)
-        if std.sync.Channel.try_send(exec_q, raw) is .Err(_) {
-            let _ = std.sync.Channel.try_send(permits, 1)
-            std.sys.close_quiet(std.os.from_raw(raw))
-        }
-    }
-}
-
-fn accept_handshake(mut st: ServeState, mut poller: std.sys.Poller, ln: std.os.Fd, kind: u8, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
-    while accept_allowed(ln) is .Some(client) {
-        add_pending(mut st, mut poller, move client, kind, now)
+fn accept_into_pool(mut poller: std.sys.Poller, mut pool: PendingPool, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
+    while pool.active < pool.cap {
+        let .Some(client) = accept_allowed(ln) else { break }
+        add_pool_client(mut poller, mut pool, move client, now)
     }
 }
 
 fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, DiskSys } {
+    sync_agent_budgets(mut st)
     let now = count(st.before)
     let reading = compare(st.before, now)
     reading.stopped = stopped
@@ -369,19 +510,40 @@ fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool)
     if !stopped { st.nat_ports = read_nat_ports() }
 }
 
-fn sweep_serve(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    for p in mut st.pending {
-        if p.active && now >= p.deadline { close_pending(mut poller, mut p) }
-    }
-    for d in mut st.dialing {
-        if d.active && now >= d.deadline { close_dialing(mut poller, mut d, true) }
+fn sweep_pool(mut poller: std.sys.Poller, mut pool: PendingPool, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..pool.slots.len() {
+        if pool.slots[i].active && now >= pool.slots[i].deadline {
+            close_pool_slot(mut poller, mut pool, i)
+        }
     }
 }
 
-fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    for p in mut st.pending { close_pending(mut poller, mut p) }
-    for d in mut st.dialing { close_dialing(mut poller, mut d, false) }
-    st.relay.close_all(mut poller)
+fn sweep_serve(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
+    sweep_pool(mut poller, mut st.docker_pool, now)
+    sweep_pool(mut poller, mut st.ctrl_pool, now)
+    sweep_pool(mut poller, mut st.tcp_pool, now)
+    sweep_pool(mut poller, mut st.exec_pool, now)
+    for i in 0..st.dialing.len() {
+        if st.dialing[i].active && now >= st.dialing[i].deadline {
+            close_dialing(mut st, mut poller, i, true)
+        }
+    }
+}
+
+fn dispatch_pool_event(mut st: ServeState, mut poller: std.sys.Poller, tok: u64) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if tok >= TOK_DOCK_PEND_BASE && tok < TOK_DOCK_PEND_BASE + MAX_DOCK_PENDING {
+        return step_pool_slot(mut poller, mut st.docker_pool, tok - TOK_DOCK_PEND_BASE)
+    }
+    if tok >= TOK_CTRL_PEND_BASE && tok < TOK_CTRL_PEND_BASE + MAX_CTRL_PENDING {
+        return step_pool_slot(mut poller, mut st.ctrl_pool, tok - TOK_CTRL_PEND_BASE)
+    }
+    if tok >= TOK_TCP_PEND_BASE && tok < TOK_TCP_PEND_BASE + MAX_TCP_PENDING {
+        return step_pool_slot(mut poller, mut st.tcp_pool, tok - TOK_TCP_PEND_BASE)
+    }
+    if tok >= TOK_EXEC_PEND_BASE && tok < TOK_EXEC_PEND_BASE + MAX_EXEC_PENDING {
+        return step_pool_slot(mut poller, mut st.exec_pool, tok - TOK_EXEC_PEND_BASE)
+    }
+    .None
 }
 
 fn dispatch_serve_event(
@@ -393,22 +555,30 @@ fn dispatch_serve_event(
     tcp_ln: std.os.Fd,
     exec_ln: std.os.Fd,
     hist_q: std.sync.Channel<HistJob>,
-    exec_q: std.sync.Channel<i32>,
+    exec_q: std.sync.Channel<ExecJob>,
     permits: std.sync.Channel<u8>,
     ev: std.sys.PollEvent,
 ) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, VsockListenSys } fails { std.sys.IoError } {
-    if st.relay.handle(mut poller, ev) { return false }
+    if st.docker_relay.handle(mut poller, ev) || st.port_relay.handle(mut poller, ev) { return false }
     let tok = ev.token.raw
-    if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
     let now = std.sys.Clock.now()
-    if tok == TOK_DOCKER { accept_docker(mut st, mut poller, docker_ln, now) }
-    else if tok == TOK_CONTROL { accept_handshake(mut st, mut poller, control_ln, KIND_CONTROL, now) }
-    else if tok == TOK_TCP { accept_handshake(mut st, mut poller, tcp_ln, KIND_TCP, now) }
-    else if tok == TOK_EXEC { accept_exec(exec_ln, exec_q, permits) }
-    else if tok >= TOK_PENDING_BASE && tok < TOK_PENDING_BASE + MAX_PENDING {
-        step_pending(mut st, mut poller, hist_q, tok - TOK_PENDING_BASE, now)
+    if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
+    if tok == TOK_DOCKER {
+        if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
+        if st.docker_relay.has_capacity() { accept_into_pool(mut poller, mut st.docker_pool, docker_ln, now) }
+    } else if tok == TOK_CONTROL {
+        accept_into_pool(mut poller, mut st.ctrl_pool, control_ln, now)
+    } else if tok == TOK_TCP {
+        if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
+        if st.port_relay.has_capacity() && st.dialing_active < MAX_DIALING {
+            accept_into_pool(mut poller, mut st.tcp_pool, tcp_ln, now)
+        }
+    } else if tok == TOK_EXEC {
+        accept_into_pool(mut poller, mut st.exec_pool, exec_ln, now)
     } else if tok >= TOK_DIAL_BASE && tok < TOK_DIAL_BASE + MAX_DIALING {
         step_dialing(mut st, mut poller, tok - TOK_DIAL_BASE, now)
+    } else if dispatch_pool_event(mut st, mut poller, tok) is .Some(ready) {
+        dispatch_pending(mut st, mut poller, hist_q, exec_q, permits, ready.kind, ready.raw, ready.line, move ready.tail, now)
     }
     false
 }
@@ -423,10 +593,11 @@ fn serve_loop(
     exec_ln: std.os.Fd,
     record_q: std.sync.Channel<Line>,
     hist_q: std.sync.Channel<HistJob>,
-    exec_q: std.sync.Channel<i32>,
+    exec_q: std.sync.Channel<ExecJob>,
     permits: std.sync.Channel<u8>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, DiskSys, VsockListenSys } fails { std.sys.IoError } {
     let st = ServeState { token: token.clone(), before: count(Counters {}) }
+    sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []
     let next_tick = std.sys.Clock.now() + SECOND
@@ -437,6 +608,7 @@ fn serve_loop(
             sweep_serve(mut st, mut poller, now)
             next_tick = std.num.max(next_tick + SECOND, std.sys.Clock.now())
         }
+        sync_serve_listeners(mut st, mut poller, docker_ln, control_ln, tcp_ln, exec_ln)
         let wait_ns = less(next_tick, std.sys.Clock.now())
         let n = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         for i in 0..n {
@@ -464,13 +636,13 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
         if std.sys.Signals.poll_fd(watch) is .Some(sfd) {
             std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))?
         }
-        let docker_ln = vsock_listen(vm.CID_ANY, vm.PORT_DOCKER, 128, true)?
+        let docker_ln = vsock_listen(vm.CID_ANY, vm.PORT_DOCKER, 512, true)?
         defer std.sys.close_quiet(move docker_ln)
-        let control_ln = vsock_listen(vm.CID_ANY, vm.PORT_CONTROL, 32, true)?
+        let control_ln = vsock_listen(vm.CID_ANY, vm.PORT_CONTROL, 128, true)?
         defer std.sys.close_quiet(move control_ln)
-        let tcp_ln = vsock_listen(vm.CID_ANY, vm.PORT_TCP, 128, true)?
+        let tcp_ln = vsock_listen(vm.CID_ANY, vm.PORT_TCP, 512, true)?
         defer std.sys.close_quiet(move tcp_ln)
-        let exec_ln = vsock_listen(vm.CID_ANY, vm.PORT_EXEC, 32, true)?
+        let exec_ln = vsock_listen(vm.CID_ANY, vm.PORT_EXEC, 128, true)?
         defer std.sys.close_quiet(move exec_ln)
 
         std.sys.Poll.register_fd(mut poller, docker_ln.borrow(), std.sys.Token { raw: TOK_DOCKER }, std.sys.Interest.of(.Readable))?
@@ -483,7 +655,7 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
         defer std.sync.Channel.release(move record_q)
         let hist_q: std.sync.Channel<HistJob> = std.sync.Channel.new(16)
         defer std.sync.Channel.release(move hist_q)
-        let exec_q: std.sync.Channel<i32> = std.sync.Channel.new(EXEC_WORKERS)
+        let exec_q: std.sync.Channel<ExecJob> = std.sync.Channel.new(EXEC_WORKERS)
         defer std.sync.Channel.release(move exec_q)
         let permits: std.sync.Channel<u8> = std.sync.Channel.new(EXEC_WORKERS)
         defer std.sync.Channel.release(move permits)
@@ -496,22 +668,22 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
             let writer = fork { store(record_q) }
             let h1 = fork { hist_worker(hist_q) }
             let h2 = fork { hist_worker(hist_q) }
-            let e1 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e2 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e3 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e4 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e5 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e6 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e7 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e8 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e9 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e10 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e11 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e12 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e13 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e14 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e15 = fork { exec_worker(exec_q, permits, token, base_env) }
-            let e16 = fork { exec_worker(exec_q, permits, token, base_env) }
+            let e1 = fork { exec_worker(exec_q, permits, base_env) }
+            let e2 = fork { exec_worker(exec_q, permits, base_env) }
+            let e3 = fork { exec_worker(exec_q, permits, base_env) }
+            let e4 = fork { exec_worker(exec_q, permits, base_env) }
+            let e5 = fork { exec_worker(exec_q, permits, base_env) }
+            let e6 = fork { exec_worker(exec_q, permits, base_env) }
+            let e7 = fork { exec_worker(exec_q, permits, base_env) }
+            let e8 = fork { exec_worker(exec_q, permits, base_env) }
+            let e9 = fork { exec_worker(exec_q, permits, base_env) }
+            let e10 = fork { exec_worker(exec_q, permits, base_env) }
+            let e11 = fork { exec_worker(exec_q, permits, base_env) }
+            let e12 = fork { exec_worker(exec_q, permits, base_env) }
+            let e13 = fork { exec_worker(exec_q, permits, base_env) }
+            let e14 = fork { exec_worker(exec_q, permits, base_env) }
+            let e15 = fork { exec_worker(exec_q, permits, base_env) }
+            let e16 = fork { exec_worker(exec_q, permits, base_env) }
             let end = try serve_loop(token, watch, mut poller, docker_ln, control_ln, tcp_ln, exec_ln, record_q, hist_q, exec_q, permits)
             std.sync.Channel.close(exec_q)
             std.sync.Channel.close(hist_q)

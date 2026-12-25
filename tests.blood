@@ -108,7 +108,13 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     let script = base_user_data()
     assert script.contains("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
     assert script.contains("VIAL_BASE_OK")
+    assert script.contains("/dev/ttyAMA0")
     assert !script.contains("get.docker.com")
+    assert native_unit_name("web", "/root/a") != native_unit_name("web", "/root/b")
+    assert transient_unit_name("web", "/root/a") != transient_unit_name("web", "/root/b")
+    assert vm.parse_nofile_limit("Limit Soft Hard Units\nMax open files            1024                 524288               files\n") == 1024
+    assert vm.relay_budgets(1024) == (108, 324)
+    assert vm.relay_budgets(1_048_576) == (1024, 3072)
     assert next_cid([]) == 10
     assert next_cid([10, 11, 13]) == 12
     let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b", "/data"] }

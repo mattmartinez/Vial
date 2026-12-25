@@ -6,6 +6,7 @@ const TTY_TOK_SIGNAL: u64 = 3
 const TTY_POLL_NS: u64 = 100_000_000
 const PIPE_POLL_NS: u64 = 50_000_000
 const HOST_OUT_LIMIT: u64 = 65_536
+const EXEC_START_TIMEOUT_NS: u64 = 5_000_000_000
 
 struct HostStream {
     in_buf: std.bytes.Bytes = std.bytes.Bytes.new()
@@ -15,6 +16,8 @@ struct HostStream {
     stdin_polled: bool = false
     stdin_armed: bool = false
     write_armed: bool = false
+    started: bool = false
+    start_deadline: u64 = 0
 }
 
 fn current_winsize() -> (u16, u16) needs { std.sys.Tty } {
@@ -41,18 +44,21 @@ fn leave_raw_stdin(mode: Option<std.sys.TtyMode>) needs { std.sys.Tty } {
     let _ = std.os.into_raw(move stdin_fd)
 }
 
-fn drain_exec_frames(fd: std.os.Fd, mut buf: std.bytes.Bytes) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
-    match try std.sys.Net.recv_upto(fd, mut buf, 32_768) {
+fn drain_exec_frames(fd: std.os.Fd, mut st: HostStream) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
+    match try std.sys.Net.recv_upto(fd, mut st.sock_buf, 32_768) {
         .Ok(0) => return .Some(1),
         .Ok(_) => (),
         .Err(e) => if !(e.kind is .WouldBlock) { return .Some(1) },
     }
     loop {
-        match vm.pop_frame(mut buf) {
+        match vm.pop_frame(mut st.sock_buf) {
             .NeedMore => return .None,
             .Invalid => return .Some(1),
             .Ready { frame } => {
-                if frame.tag == vm.FRAME_STDOUT && !frame.data.is_empty() {
+                st.started = true
+                if frame.tag == vm.FRAME_READY {
+                    continue
+                } else if frame.tag == vm.FRAME_STDOUT && !frame.data.is_empty() {
                     if (try std.sys.Stdio.write_out(frame.data.view_of())).is_err() { return .Some(141) }
                 } else if frame.tag == vm.FRAME_STDERR && !frame.data.is_empty() {
                     let _ = (try std.sys.Stdio.write_err_bytes(frame.data.view_of())).is_ok()
@@ -103,7 +109,7 @@ fn queue_stdin_chunk(fd: std.os.Fd, mut st: HostStream, max_bytes: u64) -> bool 
 fn step_sock_event(fd: std.os.Fd, mut st: HostStream, ev: std.sys.PollEvent) -> Option<u8> needs { std.sys.Net, std.sys.Stdio } {
     if ev.writable && !vm.flush_nonblocking(fd, mut st.out_q) { return .Some(1) }
     if ev.readable || ev.hangup || ev.error {
-        return drain_exec_frames(fd, mut st.sock_buf)
+        return drain_exec_frames(fd, mut st)
     }
     .None
 }
@@ -130,12 +136,16 @@ fn sync_tty_resize(fd: std.os.Fd, mut st: HostStream, mut last_cols: u16, mut la
     vm.flush_nonblocking(fd, mut st.out_q)
 }
 
-fn tty_relay_loop(fd: std.os.Fd, watch: std.sys.SignalWatcher, mut poller: std.sys.Poller, cols: u16, rows: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
-    let st = HostStream { stdin_open: true, stdin_polled: true, stdin_armed: true }
+fn tty_relay_loop(fd: std.os.Fd, watch: std.sys.SignalWatcher, mut poller: std.sys.Poller, cols: u16, rows: u16) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+    let st = HostStream {
+        stdin_open: true, stdin_polled: true, stdin_armed: true,
+        start_deadline: std.sys.Clock.now() + EXEC_START_TIMEOUT_NS
+    }
     let events: Vec<std.sys.PollEvent> = []
     let last_cols = cols
     let last_rows = rows
     loop {
+        if !st.started && std.sys.Clock.now() >= st.start_deadline { return error("Guest agent did not respond.") }
         sync_host_poll(fd, mut poller, mut st)
         let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(TTY_POLL_NS))).ok() ?? 0
         for i in 0..n {
@@ -168,11 +178,11 @@ fn open_exec_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Net
     .None
 }
 
-fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
     let (cols, rows) = current_winsize()
     let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: true, cols: cols, rows: rows }
     if !send_exec_req(fd, req, "Could not send interactive exec request.") { return 1 }
-    let watch = match try std.sys.Signals.open([.Term, .Hup]) {
+    let watch = match try std.sys.Signals.open([.Term, .Hup, .Int]) {
         .Ok(w) => w,
         .Err(_) => return 1,
     }
@@ -203,9 +213,10 @@ fn dispatch_pipe_event(fd: std.os.Fd, mut st: HostStream, ev: std.sys.PollEvent)
     .None
 }
 
-fn pipe_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+fn pipe_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let events: Vec<std.sys.PollEvent> = []
     loop {
+        if !st.started && std.sys.Clock.now() >= st.start_deadline { return error("Guest agent did not respond.") }
         let direct_stdin = st.stdin_open && !st.stdin_polled && st.out_q.len() < HOST_OUT_LIMIT
         if direct_stdin && !queue_stdin_chunk(fd, mut st, 32_768) { return 1 }
         sync_host_poll(fd, mut poller, mut st)
@@ -217,13 +228,16 @@ fn pipe_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream
     }
 }
 
-fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Stdio } {
+fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: false }
     if !send_exec_req(fd, req, "Could not send exec request.") { return 1 }
     let .Some(poller) = open_exec_poller(fd) else { return 1 }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
 
-    let st = HostStream { stdin_open: !std.sys.Stdio.is_tty(0) }
+    let st = HostStream {
+        stdin_open: !std.sys.Stdio.is_tty(0),
+        start_deadline: std.sys.Clock.now() + EXEC_START_TIMEOUT_NS
+    }
     if !st.stdin_open {
         vm.push_frame(mut st.out_q, vm.FRAME_STDIN_EOF, [])
         let _ = vm.flush_nonblocking(fd, mut st.out_q)

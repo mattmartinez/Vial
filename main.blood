@@ -87,7 +87,7 @@ fn configure(options: [str]) -> Option<Config> {
     .Some(c)
 }
 
-fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, VsockConnectSys } {
+fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     if use_native() {
         let result = native_boot(name)
         if result.code != 0 { return finish(result) }
@@ -154,6 +154,7 @@ fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sy
     }
     if !args.is_empty() { return reconfigure(p, args) }
     if p.state == "Running" {
+        if native && !is_daemon_locked(native_dir(p.name)) { return start(p.name) }
         if !native { prepare(p.name) }
         say("${p.name} is running")
         return 0
@@ -237,7 +238,7 @@ fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.s
     finish(run(argv, true))
 }
 
-fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Net, std.sys.Poll, VsockConnectSys } {
+fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     let .Some(cfg) = configure(args) else { return error(option_help()) }
     if p.state != "Stopped" { return error("Run vial stop ${p.name} before changing its resources.") }
     if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }

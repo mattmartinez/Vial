@@ -8,6 +8,7 @@ pub const FRAME_STDOUT: u8 = 1
 pub const FRAME_STDERR: u8 = 2
 pub const FRAME_EXIT: u8 = 3
 pub const FRAME_ERR: u8 = 4
+pub const FRAME_READY: u8 = 5
 
 pub const MAX_FRAME: u64 = 1_048_576
 pub const CHUNK_SIZE: u64 = 65_536
@@ -247,8 +248,24 @@ pub fn read_all_timeout(fd: std.os.Fd, max_bytes: u64, timeout_ns: u64) -> Optio
     .Some(buf.into_str_lossy())
 }
 
+pub fn read_frame_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<Frame> needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + timeout_ns
+    if !wait_readable(fd, deadline) { return .None }
+    (try read_frame(fd)).ok() ?? .None
+}
+
 pub fn deregister_and_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Fs } {
     if raw < 0 { return }
     let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
     std.sys.close_quiet(std.os.from_raw(raw))
+}
+
+pub fn set_fd_armed(mut poller: std.sys.Poller, raw: i32, tok: u64, want: bool) -> bool needs { std.sys.Poll } {
+    if raw < 0 { return false }
+    if want {
+        (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: tok }, std.sys.Interest.of(.Readable))).is_ok()
+    } else {
+        let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+        false
+    }
 }

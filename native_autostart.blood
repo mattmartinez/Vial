@@ -1,10 +1,25 @@
 namespace vial
 
-fn native_unit_name(name: str) -> str { "vial-native-$name.service" }
-fn transient_unit_name(name: str) -> str { "vial-run-$name.service" }
+@overflow(wrap)
+fn fnv1a_root(root: str) -> u32 {
+    let h: u32 = 2166136261
+    for b in std.bytes.of_str(root) {
+        h = (h ^ b.to_u32()) * 16777619
+    }
+    h
+}
 
-fn native_login_unit(name: str) -> str needs { std.sys.Env } {
-    std.path.join(std.sys.config_dir() ?? "/", "systemd/user/${native_unit_name(name)}")
+fn root_tag(root: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_hex(fnv1a_root(root).to_u64(), 8, .Lower)
+    out.into_str_lossy()
+}
+
+fn native_unit_name(name: str, root: str) -> str { "vial-native-$name-${root_tag(root)}.service" }
+fn transient_unit_name(name: str, root: str) -> str { "vial-run-$name-${root_tag(root)}.service" }
+
+fn native_login_unit(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(std.sys.config_dir() ?? "/", "systemd/user/${native_unit_name(name, native_root())}")
 }
 
 fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
@@ -36,7 +51,8 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
     if !(std.os.target() is .Linux) {
         return Reply { code: 1, err: "Native autostart currently runs on Linux hosts." }
     }
-    let unit = native_unit_name(name)
+    let root = native_root()
+    let unit = native_unit_name(name, root)
     let path = native_login_unit(name)
     if !on {
         let _ = run(["systemctl", "--user", "disable", unit.clone()], false)
@@ -45,7 +61,6 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
     }
     let dir = std.path.parent(path) ?? "/"
     let self_bin = std.sys.Process.self_path() ?? "vial"
-    let root = native_root()
     try {
         std.sys.Fs.make_dir_all(dir)?
         std.sys.Fs.write_atomic(path, std.bytes.of_str(native_unit_text(name, self_bin, root)).view_of())?
@@ -61,7 +76,8 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
 
 fn native_kill_login_job(name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     if !(std.os.target() is .Linux) { return }
-    for unit in [native_unit_name(name), transient_unit_name(name)] {
+    let root = native_root()
+    for unit in [native_unit_name(name, root), transient_unit_name(name, root)] {
         let _ = run(["systemctl", "--user", "disable", unit.clone()], false)
         let _ = run(["systemctl", "--user", "stop", "--no-block", unit.clone()], false)
         let _ = run(["systemctl", "--user", "kill", "--signal=KILL", unit.clone()], false)

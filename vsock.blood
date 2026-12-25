@@ -1,8 +1,45 @@
 namespace vial
 
+const SOL_SOCKET_LINUX: i32 = 1
+const SO_ERROR_LINUX: i32 = 4
+
 shareable extern service VsockConnectSys {
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn connect(fd: i32, addr: vm.SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn getsockopt(fd: i32, level: i32, optname: i32, @ptr mut optval: [i32], @ptr mut optlen: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+}
+
+fn vsock_connect_finish(fd: std.os.Fd) -> bool needs { VsockConnectSys } {
+    let err: [i32; 1] = [0]
+    let len: [u32; 1] = [4]
+    let ok = try {
+        let _ = VsockConnectSys.getsockopt(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, SO_ERROR_LINUX, mut err, mut len)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    ok && err[0] == 0
+}
+
+enum VsockStart {
+    Connected { fd: std.os.Fd }
+    InProgress { fd: std.os.Fd }
+}
+
+fn vsock_connect_start(cid: u32, port: u32) -> VsockStart needs { VsockConnectSys, std.sys.Fs } fails { std.sys.IoError } {
+    let label = "vsock:$cid:$port"
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
+    let raw = try { VsockConnectSys.socket(vm.AF_VSOCK, vm.SOCK_STREAM | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, 0)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.close_quiet(move fd)
+    let addr = vm.vm_addr(cid, port)
+    let connected: bool = try {
+        let _ = VsockConnectSys.connect(fd.borrow().raw_fd(), addr, vm.SOCKADDR_VM_LEN)?
+        true
+    } catch {
+        std.os.Errno { code } => if code == std.os.EINPROGRESS { false } else { fail std.sys.io_of(code, label) },
+    }
+    if connected { .Connected { fd: fd } } else { .InProgress { fd: fd } }
 }
 
 fn vsock_connect(cid: u32, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Fs } fails { std.sys.IoError } {

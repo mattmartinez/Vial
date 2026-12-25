@@ -1,8 +1,9 @@
 namespace vm
 
-pub const RELAY_TOKEN_BASE: u64 = 1_000_000
+pub const RELAY_TOKEN_BASE: u64 = 1_000_000_000_000
+pub const RELAY_TOKEN_SPAN: u64 = 1_000_000_000_000
 const BUF_CAP: u64 = 65_536
-const MAX_SLOTS: u64 = 400
+const DEFAULT_MAX_SLOTS: u64 = 400
 const SLOT_MASK: u64 = 65_535
 
 const WATCH_NONE: u8 = 0
@@ -26,6 +27,8 @@ struct Pair {
 }
 
 pub struct Relay {
+    priv token_base: u64 = RELAY_TOKEN_BASE
+    priv max_slots: u64 = DEFAULT_MAX_SLOTS
     priv slots: Vec<Pair> = []
     priv free_slots: Vec<u64> = []
     priv next_gen: u64 = 0
@@ -34,7 +37,35 @@ pub struct Relay {
 
 pub fn Relay.new() -> Relay { Relay {} }
 
+pub fn Relay.with_limits(token_base: u64, max_slots: u64) -> Relay {
+    Relay { token_base: token_base, max_slots: max_slots }
+}
+
+pub fn Relay.set_max_slots(mut r: Relay, max_slots: u64) { r.max_slots = max_slots }
+
+pub fn Relay.has_capacity(r: Relay) -> bool { r.active < r.max_slots }
+
 pub fn Relay.active_count(r: Relay) -> u64 { r.active }
+
+pub fn parse_nofile_limit(limits_text: str) -> u64 {
+    for line in limits_text.lines() {
+        if !line.starts_with("Max open files") { continue }
+        let rest = line[14..line.len()].trim()
+        let first = rest.split(" ")[0]
+        if first == "unlimited" { return 1_048_576 }
+        return std.num.parse_u64(first) ?? 0
+    }
+    0
+}
+
+pub fn relay_budgets(nofile: u64) -> (u64, u64) {
+    if nofile == 0 { return (128, 512) }
+    let pairs: u64 = if nofile > 160 { (nofile - 160) / 2 } else { 32 }
+    let capped = std.num.min(pairs, 4096)
+    let docker_max = std.num.max(32, std.num.min(capped / 4, 1024))
+    let port_max = std.num.max(32, if capped > docker_max { capped - docker_max } else { 32 })
+    (docker_max, port_max)
+}
 
 fn side_recv(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
@@ -180,7 +211,7 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
         std.sys.close_quiet(move b)
         fail e
     }
-    if r.free_slots.is_empty() && r.slots.len() >= MAX_SLOTS {
+    if r.active >= r.max_slots {
         std.sys.close_quiet(move a)
         std.sys.close_quiet(move b)
         fail std.sys.io_of(std.os.EMFILE, "relay")
@@ -194,7 +225,7 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
     }
     r.next_gen += 1
     let gen = r.next_gen
-    let tok_a = RELAY_TOKEN_BASE + (gen << 17) + (slot << 1)
+    let tok_a = r.token_base + (gen << 17) + (slot << 1)
     let tok_b = tok_a + 1
     let raw_a = std.os.into_raw(move a)
     let raw_b = std.os.into_raw(move b)
@@ -212,8 +243,8 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
 }
 
 pub fn Relay.handle(mut r: Relay, mut poller: std.sys.Poller, ev: std.sys.PollEvent) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if ev.token.raw < RELAY_TOKEN_BASE { return false }
-    let off = ev.token.raw - RELAY_TOKEN_BASE
+    if ev.token.raw < r.token_base || ev.token.raw >= r.token_base + RELAY_TOKEN_SPAN { return false }
+    let off = ev.token.raw - r.token_base
     let is_b = (off & 1) == 1
     let slot = (off >> 1) & SLOT_MASK
     let gen = off >> 17
