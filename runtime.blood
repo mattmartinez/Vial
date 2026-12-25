@@ -14,6 +14,7 @@ struct Container {
 struct Profile {
     name: str
     state: str
+    autostart: bool = false
     arch: str = ""
     cores: u64 = 0
     memory: u64 = 0

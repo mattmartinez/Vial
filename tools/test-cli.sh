@@ -4,7 +4,8 @@ cd "$(dirname "$0")/.."
 export stub
 stub=$(mktemp -d)
 trap 'rm -rf -- "$stub"' EXIT
-export PATH="$stub:$PATH" XDG_CACHE_HOME="$stub/cache"
+export PATH="$stub:$PATH" XDG_CACHE_HOME="$stub/cache" XDG_CONFIG_HOME="$stub/config"
+export unit="$XDG_CONFIG_HOME/systemd/user/lima-vm@vial-web.service"
 
 cat > "$stub/limactl" <<'LIMA'
 #!/bin/sh
@@ -42,7 +43,16 @@ case "$1" in
 	delete)
 		case "$3" in
 			vialbase-draft) rm -rf -- "$stub/vialbase-draft" ;;
-			vial-web) rm "$stub/state" ;;
+			vial-web)
+				test ! -e "$unit"
+				mv "$stub/state" "$stub/last-state" ;;
+			*) exit 1 ;;
+		esac ;;
+	autostart)
+		test "$3" = vial-web
+		case "$2" in
+			enable) mkdir -p "${unit%/*}"; touch "$unit" ;;
+			disable) rm "$unit" ;;
 			*) exit 1 ;;
 		esac ;;
 	start)
@@ -121,7 +131,23 @@ case "$1" in
 	*) exit 1 ;;
 esac
 DOCKER
-chmod +x "$stub/limactl" "$stub/docker"
+cat > "$stub/systemctl" <<'LOGIN'
+#!/bin/sh
+set -eu
+test ! -e "$unit"
+case "$*" in
+	"--user stop --no-block lima-vm@vial-web.service" | "kill KILL gui/$(id -u)/io.lima-vm.autostart.vial-web") echo first ;;
+	"--user kill --signal=KILL lima-vm@vial-web.service" | "bootout gui/$(id -u)/io.lima-vm.autostart.vial-web") echo second ;;
+esac >> "$stub/login-job"
+LOGIN
+cp "$stub/systemctl" "$stub/launchctl"
+cat > "$stub/plutil" <<'AGENT'
+#!/bin/sh
+set -eu
+test "$1 $5" = "-replace $HOME/Library/LaunchAgents/io.lima-vm.autostart.vial-web.plist"
+echo "$2 $4" >> "$stub/agent"
+AGENT
+chmod +x "$stub/limactl" "$stub/docker" "$stub/systemctl" "$stub/launchctl" "$stub/plutil"
 echo colima > "$stub/context"
 
 reject() {
@@ -215,10 +241,24 @@ test "$(cat "$stub/context-vial-web")" = "$(./vial socket web)"
 DOCKER_CONTEXT=colima reject use web
 reject start web --disk 10
 ./vial start web --memory 6
+reject _panel autostart web
+reject autostart web --on
+./vial autostart web
+./vial status web | grep 'starts  *at login' >/dev/null
+if [ "$(uname -s)" = Linux ]; then
+	grep KillMode=mixed "$unit.d/vial.conf" >/dev/null
+else
+	test "$(tr '\n' ' ' < "$stub/agent")" = 'ProcessType Standard ExitTimeOut 60 '
+fi
+./vial autostart web --off
+if ./vial status web | grep 'at login' || [ -e "$unit.d" ]; then exit 1; fi
+./vial autostart web
 reject delete web
 test -f "$stub/state"
 reject _panel delete web --force
 ./vial delete web --force
+test "$(tr '\n' ' ' < "$stub/login-job")" = 'first second '
+test ! -e "$unit.d"
 test "$(cat "$stub/context")" = default
 test ! -e "$stub/context-vial-web"
 test "$(./vial list --json)" = '[]'

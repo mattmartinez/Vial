@@ -92,6 +92,53 @@ fn destroy(name: str) -> Reply needs { std.sys.Process } { run(["limactl", "dele
 
 fn resize(name: str, c: Config) -> Reply needs { std.sys.Process } { run(edit_args(name, c), true) }
 
+fn login_unit(name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.config_dir() ?? "/", "systemd/user/lima-vm@vial-$name.service")
+}
+
+fn login_agent(name: str) -> str needs { std.sys.Env } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/LaunchAgents/io.lima-vm.autostart.vial-$name.plist")
+}
+
+// Lima registers a machine with systemd on Linux and with launchd on macOS.
+fn starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
+    try { std.sys.Fs.exists(login_unit(name))? || std.sys.Fs.exists(login_agent(name))? } catch { std.sys.IoError { .. } => false }
+}
+
+fn autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let extra = "${login_unit(name)}.d"
+    let linux = run(["uname", "-s"], false).out == "Linux"
+    try {
+        // A logout stops every process of Lima's unit at once. For QEMU, that is a pulled plug. This leaves the shutdown to Lima. CollectMode lets systemd forget the unit of a deleted machine.
+        if on && linux {
+            std.sys.Fs.make_dir_all(extra)?
+            std.sys.Fs.write("$extra/vial.conf", std.bytes.of_str("[Unit]\nCollectMode=inactive-or-failed\n[Service]\nKillMode=mixed\nTimeoutStopSec=3min\n"))?
+        }
+        let r = run(["limactl", "autostart", if on { "enable" } else { "disable" }, "vial-$name"], false)
+        if !on || r.code != 0 { std.sys.Fs.remove_tree(extra)?; return r }
+        if linux { return r }
+    } catch {
+        std.sys.IoError { path, .. } => return Reply { code: 1, err: "Could not change $path" },
+    }
+    // Lima asks for a background job, and macOS slows down the network of those. Before 2.3.1, a logout also gave the machine only 5 seconds.
+    let standard = run(["plutil", "-replace", "ProcessType", "-string", "Standard", login_agent(name)], false)
+    if standard.code != 0 { return standard }
+    run(["plutil", "-replace", "ExitTimeOut", "-integer", "60", login_agent(name)], false)
+}
+
+// Kills a machine that the login service runs or still starts. Lima leaves the service alone, and that would start a new and empty machine.
+fn kill_login_job(name: str) needs { std.sys.Process } {
+    if run(["uname", "-s"], false).out == "Linux" {
+        let unit = "lima-vm@vial-$name.service"
+        let _ = run(["systemctl", "--user", "stop", "--no-block", unit.clone()], false)
+        let _ = run(["systemctl", "--user", "kill", "--signal=KILL", unit], false)
+    } else {
+        let job = "gui/${run(["id", "-u"], false).out}/io.lima-vm.autostart.vial-$name"
+        let _ = run(["launchctl", "kill", "KILL", job.clone()], false)
+        let _ = run(["launchctl", "bootout", job], false)
+    }
+}
+
 fn create(name: str, c: Config) -> Reply needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     let cache = std.sys.cache_dir() ?? "/tmp"
     try {

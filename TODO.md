@@ -2,7 +2,6 @@
 
 ## Next
 
-- [ ] Start machines at login.
 - [ ] Run Kubernetes in a machine.
 
 ## Any time

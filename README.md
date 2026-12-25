@@ -118,6 +118,13 @@ Repeat `--mount` to share more than one directory. To change the list, stop the 
 
 Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
 
+## Start a machine at login
+
+	./vial autostart build
+	./vial autostart build --off
+
+The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. Lima registers the machine as a systemd user service on Linux and as a launch agent on macOS.
+
 ## See what a machine recorded
 
 Each machine keeps a recording of itself, like the black box in an aircraft. Every second, a small recorder called `vial-agent` saves CPU, memory, disk, and per-container use to the machine's own disk. The recording survives a crash. Start the machine again and read it back.

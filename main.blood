@@ -13,6 +13,8 @@ fn usage() -> str {
                          Show what the machine recorded, also before a crash
   vial list [--json]     List profiles or return full snapshots as JSON
   vial ssh [name] [-- command ...]
+  vial autostart [name] [--off]
+                         Start this VM each time you log in
   vial use [name]        Point plain docker commands at this VM
   vial socket [name]     Print the Docker endpoint for this VM
   vial docker [--profile name] COMMAND ...
@@ -97,6 +99,7 @@ fn banner() -> str {
 fn describe(p: Profile) -> str {
     let msg = "profile      ${p.name}\nstatus       ${p.state}"
     if p.sampled { msg.push("  ·  ${p.uptime / 3600}h ${p.uptime / 60 % 60}m") }
+    if p.autostart { msg.push("\nstarts       at login") }
     msg.push("\nguest        linux/${p.arch}\nruntime      docker\nresources    ${p.cores} CPU · ${p.memory / 1024} GiB RAM")
     if p.sampled {
         msg.push("\nCPU          ${p.cpu}%\nmemory       ${p.used} / ${p.memory} MiB\ndisk         ${p.storage} / ${p.disk} MiB")
@@ -124,7 +127,7 @@ fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sy
     }
 }
 
-fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Clock } {
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
     if op == "status" {
         if std.sys.Stdio.is_tty(1) { say(banner()) }
         say(describe(inspected(p)))
@@ -132,6 +135,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     }
     if op == "socket" { say(p.socket); return 0 }
     if op == "use" { return use_profile(p) }
+    if op == "autostart" { return register(p, args) }
     if op == "stop" || op == "restart" {
         if p.state != "Stopped" {
             let r = halt(p.name)
@@ -145,15 +149,30 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
         if p.state == "Running" { prepare(p.name); say("${p.name} is running"); return 0 }
         return start(p.name)
     }
-    if op == "delete" {
-        if args.len != 1 || args[0] != "--force" {
-            return error("This removes ${p.name} with its images, containers and volumes. Run vial delete ${p.name} --force to confirm.")
-        }
-        let r = destroy(p.name)
-        if r.code == 0 { forget_context(p) }
-        return finish(r)
-    }
+    if op == "delete" { return remove(p, args) }
     attach(p, op, args)
+}
+
+fn remove(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    if args.len != 1 || args[0] != "--force" {
+        return error("This removes ${p.name} with its images, containers and volumes. Run vial delete ${p.name} --force to confirm.")
+    }
+    if p.autostart {
+        let _ = autostart(p.name, false)
+        kill_login_job(p.name)
+    }
+    let r = destroy(p.name)
+    if r.code == 0 { forget_context(p) }
+    finish(r)
+}
+
+fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
+    let on = args.is_empty()
+    if !on && (args.len != 1 || args[0] != "--off") { return error("The only option of autostart is --off.") }
+    let r = autostart(p.name, on)
+    if r.code != 0 { return finish(r) }
+    say(if on { "${p.name} starts each time you log in. To stop that, run vial autostart ${p.name} --off." } else { "${p.name} no longer starts when you log in." })
+    0
 }
 
 fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
@@ -195,7 +214,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     if op == "--version" { say("vial 0.1.0"); return 0 }
     if op == "doctor" { return doctor() }
     if op == "ui" { return launch_panel() }
-    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history"]
+    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart"]
     if !commands.contains(op) {
         return error("Unknown command. Run vial --help.")
     }
@@ -213,7 +232,8 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     }
     if !valid_name(name) { return error("Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit.") }
     let json = op == "list" && args.len() == 2 && args[1] == "--json"
-    if !json && op != "start" && op != "ssh" && op != "docker" && op != "delete" && op != "history" && i < args.len() {
+    let flexible: Vec<str> = ["start", "ssh", "docker", "delete", "history", "autostart"]
+    if !json && !flexible.contains(op) && i < args.len() {
         return error("Unexpected options for $op")
     }
     dispatch(op, name, args.slice(i, args.len()), json)
@@ -223,6 +243,7 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
     let result = inventory()
     if result.code != 0 { return finish(result) }
     let rows = profiles(result.out)
+    for p in mut rows { p.autostart = starts_at_login(p.name) }
     if op == "list" { list_all(rows, json); return 0 }
     for p in rows {
         if p.name == name {
