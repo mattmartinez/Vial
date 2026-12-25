@@ -1,0 +1,27 @@
+namespace vial
+
+shareable extern service VsockConnectSys {
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn connect(fd: i32, addr: vm.SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "connect"
+}
+
+fn vsock_connect(cid: u32, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Fs } fails { std.sys.IoError } {
+    let label = "vsock:$cid:$port"
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
+    let raw = try { VsockConnectSys.socket(vm.AF_VSOCK, vm.SOCK_STREAM | vm.SOCK_CLOEXEC, 0)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.close_quiet(move fd)
+    let addr = vm.vm_addr(cid, port)
+    loop {
+        let rc: i32 = try {
+            let _ = VsockConnectSys.connect(fd.borrow().raw_fd(), addr, vm.SOCKADDR_VM_LEN)?
+            0
+        } catch {
+            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, label) },
+        }
+        if rc == 0 { break }
+    }
+    fd
+}

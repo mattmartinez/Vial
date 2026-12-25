@@ -1,0 +1,310 @@
+namespace vial
+
+const CLOUD_AMD64_NAME: str = "ubuntu-26.04-server-cloudimg-amd64.img"
+const CLOUD_AMD64_URL: str = "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-amd64.img"
+const CLOUD_AMD64_SHA256: str = "3deac6366b7ab3a2f0c60e96292362ec707ea245c8a5d3cbdff02f5afaa6f1c0"
+
+const CLOUD_ARM64_NAME: str = "ubuntu-26.04-server-cloudimg-arm64.img"
+const CLOUD_ARM64_URL: str = "https://cloud-images.ubuntu.com/releases/resolute/release-20261212/ubuntu-26.04-server-cloudimg-arm64.img"
+const CLOUD_ARM64_SHA256: str = "7fd0f52ad740e2ab1b174b3019eded655ed9334a5815098eb0e8c0056b9ee950"
+
+@derive(std.Json)
+struct NativeConfig {
+    name: str
+    cid: u32
+    arch: str
+    cpu: u64
+    memory: u64
+    disk: u64
+    mounts: Vec<str> = []
+}
+
+fn use_native() -> bool needs { std.sys.Env } {
+    (std.sys.Env.var("VIAL_ENGINE") ?? "") == "native"
+}
+
+fn native_root() -> str needs { std.sys.Env } {
+    let custom = std.sys.Env.var("VIAL_NATIVE_HOME") ?? ""
+    if !custom.is_empty() { return custom }
+    let xdg = std.sys.Env.var("XDG_DATA_HOME") ?? ""
+    if !xdg.is_empty() { return std.path.join(xdg, "vial/vms") }
+    std.path.join(std.sys.Env.var("HOME") ?? "/tmp", ".local/share/vial/vms")
+}
+
+fn native_cache_dir() -> str needs { std.sys.Env } {
+    std.path.join(std.sys.cache_dir() ?? "/tmp", "vial/images")
+}
+
+fn native_dir(name: str) -> str needs { std.sys.Env } {
+    std.path.join(native_root(), name)
+}
+
+fn native_base_dir() -> str needs { std.sys.Env } {
+    std.path.join(native_root(), "_base")
+}
+
+fn native_base_disk() -> str needs { std.sys.Env } {
+    std.path.join(native_base_dir(), "$BASE.qcow2")
+}
+
+fn remove_file_quiet(path: str) needs { std.sys.Fs } {
+    let _ = (try std.sys.Fs.remove(path)).is_ok()
+}
+
+fn host_arch() -> str needs { std.sys.Process } {
+    let raw = run(["uname", "-m"], false).out
+    if raw == "arm64" { "aarch64" } else if raw.is_empty() { "x86_64" } else { raw }
+}
+
+fn cloud_image_info(arch: str) -> Option<(str, str, str)> {
+    if arch == "x86_64" { return .Some((CLOUD_AMD64_NAME, CLOUD_AMD64_URL, CLOUD_AMD64_SHA256)) }
+    if arch == "aarch64" { return .Some((CLOUD_ARM64_NAME, CLOUD_ARM64_URL, CLOUD_ARM64_SHA256)) }
+    .None
+}
+
+fn read_native_config(dir: str) -> Option<NativeConfig> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(std.path.join(dir, "config.json")) ?? ""
+    if text.is_empty() { return .None }
+    (try std.json.decode<NativeConfig>(text)).ok()
+}
+
+fn write_native_config(dir: str, cfg: NativeConfig) -> bool needs { std.sys.Fs } {
+    let path = std.path.join(dir, "config.json")
+    (try std.sys.Fs.write_atomic(path, std.bytes.of_str("${std.json.encode(cfg)}\n").view_of())).is_ok()
+}
+
+fn is_native_running(dir: str) -> bool needs { std.sys.Fs } {
+    let lock_path = std.path.join(dir, "daemon.lock")
+    if !(std.sys.Fs.exists(lock_path) ?? false) { return false }
+    let fd = match try std.sys.Fs.open(lock_path, .ReadWriteCreate) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.sys.close_quiet(move fd)
+    match try std.sys.Fs.lock(fd, .ExclusiveNonBlocking) {
+        .Ok(_) => false,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+fn has_cid(used: [u32], cid: u32) -> bool {
+    for u in used {
+        if u == cid { return true }
+    }
+    false
+}
+
+fn next_cid(used: [u32]) -> u32 {
+    let candidate: u32 = 10
+    while has_cid(used, candidate) { candidate += 1 }
+    candidate
+}
+
+fn allocate_cid(root: str) -> u32 needs { std.sys.Fs } {
+    let used: Vec<u32> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if entry.name.starts_with("_") { continue }
+        if read_native_config(std.path.join(root, entry.name)) is .Some(cfg) { used.push(cfg.cid) }
+    }
+    next_cid(used.view_of())
+}
+
+fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
+    let root = native_root()
+    let list: Vec<Profile> = []
+    for entry in std.sys.Fs.list(root) ?? [] {
+        if !valid_name(entry.name) { continue }
+        let dir = std.path.join(root, entry.name)
+        let .Some(cfg) = read_native_config(dir) else { continue }
+        list.push(Profile {
+            name: cfg.name.clone()
+            state: if is_native_running(dir) { "Running" } else { "Stopped" }
+            arch: cfg.arch.clone()
+            cores: cfg.cpu
+            memory: cfg.memory * 1024
+            disk: cfg.disk * 1024
+            socket: "unix://$dir/sock/docker.sock"
+            mounts: cfg.mounts.clone()
+        })
+    }
+    list.sort_by { a, b => a.name.cmp(b.name) }
+    list
+}
+
+fn sha256_matches(path: str, expected: str) -> bool needs { std.sys.Process } {
+    let argv: Vec<str> = if std.os.target() is .MacOs { ["shasum", "-a", "256", path.clone()] } else { ["sha256sum", path.clone()] }
+    let r = run(argv, false)
+    if r.code != 0 { return false }
+    let parts = r.out.split(" ")
+    !parts.is_empty() && parts[0] == expected
+}
+
+fn ensure_cloud_image(arch: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some((name, url, expected)) = cloud_image_info(arch) else {
+        return Reply { code: 1, err: "Unsupported architecture for native engine: $arch." }
+    }
+    let dir = native_cache_dir()
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        return Reply { code: 1, err: "Could not create image cache directory $dir." }
+    }
+    let path = std.path.join(dir, name)
+    if (std.sys.Fs.exists(path) ?? false) && sha256_matches(path, expected) {
+        return Reply { code: 0, out: path }
+    }
+    say("Downloading official Ubuntu 26.04 cloud image for $arch.")
+    let tmp = "$path.tmp"
+    let dl = run(["curl", "-fSL", "--retry", "3", "-o", tmp.clone(), url.clone()], true)
+    if dl.code != 0 {
+        remove_file_quiet(tmp)
+        return Reply { code: 1, err: "Could not download Ubuntu cloud image from $url." }
+    }
+    if !sha256_matches(tmp, expected) {
+        remove_file_quiet(tmp)
+        return Reply { code: 1, err: "Downloaded Ubuntu cloud image failed SHA-256 verification." }
+    }
+    if (try std.sys.Fs.rename(tmp, path)).is_err() {
+        return Reply { code: 1, err: "Could not move verified cloud image into $path." }
+    }
+    Reply { code: 0, out: path }
+}
+
+fn native_agent_service() -> str {
+    r#"[Unit]
+Description=Vial guest agent
+After=network.target local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStartPre=-/usr/local/bin/vial-sync-agent
+ExecStart=/usr/local/bin/vial-agent serve
+Restart=always
+RestartSec=1
+RuntimeDirectory=vial
+StateDirectory=vial
+OOMScoreAdjust=-900
+
+[Install]
+WantedBy=multi-user.target
+"#
+}
+
+fn sync_agent_script() -> str {
+    r#"#!/bin/bash
+set -eu
+mkdir -p /mnt/cidata
+if mount -o ro LABEL=cidata /mnt/cidata 2>/dev/null; then
+  trap 'umount /mnt/cidata || true' EXIT
+  if [ -f /mnt/cidata/vial-agent ] && ! cmp -s /mnt/cidata/vial-agent /usr/local/bin/vial-agent; then
+    install -m 755 /mnt/cidata/vial-agent /usr/local/bin/vial-agent.new
+    mv /usr/local/bin/vial-agent.new /usr/local/bin/vial-agent
+  fi
+fi
+"#
+}
+
+fn base_user_data() -> str {
+    r#"#!/bin/bash
+set -eu -o pipefail
+trap 'echo VIAL_BASE_FAIL > /dev/ttyS0; sync; systemctl poweroff' ERR
+export DEBIAN_FRONTEND=noninteractive
+mkdir -p /mnt/cidata /var/lib/vial
+mount -o ro LABEL=cidata /mnt/cidata
+install -m 755 /mnt/cidata/vial-agent /usr/local/bin/vial-agent
+install -m 755 /mnt/cidata/vial-sync-agent /usr/local/bin/vial-sync-agent
+install -m 644 /mnt/cidata/vial-agent.service /etc/systemd/system/vial-agent.service
+umount /mnt/cidata
+case $(findmnt -n -o OPTIONS /) in *resuid=65535*) ;; *)
+  tune2fs -r 32768 -u 65535 "$(findmnt -n -o SOURCE /)" >/dev/null
+  mount -o remount,resuid=65535 /
+;; esac
+mkdir -p /etc/docker
+cat > /etc/docker/daemon.json <<'JSON'
+{
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
+}
+JSON
+key=/etc/apt/keyrings/docker.asc
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$key"
+fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" {print $10; exit}')
+if [ "$fingerprint" != 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]; then
+  rm -f "$key"
+  echo "Unexpected Docker signing key $fingerprint" > /dev/ttyS0
+  exit 1
+fi
+. /etc/os-release
+echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+apt-get update
+apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl daemon-reload
+systemctl enable docker.service vial-agent.service
+systemctl stop docker.socket docker.service containerd.service
+rm -f /var/lib/docker/engine-id /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
+truncate -s 0 /etc/machine-id
+apt-get clean
+cloud-init clean --logs
+fstrim / || true
+sync
+echo VIAL_BASE_OK > /dev/ttyS0
+systemctl poweroff
+"#
+}
+
+fn profile_user_data() -> str {
+    r#"#!/bin/bash
+set -eu
+systemctl start vial-agent.service docker.service || true
+"#
+}
+
+struct SeedIso {
+    path: str
+    instance_id: str
+    hostname: str
+    user_data: str
+}
+
+fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
+    let meta = "instance-id: ${seed.instance_id}\nlocal-hostname: ${seed.hostname}\n"
+    let files: Vec<vm.IsoFile> = [
+        vm.IsoFile { name: "meta-data", mode: 0o100644, data: std.bytes.of_str(meta) },
+        vm.IsoFile { name: "user-data", mode: 0o100644, data: std.bytes.of_str(seed.user_data) },
+        vm.IsoFile { name: "vial-agent.service", mode: 0o100644, data: std.bytes.of_str(native_agent_service()) },
+        vm.IsoFile { name: "vial-sync-agent", mode: 0o100755, data: std.bytes.of_str(sync_agent_script()) },
+    ]
+    if !agent_bytes.is_empty() {
+        files.push(vm.IsoFile { name: "vial-agent", mode: 0o100755, data: agent_bytes })
+    }
+    let iso = vm.build_iso("cidata", files.view_of())
+    (try std.sys.Fs.write_atomic(seed.path, iso.view_of())).is_ok()
+}
+
+fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool) -> Vec<str> {
+    let argv: Vec<str> = [
+        "qemu-system-${cfg.arch}",
+        "-machine", if cfg.arch == "aarch64" { "virt,accel=kvm" } else { "q35,accel=kvm" },
+        "-cpu", "host",
+        "-smp", "${cfg.cpu}",
+        "-m", "${cfg.memory}G",
+        "-drive", "file=$dir/disk.qcow2,if=virtio,format=qcow2,discard=unmap",
+        "-drive", "file=$dir/cidata.iso,media=cdrom,readonly=on",
+        "-netdev", "user,id=net0",
+        "-device", "virtio-net-pci,netdev=net0",
+        "-device", "virtio-rng-pci",
+    ]
+    if with_vsock {
+        argv.push("-device")
+        argv.push("vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}")
+    }
+    for extra in [
+        "-qmp", "unix:$dir/qmp.sock,server=on,wait=off",
+        "-display", "none",
+        "-monitor", "none",
+        "-serial", "file:$dir/serial.log",
+        "-no-reboot",
+    ] {
+        argv.push(extra.clone())
+    }
+    argv
+}

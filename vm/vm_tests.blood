@@ -183,3 +183,28 @@ test "relay cleans up when a client drops abruptly while server writes" {
         assert relay.active_count() == 0
     }
 }
+
+test "exec frames round-trip with line header and empty payload" {
+    provide { std.sys.Host } {
+        let (a, b) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move a)
+        defer std.sys.close_quiet(move b)
+
+        let req = ExecRequest { argv: ["uname", "-a"], cwd: "/" }
+        let _ = try std.sys.Net.send(a, std.bytes.of_str("${std.json.encode(req)}\n").view_of())
+        let _ = try write_frame(a, FRAME_STDIN, std.bytes.of_str("hello").view_of())
+        let _ = try write_frame(a, FRAME_STDIN_EOF, [])
+        let _ = try std.sys.Net.shutdown_write(a)
+
+        let line = try { read_line(b, 4096)? } catch { std.sys.IoError { .. } => .None }
+        let decoded = try { std.json.decode<ExecRequest>(line ?? "")? } catch { std.json.Bad { .. } => ExecRequest {} }
+        assert decoded.argv == ["uname", "-a"] && decoded.cwd == "/"
+
+        let f1 = try { read_frame(b)? } catch { std.sys.IoError { .. } => .None }
+        let f2 = try { read_frame(b)? } catch { std.sys.IoError { .. } => .None }
+        let f3 = try { read_frame(b)? } catch { std.sys.IoError { .. } => .None }
+        assert f1 is .Some(x) && x.tag == FRAME_STDIN && x.data == std.bytes.of_str("hello")
+        assert f2 is .Some(y) && y.tag == FRAME_STDIN_EOF && y.data.is_empty()
+        assert f3 is .None
+    }
+}

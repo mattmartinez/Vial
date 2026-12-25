@@ -6,36 +6,26 @@ pub const PORT_TCP: u32 = 2377
 pub const PORT_EXEC: u32 = 2378
 
 pub const CID_ANY: u32 = 4294967295
-pub const CID_LOCAL: u32 = 1
-pub const CID_HOST: u32 = 2
-
-const AF_VSOCK: i32 = 40
-const SOCK_STREAM: i32 = 1
-const SOCK_NONBLOCK: i32 = 2048
-const SOCK_CLOEXEC: i32 = 524288
-const SOCKADDR_VM_LEN: u32 = 16
+pub const AF_VSOCK: i32 = 40
+pub const SOCK_STREAM: i32 = 1
+pub const SOCK_NONBLOCK: i32 = 2048
+pub const SOCK_CLOEXEC: i32 = 524288
+pub const SOCKADDR_VM_LEN: u32 = 16
 
 @repr(C)
 @derive(Copy)
-struct SockAddrVm {
-    family: u16
-    reserved: u16
-    port: u32
-    cid: u32
-    flags: u8
-    zero0: u8
-    zero1: u8
-    zero2: u8
+pub struct SockAddrVm {
+    pub family: u16
+    pub reserved: u16
+    pub port: u32
+    pub cid: u32
+    pub flags: u8
+    pub zero0: u8
+    pub zero1: u8
+    pub zero2: u8
 }
 
-pub shareable extern service VsockSys {
-    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
-    fn bind(fd: i32, addr: SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "bind"
-    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
-    fn connect(fd: i32, addr: SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "connect"
-}
-
-fn vm_addr(cid: u32, port: u32) -> SockAddrVm {
+pub fn vm_addr(cid: u32, port: u32) -> SockAddrVm {
     SockAddrVm {
         family: AF_VSOCK.to_u16()
         reserved: 0
@@ -46,46 +36,4 @@ fn vm_addr(cid: u32, port: u32) -> SockAddrVm {
         zero1: 0
         zero2: 0
     }
-}
-
-fn vsock_open(nonblock: bool, label: str) -> std.os.Fd needs { VsockSys } fails { std.sys.IoError } {
-    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
-    let flags = SOCK_STREAM | SOCK_CLOEXEC | (if nonblock { SOCK_NONBLOCK } else { 0 })
-    let raw = try { VsockSys.socket(AF_VSOCK, flags, 0)? } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, label),
-    }
-    std.os.from_raw(raw)
-}
-
-pub fn vsock_listen(cid: u32, port: u32, backlog: i32, nonblock: bool) -> std.os.Fd needs { VsockSys, std.sys.Fs } fails { std.sys.IoError } {
-    let label = "vsock:$cid:$port"
-    let fd = vsock_open(nonblock, label)?
-    errdefer std.sys.close_quiet(move fd)
-    let raw = fd.borrow().raw_fd()
-    let addr = vm_addr(cid, port)
-    try {
-        let _ = VsockSys.bind(raw, addr, SOCKADDR_VM_LEN)?
-        let _ = VsockSys.listen(raw, backlog)?
-    } catch {
-        std.os.Errno { code } => fail std.sys.io_of(code, label),
-    }
-    fd
-}
-
-pub fn vsock_connect(cid: u32, port: u32) -> std.os.Fd needs { VsockSys, std.sys.Fs } fails { std.sys.IoError } {
-    let label = "vsock:$cid:$port"
-    let fd = vsock_open(false, label)?
-    errdefer std.sys.close_quiet(move fd)
-    let raw = fd.borrow().raw_fd()
-    let addr = vm_addr(cid, port)
-    loop {
-        let rc: i32 = try {
-            let _ = VsockSys.connect(raw, addr, SOCKADDR_VM_LEN)?
-            0
-        } catch {
-            std.os.Errno { code } => if code == std.os.EINTR { -1 } else { fail std.sys.io_of(code, label) },
-        }
-        if rc == 0 { break }
-    }
-    fd
 }

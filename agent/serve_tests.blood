@@ -1,0 +1,44 @@
+namespace agent
+
+test "control replies answer ping, ports, latest, and status" {
+    assert control_reply("ping", .None, []) == "ok\n"
+    assert control_reply("ports", .None, [8080, 18089]) == "[8080,18089]\n"
+    assert control_reply("latest", .None, []).starts_with("err ")
+    let sample = Reading {
+        boot: "b1", at: 1700000000, uptime: 42, cpu: 15, memory: 2048,
+        used: 512, storage: 1200, moved: 4, stalled: 0, kills: 0,
+        containers: [Load { id: "aabb11223344", name: "api", cpu: 9, used: 64 }]
+    }
+    assert control_reply("latest", .Some(sample.clone()), []) == "15\n512\n1200\n42\naabb11223344 9 64\n"
+    let status_json = control_reply("status", .Some(sample), [18089])
+    let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
+    assert parsed.sampled && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089]
+    assert parsed.containers.len() == 1 && parsed.containers[0].name == "api"
+}
+
+test "exec handler streams stdin, stdout, stderr, and exit code" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (client, server) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move client)
+        let raw_server = std.os.into_raw(move server)
+        scope {
+            let worker = fork { handle_exec(std.os.from_raw(raw_server)) }
+            let req = vm.ExecRequest { argv: ["cat"], cwd: "/" }
+            let _ = try std.sys.Net.send(client, std.bytes.of_str("${std.json.encode(req)}\n").view_of())
+            let _ = try vm.write_frame(client, vm.FRAME_STDIN, std.bytes.of_str("from-host\n").view_of())
+            let _ = try vm.write_frame(client, vm.FRAME_STDIN_EOF, [])
+
+            let out = std.bytes.Bytes.new()
+            let code: u8 = 99
+            loop {
+                let frame = try { vm.read_frame(client)? } catch { std.sys.IoError { .. } => .None }
+                let .Some(f) = frame else { break }
+                if f.tag == vm.FRAME_STDOUT { out.push_bytes(f.data.view_of()) }
+                if f.tag == vm.FRAME_EXIT && !f.data.is_empty() { code = f.data[0]; break }
+            }
+            std.tasks.Task.join_ok(move worker)
+            assert code == 0
+            assert out.view_of() == std.bytes.of_str("from-host\n").view_of()
+        }
+    }
+}

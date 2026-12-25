@@ -100,3 +100,20 @@ test "panel accepts only short or full hexadecimal container IDs" {
     assert !container_id("zzzzzzzzzzzz")
     assert !container_id("aabb11223344;")
 }
+
+test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
+    assert cloud_image_info("x86_64") is .Some(_)
+    assert cloud_image_info("aarch64") is .Some(_)
+    assert cloud_image_info("mips") is .None
+    let script = base_user_data()
+    assert script.contains("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
+    assert script.contains("VIAL_BASE_OK")
+    assert !script.contains("get.docker.com")
+    assert next_cid([]) == 10
+    assert next_cid([10, 11, 13]) == 12
+    let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60 }
+    let argv = qemu_argv("/tmp/v", cfg, true)
+    assert argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
+    assert argv.contains("file=/tmp/v/disk.qcow2,if=virtio,format=qcow2,discard=unmap")
+    assert !qemu_argv("/tmp/v", cfg, false).contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
+}

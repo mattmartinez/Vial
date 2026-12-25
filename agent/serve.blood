@@ -1,0 +1,354 @@
+namespace agent
+
+const DOCKER_SOCK: str = "/var/run/docker.sock"
+
+const TOK_SIGNAL: u64 = 1
+const TOK_DOCKER: u64 = 2
+const TOK_CONTROL: u64 = 3
+const TOK_TCP: u64 = 4
+const TOK_EXEC: u64 = 5
+const TOK_PENDING_BASE: u64 = 100
+const MAX_PENDING: u64 = 64
+
+const KIND_CONTROL: u8 = 1
+const KIND_TCP: u8 = 2
+const MAX_HANDSHAKE: u64 = 256
+const HANDSHAKE_TIMEOUT_NS: u64 = 2_000_000_000
+
+struct BgJob {
+    raw: i32
+    is_exec: bool
+    line: str
+}
+
+struct Pending {
+    active: bool = false
+    raw: i32 = -1
+    kind: u8 = 0
+    deadline: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct ServeState {
+    pending: Vec<Pending> = []
+    relay: vm.Relay = vm.Relay.new()
+    before: Counters = Counters {}
+    last: Option<Reading> = .None
+    turn: u64 = 0
+    known_err: str = ""
+}
+
+fn send_text_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Fs } {
+    defer std.sys.close_quiet(move fd)
+    let ok = try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        std.sys.Net.send(fd, std.bytes.of_str(text).view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = ok
+}
+
+fn bg_worker(jobs: std.sync.Channel<BgJob>) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+    while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
+        let fd = std.os.from_raw(job.raw)
+        if job.is_exec {
+            handle_exec(move fd)
+        } else {
+            let reply = history_reply(job.line)
+            send_text_and_close(move fd, reply)
+        }
+    }
+}
+
+fn close_pending(mut poller: std.sys.Poller, mut p: Pending) needs { std.sys.Poll, std.sys.Fs } {
+    if !p.active { return }
+    p.active = false
+    if p.raw >= 0 {
+        let raw = p.raw
+        p.raw = -1
+        let ok = try { std.sys.Poll.deregister(mut poller, raw)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = ok
+        std.sys.close_quiet(std.os.from_raw(raw))
+    }
+    p.buf.clear()
+}
+
+fn add_pending(mut st: ServeState, mut poller: std.sys.Poller, move fd: std.os.Fd, kind: u8, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    let slot: u64 = MAX_PENDING
+    for i in 0..st.pending.len() {
+        if !st.pending[i].active { slot = i; break }
+    }
+    if slot == MAX_PENDING {
+        if st.pending.len() >= MAX_PENDING { std.sys.close_quiet(move fd); return }
+        slot = st.pending.len()
+        st.pending.push(Pending {})
+    }
+    let raw = std.os.into_raw(move fd)
+    let reg = try {
+        std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOK_PENDING_BASE + slot }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !reg { std.sys.close_quiet(std.os.from_raw(raw)); return }
+    st.pending[slot] = Pending {
+        active: true, raw: raw, kind: kind,
+        deadline: now + HANDSHAKE_TIMEOUT_NS, buf: std.bytes.Bytes.new()
+    }
+}
+
+fn dial_loopback(port: u16) -> Option<std.os.Fd> needs { std.sys.Net } {
+    let timeout = Option.Some(std.os.Timespec { sec: 1, nsec: 0 })
+    let v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
+    if (try std.sys.Net.connect(v4, timeout)).ok() is .Some(fd) { return .Some(fd) }
+    let v6 = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: port }
+    (try std.sys.Net.connect(v6, timeout)).ok()
+}
+
+fn open_tcp_tunnel(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, line: str, tail: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let port_u64 = std.num.parse_u64(line.trim()) ?? 0
+    if port_u64 < 1 || port_u64 > 65535 { send_text_and_close(move client, "err\n"); return }
+    let .Some(target) = dial_loopback(port_u64.to_u16()) else {
+        send_text_and_close(move client, "err\n")
+        return
+    }
+    let ready = try {
+        std.sys.Net.set_nonblocking(client, false)?
+        std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())?
+        if tail.len > 0 { std.sys.Net.send(target, tail)? }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ready {
+        std.sys.close_quiet(move client)
+        std.sys.close_quiet(move target)
+        return
+    }
+    let added = try { st.relay.add(mut poller, move client, move target)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = added
+}
+
+fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == 10 { return .Some(i) }
+    }
+    .None
+}
+
+fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, jobs: std.sync.Channel<BgJob>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if slot >= st.pending.len() || !st.pending[slot].active { return }
+    let raw = st.pending[slot].raw
+    let fd = std.os.from_raw(raw)
+    let room = less(MAX_HANDSHAKE, st.pending[slot].buf.len())
+    let read_res = try std.sys.Net.recv_upto(fd, mut st.pending[slot].buf, room)
+    let _ = std.os.into_raw(move fd)
+    let hit_eof = match read_res {
+        .Ok(0) => true,
+        .Ok(_) => false,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    let nl = find_newline(st.pending[slot].buf)
+    if nl is .None {
+        if hit_eof || st.pending[slot].buf.len() >= MAX_HANDSHAKE {
+            close_pending(mut poller, mut st.pending[slot])
+        }
+        return
+    }
+    let idx = nl ?? 0
+    let parsed_line = (try st.pending[slot].buf.to_str_range(0, idx)).ok()
+    let tail: Vec<u8> = []
+    if idx + 1 < st.pending[slot].buf.len() {
+        let slice = st.pending[slot].buf.view_range(idx + 1, st.pending[slot].buf.len())
+        for b in slice { tail.push(b) }
+    }
+    let kind = st.pending[slot].kind
+    st.pending[slot].active = false
+    st.pending[slot].raw = -1
+    st.pending[slot].buf.clear()
+    let dereg = try { std.sys.Poll.deregister(mut poller, raw)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = dereg
+    let .Some(line) = parsed_line else {
+        std.sys.close_quiet(std.os.from_raw(raw))
+        return
+    }
+    if kind == KIND_TCP {
+        open_tcp_tunnel(mut st, mut poller, std.os.from_raw(raw), line, tail.view_of())
+        return
+    }
+    let trimmed = line.trim()
+    if trimmed.starts_with("history ") {
+        if std.sync.Channel.try_send(jobs, BgJob { raw: raw, is_exec: false, line: trimmed }) is .Err(_) {
+            send_text_and_close(std.os.from_raw(raw), "err busy\n")
+        }
+        return
+    }
+    let ports = vm.listening_ports()
+    let reply = control_reply(trimmed, st.last, ports.view_of())
+    send_text_and_close(std.os.from_raw(raw), reply)
+}
+
+fn accept_docker(mut st: ServeState, mut poller: std.sys.Poller, ln: std.os.Fd) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    loop {
+        let client = match try std.sys.Net.accept_nonblocking(ln) {
+            .Ok(fd) => fd,
+            .Err(_) => break,
+        }
+        let target = match try std.sys.Unix.connect(DOCKER_SOCK) {
+            .Ok(fd) => fd,
+            .Err(_) => { std.sys.close_quiet(move client); continue },
+        }
+        let ok = try { st.relay.add(mut poller, move client, move target)?; true } catch { std.sys.IoError { .. } => false }
+        let _ = ok
+    }
+}
+
+fn accept_exec(ln: std.os.Fd, jobs: std.sync.Channel<BgJob>) needs { std.sys.Net, std.sys.Fs } {
+    loop {
+        let client = match try std.sys.Net.accept_nonblocking(ln) {
+            .Ok(fd) => fd,
+            .Err(_) => break,
+        }
+        let set_blk = try { std.sys.Net.set_nonblocking(client, false)?; true } catch { std.sys.IoError { .. } => false }
+        if !set_blk { std.sys.close_quiet(move client); continue }
+        let raw = std.os.into_raw(move client)
+        if std.sync.Channel.try_send(jobs, BgJob { raw: raw, is_exec: true, line: "" }) is .Err(_) {
+            std.sys.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+fn accept_handshake(mut st: ServeState, mut poller: std.sys.Poller, ln: std.os.Fd, kind: u8, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    loop {
+        let client = match try std.sys.Net.accept_nonblocking(ln) {
+            .Ok(fd) => fd,
+            .Err(_) => break,
+        }
+        add_pending(mut st, mut poller, move client, kind, now)
+    }
+}
+
+fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, DiskSys } {
+    let now = count(st.before)
+    let reading = compare(st.before, now)
+    reading.stopped = stopped
+    st.turn += 1
+    let text = std.json.encode(reading)
+    report(try std.sys.Fs.write_atomic(LATEST, std.bytes.of_str(text)), mut st.known_err)
+    let prev = st.last.clone() ?? reading.clone()
+    let flush = stopped || urgent(prev, reading, st.turn)
+    let _ = std.sync.Channel.try_send(queue, Line { text: "$text\n", flush: flush })
+    st.before = now
+    st.last = .Some(reading)
+}
+
+fn sweep_pending(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut st.pending {
+        if p.active && now >= p.deadline {
+            close_pending(mut poller, mut p)
+        }
+    }
+}
+
+fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut st.pending { close_pending(mut poller, mut p) }
+    st.relay.close_all(mut poller)
+}
+
+fn serve_loop(
+    watch: std.sys.SignalWatcher,
+    mut poller: std.sys.Poller,
+    docker_ln: std.os.Fd,
+    control_ln: std.os.Fd,
+    tcp_ln: std.os.Fd,
+    exec_ln: std.os.Fd,
+    record_q: std.sync.Channel<Line>,
+    jobs: std.sync.Channel<BgJob>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, DiskSys } fails { std.sys.IoError } {
+    let st = ServeState { before: count(Counters {}) }
+    defer shutdown_serve(mut st, mut poller)
+    let events: Vec<std.sys.PollEvent> = []
+    let next_tick = std.sys.Clock.now() + SECOND
+    loop {
+        let now = std.sys.Clock.now()
+        if now >= next_tick {
+            record_tick(mut st, record_q, false)
+            sweep_pending(mut st, mut poller, now)
+            next_tick = std.num.max(next_tick + SECOND, std.sys.Clock.now())
+        }
+        let wait_ns = less(next_tick, std.sys.Clock.now())
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
+        for i in 0..n {
+            let ev = events[i]
+            if st.relay.handle(mut poller, ev) { continue }
+            let tok = ev.token.raw
+            if tok == TOK_SIGNAL {
+                if std.sys.Signals.try_recv(watch)?.is_some() {
+                    record_tick(mut st, record_q, true)
+                    return
+                }
+            } else if tok == TOK_DOCKER {
+                accept_docker(mut st, mut poller, docker_ln)
+            } else if tok == TOK_CONTROL {
+                accept_handshake(mut st, mut poller, control_ln, KIND_CONTROL, std.sys.Clock.now())
+            } else if tok == TOK_TCP {
+                accept_handshake(mut st, mut poller, tcp_ln, KIND_TCP, std.sys.Clock.now())
+            } else if tok == TOK_EXEC {
+                accept_exec(exec_ln, jobs)
+            } else if tok >= TOK_PENDING_BASE && tok < TOK_PENDING_BASE + MAX_PENDING {
+                step_pending(mut st, mut poller, jobs, tok - TOK_PENDING_BASE)
+            }
+        }
+    }
+}
+
+fn serve() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys } {
+    try {
+        let watch = std.sys.Signals.open([.Term, .Int])?
+        defer watch.close()?
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        if std.sys.Signals.poll_fd(watch) is .Some(sfd) {
+            std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))?
+        }
+        let docker_ln = vsock_listen(vm.CID_ANY, vm.PORT_DOCKER, 128, true)?
+        defer std.sys.close_quiet(move docker_ln)
+        let control_ln = vsock_listen(vm.CID_ANY, vm.PORT_CONTROL, 32, true)?
+        defer std.sys.close_quiet(move control_ln)
+        let tcp_ln = vsock_listen(vm.CID_ANY, vm.PORT_TCP, 128, true)?
+        defer std.sys.close_quiet(move tcp_ln)
+        let exec_ln = vsock_listen(vm.CID_ANY, vm.PORT_EXEC, 32, true)?
+        defer std.sys.close_quiet(move exec_ln)
+
+        std.sys.Poll.register_fd(mut poller, docker_ln.borrow(), std.sys.Token { raw: TOK_DOCKER }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, control_ln.borrow(), std.sys.Token { raw: TOK_CONTROL }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, tcp_ln.borrow(), std.sys.Token { raw: TOK_TCP }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, exec_ln.borrow(), std.sys.Token { raw: TOK_EXEC }, std.sys.Interest.of(.Readable))?
+
+        reserve()
+        let record_q: std.sync.Channel<Line> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move record_q)
+        let jobs: std.sync.Channel<BgJob> = std.sync.Channel.unbounded()
+        defer std.sync.Channel.release(move jobs)
+        let _ = std.sync.Channel.try_send(record_q, Line { text: "\n", flush: true })
+        log("serving vsock ports 2375-2378 and recording to $RECORD")
+
+        let end = scope {
+            let writer = fork { store(record_q) }
+            let w1 = fork { bg_worker(jobs) }
+            let w2 = fork { bg_worker(jobs) }
+            let w3 = fork { bg_worker(jobs) }
+            let w4 = fork { bg_worker(jobs) }
+            let end = try serve_loop(watch, mut poller, docker_ln, control_ln, tcp_ln, exec_ln, record_q, jobs)
+            std.sync.Channel.close(jobs)
+            std.sync.Channel.close(record_q)
+            std.tasks.Task.join_ok(move w1)
+            std.tasks.Task.join_ok(move w2)
+            std.tasks.Task.join_ok(move w3)
+            std.tasks.Task.join_ok(move w4)
+            std.tasks.Task.join_ok(move writer)
+            end
+        }
+        end?
+        log("stopped")
+        0
+    } catch {
+        std.sys.IoError { kind, path } => { log("cannot serve: ${std.sys.IoKind.message(kind)} at $path"); 1 },
+    }
+}

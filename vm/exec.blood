@@ -1,0 +1,101 @@
+namespace vm
+
+pub const FRAME_STDIN: u8 = 1
+pub const FRAME_STDIN_EOF: u8 = 2
+
+pub const FRAME_STDOUT: u8 = 1
+pub const FRAME_STDERR: u8 = 2
+pub const FRAME_EXIT: u8 = 3
+pub const FRAME_ERR: u8 = 4
+
+pub const MAX_FRAME: u64 = 1_048_576
+
+@derive(std.Json)
+pub struct ExecRequest {
+    pub argv: Vec<str> = []
+    pub cwd: str = "/"
+    pub tty: bool = false
+    pub cols: u16 = 0
+    pub rows: u16 = 0
+}
+
+@derive(std.Json)
+pub struct AgentLoad {
+    pub id: str
+    pub name: str
+    pub cpu: u64
+    pub used: u64
+}
+
+@derive(std.Json)
+pub struct AgentStatus {
+    pub sampled: bool = false
+    pub cpu: u64 = 0
+    pub memory: u64 = 0
+    pub used: u64 = 0
+    pub storage: u64 = 0
+    pub uptime: u64 = 0
+    pub containers: Vec<AgentLoad> = []
+    pub ports: Vec<u16> = []
+}
+
+pub struct Frame {
+    pub tag: u8
+    pub data: Vec<u8>
+}
+
+pub fn write_frame(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
+    if data.len > MAX_FRAME { fail std.sys.io_of(std.os.EINVAL, "frame") }
+    let hdr = std.bytes.Writer.with_capacity(5)
+    hdr.push_u8(tag)
+    hdr.push_u32_be(data.len.to_u32())
+    std.sys.Net.send(fd, hdr.view_of())?
+    if data.len > 0 { std.sys.Net.send(fd, data)? }
+}
+
+fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
+    let start = into.len()
+    let got: u64 = 0
+    while got < count {
+        let n = std.sys.Net.recv_upto(fd, mut into, count - got)?
+        if n == 0 {
+            if into.len() == start { return false }
+            fail std.sys.IoError { kind: .UnexpectedEof, path: "frame" }
+        }
+        got += n
+    }
+    true
+}
+
+pub fn read_frame(fd: std.os.Fd) -> Option<Frame> needs { std.sys.Net } fails { std.sys.IoError } {
+    let hdr = std.bytes.Bytes.new()
+    if !read_exact(fd, mut hdr, 5)? { return .None }
+    let tag = hdr.byte(0)
+    let len: u64 = (hdr.byte(1).to_u64() << 24)
+        | (hdr.byte(2).to_u64() << 16)
+        | (hdr.byte(3).to_u64() << 8)
+        | hdr.byte(4).to_u64()
+    if len > MAX_FRAME { fail std.sys.io_of(std.os.EINVAL, "frame") }
+    let body = std.bytes.Bytes.new()
+    if len > 0 && !read_exact(fd, mut body, len)? {
+        fail std.sys.IoError { kind: .UnexpectedEof, path: "frame" }
+    }
+    .Some(Frame { tag: tag, data: body.into_vec() })
+}
+
+pub fn read_line(fd: std.os.Fd, max_len: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    while buf.len() < max_len {
+        let n = std.sys.Net.recv_upto(fd, mut buf, 1)?
+        if n == 0 {
+            if buf.is_empty() { return .None }
+            break
+        }
+        if buf.byte(buf.len() - 1) == 10 {
+            buf.truncate(buf.len() - 1)
+            break
+        }
+    }
+    if !buf.is_empty() && buf.byte(buf.len() - 1) == 13 { buf.truncate(buf.len() - 1) }
+    .Some(buf.into_str_lossy())
+}

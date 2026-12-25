@@ -1,0 +1,26 @@
+namespace agent
+
+shareable extern service VsockListenSys {
+    fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
+    fn bind(fd: i32, addr: vm.SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "bind"
+    fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
+}
+
+fn vsock_listen(cid: u32, port: u32, backlog: i32, nonblock: bool) -> std.os.Fd needs { VsockListenSys, std.sys.Fs } fails { std.sys.IoError } {
+    let label = "vsock:$cid:$port"
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
+    let flags = vm.SOCK_STREAM | vm.SOCK_CLOEXEC | (if nonblock { vm.SOCK_NONBLOCK } else { 0 })
+    let raw = try { VsockListenSys.socket(vm.AF_VSOCK, flags, 0)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.close_quiet(move fd)
+    let addr = vm.vm_addr(cid, port)
+    try {
+        let _ = VsockListenSys.bind(fd.borrow().raw_fd(), addr, vm.SOCKADDR_VM_LEN)?
+        let _ = VsockListenSys.listen(fd.borrow().raw_fd(), backlog)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, label),
+    }
+    fd
+}

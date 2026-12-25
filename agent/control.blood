@@ -1,0 +1,61 @@
+namespace agent
+
+fn format_latest_text(reading: Reading) -> str {
+    let text = "${reading.cpu}\n${reading.used}\n${reading.storage}\n${reading.uptime}\n"
+    for item in reading.containers { text.push("${item.id} ${item.cpu} ${item.used}\n") }
+    text
+}
+
+fn build_status(reading: Option<Reading>, ports: [u16]) -> vm.AgentStatus {
+    let port_list: Vec<u16> = []
+    for p in ports { port_list.push(p) }
+    match reading {
+        .None => vm.AgentStatus { sampled: false, ports: port_list },
+        .Some(r) => {
+            let items: Vec<vm.AgentLoad> = []
+            for item in r.containers {
+                items.push(vm.AgentLoad { id: item.id.clone(), name: item.name.clone(), cpu: item.cpu, used: item.used })
+            }
+            vm.AgentStatus {
+                sampled: true
+                cpu: r.cpu
+                memory: r.memory
+                used: r.used
+                storage: r.storage
+                uptime: r.uptime
+                containers: items
+                ports: port_list
+            }
+        },
+    }
+}
+
+fn control_reply(line: str, reading: Option<Reading>, ports: [u16]) -> str {
+    let cmd = line.trim()
+    if cmd == "ping" { return "ok\n" }
+    if cmd == "ports" {
+        let list: Vec<u16> = [p for p in ports]
+        return "${std.json.encode(list)}\n"
+    }
+    if cmd == "status" {
+        return "${std.json.encode(build_status(reading, ports))}\n"
+    }
+    if cmd == "latest" {
+        return match reading {
+            .Some(r) => format_latest_text(r),
+            .None => "err no reading yet\n",
+        }
+    }
+    "err unknown command\n"
+}
+
+fn history_reply(line: str) -> str needs { std.sys.Fs } {
+    let parts: Vec<str> = [w.clone() for w in line.trim().split(" ") if !w.is_empty()]
+    if parts.len() != 3 || parts[0] != "history" { return "err usage: history MINUTES json|OFFSET\n" }
+    let minutes = number(parts[1])
+    if minutes < 1 || minutes > 1440 { return "err history covers 1 to 1440 minutes\n" }
+    let list = readings(minutes)
+    if parts[2] == "json" { return "${std.json.encode(list)}\n" }
+    if list.is_empty() { return "err nothing is recorded yet\n" }
+    table(list, minutes, std.num.parse_i64(parts[2]) ?? 0)
+}

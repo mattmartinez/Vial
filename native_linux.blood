@@ -1,0 +1,355 @@
+namespace vial
+
+fn native_engine_tools(arch: str) -> Vec<str> {
+    ["qemu-img", "qemu-system-$arch", "curl"]
+}
+
+fn native_control_query(cid: u32, cmd: str) -> Option<str> needs { std.sys.Net, std.sys.Fs, VsockConnectSys } {
+    let fd = match try vsock_connect(cid, vm.PORT_CONTROL) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    defer std.sys.close_quiet(move fd)
+    let buf = std.bytes.Bytes.new()
+    let ok = try {
+        std.sys.Net.send(fd, std.bytes.of_str("$cmd\n").view_of())?
+        std.sys.Net.shutdown_write(fd)?
+        loop {
+            let n = std.sys.Net.recv_upto(fd, mut buf, 16_384)?
+            if n == 0 { break }
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !ok { return .None }
+    .Some(buf.into_str_lossy())
+}
+
+fn read_local_agent() -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
+    let path = beside("vial-agent")
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    (try std.sys.Fs.read(path)).ok()
+}
+
+fn native_build_base(arch: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let .Some(agent_bytes) = read_local_agent() else {
+        return Reply { code: 1, err: "Missing vial-agent beside vial. Run tools/build.sh first." }
+    }
+    let img = ensure_cloud_image(arch)
+    if img.code != 0 { return img }
+    let base_dir = native_base_dir()
+    let draft = std.path.join(base_dir, "draft")
+    let _ = (try std.sys.Fs.remove_tree(draft)).is_ok()
+    if (try std.sys.Fs.make_dir_all(draft)).is_err() {
+        return Reply { code: 1, err: "Could not create $draft." }
+    }
+    let disk = std.path.join(draft, "disk.qcow2")
+    let copied = run(["cp", "--reflink=auto", img.out, disk.clone()], false)
+    if copied.code != 0 { return copied }
+    let grown = run(["qemu-img", "resize", disk.clone(), "10G"], false)
+    if grown.code != 0 { return grown }
+    let iso = std.path.join(draft, "cidata.iso")
+    let seed = SeedIso { path: iso.clone(), instance_id: "vial-base", hostname: "vial-base", user_data: base_user_data() }
+    if !write_cidata_iso(seed, move agent_bytes) {
+        return Reply { code: 1, err: "Could not write $iso." }
+    }
+    say("Building the native base disk from official Ubuntu 26.04 and Docker packages. This happens once.")
+    let cfg = NativeConfig { name: "base", cid: 0, arch: arch.clone(), cpu: 2, memory: 2, disk: 10 }
+    let qcmd = std.sys.argv_command(qemu_argv(draft, cfg, false))
+    let qlog = std.path.join(draft, "qemu.log")
+    let child = match try std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: qlog, append: false },
+        stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    }) {
+        .Ok(c) => c,
+        .Err(_) => return Reply { code: 1, err: "Could not start qemu-system-$arch." },
+    }
+    let waited = (try child.wait_within(360_000_000_000)).ok() ?? .None
+    if waited is .None {
+        child.abort()
+        return Reply { code: 1, err: "Timed out building the native base disk. See $draft/serial.log." }
+    }
+    let _ = (try child.wait()).is_ok()
+    let serial = std.sys.Fs.read_text(std.path.join(draft, "serial.log")) ?? ""
+    if !serial.contains("VIAL_BASE_OK") {
+        return Reply { code: 1, err: "Native base provisioning failed. See $draft/serial.log." }
+    }
+    if (try std.sys.Fs.rename(disk, native_base_disk())).is_err() {
+        return Reply { code: 1, err: "Could not finalize the native base disk." }
+    }
+    let _ = (try std.sys.Fs.remove_tree(draft)).is_ok()
+    Reply { code: 0 }
+}
+
+fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.os.target() is .Linux) {
+        return Reply { code: 1, err: "Native engine currently runs on Linux hosts." }
+    }
+    if c.mounts is .Some(paths) && !paths.is_empty() {
+        return Reply { code: 1, err: "Host directory mounts are not yet enabled in VIAL_ENGINE=native." }
+    }
+    let cache = std.sys.cache_dir() ?? "/tmp"
+    try {
+        std.sys.Fs.make_dir_all(cache)?
+        let lock_fd = std.sys.Fs.open(std.path.join(cache, "vial-native-base.lock"), .ReadWriteCreate)?
+        defer std.sys.close_quiet(move lock_fd)
+        let free = try { std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
+        if !free {
+            say("Waiting for another native vial start to finish.")
+            std.sys.Fs.lock(lock_fd, .Exclusive)?
+        }
+        native_create_locked(name, c)
+    } catch {
+        std.sys.IoError { path, .. } => Reply { code: 1, err: "Could not lock native base disk at $path." },
+    }
+}
+
+fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let dir = native_dir(name)
+    if std.sys.Fs.exists(std.path.join(dir, "config.json")) ?? false {
+        return Reply { code: 1, err: "Another vial start already created $name." }
+    }
+    let arch = host_arch()
+    let base = native_base_disk()
+    if !(std.sys.Fs.exists(base) ?? false) {
+        let built = native_build_base(arch)
+        if built.code != 0 { return built }
+    }
+    if (try std.sys.Fs.make_dir_all(dir)).is_err() {
+        return Reply { code: 1, err: "Could not create $dir." }
+    }
+    let disk_gb = if c.disk > 0 { c.disk } else { 60 }
+    let disk = std.path.join(dir, "disk.qcow2")
+    let copied = run(["cp", "--reflink=auto", base, disk.clone()], false)
+    if copied.code != 0 {
+        let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+        return copied
+    }
+    let grown = run(["qemu-img", "resize", disk, "${disk_gb}G"], false)
+    if grown.code != 0 {
+        let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+        return grown
+    }
+    let cfg = NativeConfig {
+        name: name.clone()
+        cid: allocate_cid(native_root())
+        arch: arch
+        cpu: if c.cpu > 0 { c.cpu } else { 4 }
+        memory: if c.memory > 0 { c.memory } else { 8 }
+        disk: disk_gb
+    }
+    if !write_native_config(dir, cfg) {
+        let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+        return Reply { code: 1, err: "Could not write config for $name." }
+    }
+    let agent_bytes = read_local_agent() ?? []
+    let seed = SeedIso {
+        path: std.path.join(dir, "cidata.iso")
+        instance_id: "vial-$name-${cfg.cid}"
+        hostname: "vial-$name"
+        user_data: profile_user_data()
+    }
+    if !write_cidata_iso(seed, move agent_bytes) {
+        let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
+        return Reply { code: 1, err: "Could not write cidata ISO for $name." }
+    }
+    Reply { code: 0 }
+}
+
+fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, VsockConnectSys } {
+    let dir = native_dir(name)
+    let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
+    if is_native_running(dir) { return Reply { code: 0 } }
+    let agent_bytes = read_local_agent() ?? []
+    let seed = SeedIso {
+        path: std.path.join(dir, "cidata.iso")
+        instance_id: "vial-$name-${cfg.cid}"
+        hostname: "vial-$name"
+        user_data: profile_user_data()
+    }
+    let _ = write_cidata_iso(seed, move agent_bytes)
+    let self_bin = std.sys.Process.self_path() ?? "vial"
+    let dcmd = std.sys.argv_command([self_bin, "_daemon", name.clone()])
+    let dlog = std.path.join(dir, "daemon.log")
+    let child = match try std.sys.spawn_io(dcmd, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: dlog.clone(), append: true },
+        stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true
+    }) {
+        .Ok(c) => c,
+        .Err(_) => return Reply { code: 1, err: "Could not launch native daemon for $name." },
+    }
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => (),
+        .Err(std.sys.IoDetachError { child: stuck, .. }) => {
+            std.sys.IoChild.abort(move stuck)
+            return Reply { code: 1, err: "Could not detach native daemon for $name." }
+        },
+    }
+    let sock = "unix://$dir/sock/docker.sock"
+    for attempt in 0..180 {
+        std.sys.Clock.sleep(std.time.millis(500))
+        if attempt >= 4 && !is_native_running(dir) {
+            return Reply { code: 1, err: "Native VM $name exited during boot. Check $dir/serial.log and $dlog." }
+        }
+        let ping = native_control_query(cfg.cid, "ping") ?? ""
+        if ping.trim() != "ok" { continue }
+        if run(["docker", "--host", sock.clone(), "version"], false).code == 0 {
+            return Reply { code: 0 }
+        }
+    }
+    Reply { code: 1, err: "Timed out waiting for $name to become ready. Check $dir/serial.log." }
+}
+
+fn native_halt(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let dir = native_dir(name)
+    if !is_native_running(dir) { return Reply { code: 0 } }
+    let sock = std.path.join(dir, "daemon.sock")
+    if (try std.sys.Unix.connect(sock)).ok() is .Some(fd) {
+        let _ = (try std.sys.Net.send(fd, std.bytes.of_str("stop\n").view_of())).is_ok()
+        let _ = (try vm.read_line(fd, 64)).is_ok()
+        std.sys.close_quiet(move fd)
+    }
+    for _ in 0..70 {
+        if !is_native_running(dir) { return Reply { code: 0 } }
+        std.sys.Clock.sleep(std.time.millis(500))
+    }
+    Reply { code: 1, err: "Timed out waiting for $name to stop." }
+}
+
+fn native_destroy(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+    let halted = native_halt(name)
+    if halted.code != 0 { return halted }
+    let dir = native_dir(name)
+    if (try std.sys.Fs.remove_tree(dir)).is_err() {
+        return Reply { code: 1, err: "Could not remove $dir." }
+    }
+    Reply { code: 0 }
+}
+
+fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if c.mounts is .Some(paths) && !paths.is_empty() {
+        return Reply { code: 1, err: "Host directory mounts are not yet enabled in VIAL_ENGINE=native." }
+    }
+    let dir = native_dir(name)
+    let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
+    if c.cpu > 0 { cfg.cpu = c.cpu }
+    if c.memory > 0 { cfg.memory = c.memory }
+    if c.disk > cfg.disk {
+        let grown = run(["qemu-img", "resize", std.path.join(dir, "disk.qcow2"), "${c.disk}G"], false)
+        if grown.code != 0 { return grown }
+        cfg.disk = c.disk
+    }
+    if !write_native_config(dir, cfg) {
+        return Reply { code: 1, err: "Could not update config for $name." }
+    }
+    Reply { code: 0 }
+}
+
+fn native_inspected(row: Profile) -> Profile needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, VsockConnectSys } {
+    let p = row.clone()
+    if p.state != "Running" { return p }
+    let dir = native_dir(p.name)
+    let status: Option<vm.AgentStatus> = match read_native_config(dir) {
+        .Some(cfg) => match native_control_query(cfg.cid, "status") {
+            .Some(text) => (try std.json.decode<vm.AgentStatus>(text)).ok(),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    if status is .Some(st) && st.sampled {
+        p.cpu = st.cpu
+        p.used = st.used
+        p.storage = st.storage
+        p.uptime = st.uptime
+        p.sampled = true
+    } else {
+        p.warning = "Guest metrics unavailable. "
+    }
+    let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
+    if ps.code == 0 {
+        p.containers = parse_containers(ps.out)
+        if status is .Some(st) && st.sampled {
+            for item in mut p.containers {
+                for load in st.containers {
+                    if item.id == load.id { item.cpu = load.cpu; item.used = load.used }
+                }
+            }
+        }
+    } else {
+        p.warning.push("Docker unavailable. Check the CLI and guest socket.")
+    }
+    p
+}
+
+fn native_history(name: str, minutes: str, format: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, VsockConnectSys } {
+    let .Some(cfg) = read_native_config(native_dir(name)) else { return error("No native profile $name.") }
+    let .Some(text) = native_control_query(cfg.cid, "history $minutes $format") else {
+        return error("Could not reach guest agent in $name.")
+    }
+    if text.starts_with("err ") { return error(text[4..text.len()].trim()) }
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text).view_of())?; 0 } catch { std.sys.IoError { .. } => 1 }
+}
+
+fn feed_exec_stdin(raw_fd: i32) needs { std.sys.Stdio, std.sys.Net } {
+    let fd = std.os.from_raw(raw_fd)
+    let buf = std.bytes.Bytes.new()
+    loop {
+        buf.clear()
+        let n = match try std.sys.Stdio.read_in(mut buf) {
+            .Ok(k) => k,
+            .Err(_) => 0,
+        }
+        if n == 0 { break }
+        if (try vm.write_frame(fd, vm.FRAME_STDIN, buf.view_of())).is_err() { break }
+    }
+    let _ = (try vm.write_frame(fd, vm.FRAME_STDIN_EOF, [])).is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+fn native_exec(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VsockConnectSys } {
+    let .Some(cfg) = read_native_config(native_dir(name)) else { return error("No native profile $name.") }
+    let fd = match try vsock_connect(cfg.cid, vm.PORT_EXEC) {
+        .Ok(f) => f,
+        .Err(_) => return error("Could not connect to guest exec service in $name."),
+    }
+    defer std.sys.close_quiet(move fd)
+    let argv: Vec<str> = []
+    for i in 0..args.len {
+        if i == 0 && args[i] == "--" { continue }
+        argv.push(args[i].clone())
+    }
+    let req = vm.ExecRequest { argv: argv, cwd: "/" }
+    if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())).is_err() {
+        return error("Could not send exec request to $name.")
+    }
+    let piped = !std.sys.Stdio.is_tty(0)
+    if !piped {
+        let _ = (try vm.write_frame(fd, vm.FRAME_STDIN_EOF, [])).is_ok()
+        return read_exec_frames(fd)
+    }
+    let raw_fd = fd.borrow().raw_fd()
+    scope {
+        let feeder = fork { feed_exec_stdin(raw_fd) }
+        let code = read_exec_frames(fd)
+        std.tasks.Task.join_ok(move feeder)
+        code
+    }
+}
+
+fn read_exec_frames(fd: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Stdio } {
+    loop {
+        let frame = match try vm.read_frame(fd) {
+            .Ok(.Some(f)) => f,
+            _ => return 1,
+        }
+        if frame.tag == vm.FRAME_STDOUT {
+            let _ = (try std.sys.Stdio.write_out(frame.data.view_of())).is_ok()
+        } else if frame.tag == vm.FRAME_STDERR {
+            let _ = (try std.sys.Stdio.write_err_bytes(frame.data.view_of())).is_ok()
+        } else if frame.tag == vm.FRAME_ERR {
+            let msg = (try std.bytes.to_str(frame.data.view_of())).ok() ?? "guest exec error"
+            return error(msg)
+        } else if frame.tag == vm.FRAME_EXIT {
+            return if frame.data.is_empty() { 0 } else { frame.data[0] }
+        }
+    }
+}

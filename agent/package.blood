@@ -2,6 +2,9 @@ Package {
     name: "agent"
     version: "0.1.0"
     entry: "agent.main"
-    caps: [.Env, .Stdio, .Process, .Fs, .Clock, .Scheduler]
-    ffi: .Some { value: Ffi { symbols: ["statvfs", "fallocate"] } }
+    caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler]
+    ffi: .Some { value: Ffi { symbols: ["statvfs", "fallocate", "socket", "bind", "listen"] } }
+    deps: [
+        Dep { name: "vm", caps: [.Fs, .Net] },
+    ]
 }

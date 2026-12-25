@@ -79,7 +79,7 @@ fn install_recorder(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.F
     if r.code != 0 { let _ = error("Could not update the recorder in $name, so vial history may have no new readings. ${r.err}") }
 }
 
-fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock } {
+fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Net, VsockConnectSys } {
     let minutes = "10"
     let format = "${std.sys.Clock.zone_offset(std.sys.Clock.wall()) ?? 0}"
     let i: u64 = 0
@@ -91,6 +91,7 @@ fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio,
         } else { return error("Invalid options. Use --minutes 1..1440 or --json.") }
         i += 1
     }
+    if use_native() { return native_history(name, minutes, format) }
     let argv = guest(name)
     for a in [RECORDER, "history", minutes, format] { argv.push(a.clone()) }
     // SSH would swallow the input of a script that reads its history in a loop.

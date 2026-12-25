@@ -1,0 +1,29 @@
+namespace vial
+
+fn qmp_command(sock_path: str, cmd: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    let fd = match try std.sys.Unix.connect(sock_path) {
+        .Ok(f) => f,
+        .Err(_) => return false,
+    }
+    defer std.sys.close_quiet(move fd)
+    try {
+        let greeting = vm.read_line(fd, 8192)?
+        if greeting is .None { return false }
+        std.sys.Net.send(fd, std.bytes.of_str("{\"execute\":\"qmp_capabilities\"}\n").view_of())?
+        let _ = vm.read_line(fd, 8192)?
+        std.sys.Net.send(fd, std.bytes.of_str("{\"execute\":\"$cmd\"}\n").view_of())?
+        let reply = vm.read_line(fd, 8192)?
+        match reply {
+            .Some(text) => text.contains("\"return\""),
+            .None => false,
+        }
+    } catch { std.sys.IoError { .. } => false }
+}
+
+fn qmp_powerdown(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    qmp_command(sock_path, "system_powerdown")
+}
+
+fn qmp_quit(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs } {
+    qmp_command(sock_path, "quit")
+}
