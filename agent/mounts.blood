@@ -1,0 +1,61 @@
+namespace agent
+
+const CIDATA_MOUNT: str = "/mnt/cidata"
+const HOSTS_FILE: str = "/etc/hosts"
+const HOST_ALIAS: str = "10.0.2.2 host.docker.internal"
+
+fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Capture
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => r.status is .Code { code: 0 },
+        .Err(_) => false,
+    }
+}
+
+fn ensure_host_alias() needs { std.sys.Fs } {
+    let text = read(HOSTS_FILE)
+    if text.contains("host.docker.internal") { return }
+    let next = text.clone()
+    if !next.is_empty() && !next.ends_with("\n") { next.push("\n") }
+    next.push("$HOST_ALIAS\n")
+    let _ = (try std.sys.Fs.write_atomic(HOSTS_FILE, std.bytes.of_str(next).view_of())).is_ok()
+}
+
+fn parse_mount_specs(text: str) -> Vec<(str, str)> {
+    let specs: Vec<(str, str)> = []
+    for line in text.lines() {
+        let parts = line.split("\t")
+        if parts.len() != 2 { continue }
+        let tag = parts[0].trim()
+        let target = parts[1].trim()
+        if tag.is_empty() || !target.starts_with("/") || target == "/" { continue }
+        specs.push((tag, target))
+    }
+    specs
+}
+
+fn already_mounted(target: str) -> bool needs { std.sys.Process } {
+    run_quiet(["mountpoint", "-q", target.clone()])
+}
+
+fn mount_9p(tag: str, target: str) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if already_mounted(target) { return }
+    if (try std.sys.Fs.make_dir_all(target)).is_err() {
+        log("cannot create mount point $target")
+        return
+    }
+    let ok = run_quiet(["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", tag.clone(), target.clone()])
+    if !ok { log("cannot mount $tag at $target") }
+}
+
+fn setup_guest_runtime() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    ensure_host_alias()
+    if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return }
+    let mounted_here = !already_mounted(CIDATA_MOUNT) && run_quiet(["mount", "-o", "ro", "LABEL=cidata", CIDATA_MOUNT])
+    if mounted_here || already_mounted(CIDATA_MOUNT) {
+        let specs = parse_mount_specs(read("$CIDATA_MOUNT/vial-mounts"))
+        for (tag, target) in specs { mount_9p(tag, target) }
+        if mounted_here { let _ = run_quiet(["umount", CIDATA_MOUNT]) }
+    }
+}

@@ -263,6 +263,15 @@ struct SeedIso {
     instance_id: str
     hostname: str
     user_data: str
+    mounts: Vec<str> = []
+}
+
+fn mount_manifest(mounts: [str]) -> str {
+    let out = ""
+    for i in 0..mounts.len {
+        out.push("vial$i\t${mounts[i]}\n")
+    }
+    out
 }
 
 fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { std.sys.Fs } {
@@ -272,6 +281,7 @@ fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { st
         vm.IsoFile { name: "user-data", mode: 0o100644, data: std.bytes.of_str(seed.user_data) },
         vm.IsoFile { name: "vial-agent.service", mode: 0o100644, data: std.bytes.of_str(native_agent_service()) },
         vm.IsoFile { name: "vial-sync-agent", mode: 0o100755, data: std.bytes.of_str(sync_agent_script()) },
+        vm.IsoFile { name: "vial-mounts", mode: 0o100644, data: std.bytes.of_str(mount_manifest(seed.mounts.view_of())) },
     ]
     if !agent_bytes.is_empty() {
         files.push(vm.IsoFile { name: "vial-agent", mode: 0o100755, data: agent_bytes })
@@ -296,6 +306,12 @@ fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool) -> Vec<str> {
     if with_vsock {
         argv.push("-device")
         argv.push("vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}")
+    }
+    for i in 0..cfg.mounts.len() {
+        argv.push("-fsdev")
+        argv.push("local,id=vialfs$i,path=${cfg.mounts[i]},security_model=none")
+        argv.push("-device")
+        argv.push("virtio-9p-pci,fsdev=vialfs$i,mount_tag=vial$i")
     }
     for extra in [
         "-qmp", "unix:$dir/qmp.sock,server=on,wait=off",

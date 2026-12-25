@@ -299,6 +299,7 @@ fn serve_loop(
 }
 
 fn serve() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys } {
+    setup_guest_runtime()
     try {
         let watch = std.sys.Signals.open([.Term, .Int])?
         defer watch.close()?

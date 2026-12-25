@@ -80,12 +80,25 @@ fn native_build_base(arch: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sy
     Reply { code: 0 }
 }
 
+fn validate_host_mounts(mounts: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs } {
+    let .Some(paths) = mounts else { return .None }
+    for path in paths {
+        let info = (try std.sys.Fs.stat(path)).ok()
+        let is_dir = match info {
+            .Some(st) => st.kind is .Dir,
+            .None => false,
+        }
+        if !is_dir { return .Some("Mounted path $path is not an existing directory.") }
+    }
+    .None
+}
+
 fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if !(std.os.target() is .Linux) {
         return Reply { code: 1, err: "Native engine currently runs on Linux hosts." }
     }
-    if c.mounts is .Some(paths) && !paths.is_empty() {
-        return Reply { code: 1, err: "Host directory mounts are not yet enabled in VIAL_ENGINE=native." }
+    if validate_host_mounts(c.mounts) is .Some(msg) {
+        return Reply { code: 1, err: msg }
     }
     let cache = std.sys.cache_dir() ?? "/tmp"
     try {
@@ -136,6 +149,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
         cpu: if c.cpu > 0 { c.cpu } else { 4 }
         memory: if c.memory > 0 { c.memory } else { 8 }
         disk: disk_gb
+        mounts: c.mounts.clone() ?? []
     }
     if !write_native_config(dir, cfg) {
         let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
@@ -147,6 +161,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
         instance_id: "vial-$name-${cfg.cid}"
         hostname: "vial-$name"
         user_data: profile_user_data()
+        mounts: cfg.mounts.clone()
     }
     if !write_cidata_iso(seed, move agent_bytes) {
         let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
@@ -165,6 +180,7 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         instance_id: "vial-$name-${cfg.cid}"
         hostname: "vial-$name"
         user_data: profile_user_data()
+        mounts: cfg.mounts.clone()
     }
     let _ = write_cidata_iso(seed, move agent_bytes)
     let self_bin = std.sys.Process.self_path() ?? "vial"
@@ -226,13 +242,14 @@ fn native_destroy(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.C
 }
 
 fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
-    if c.mounts is .Some(paths) && !paths.is_empty() {
-        return Reply { code: 1, err: "Host directory mounts are not yet enabled in VIAL_ENGINE=native." }
+    if validate_host_mounts(c.mounts) is .Some(msg) {
+        return Reply { code: 1, err: msg }
     }
     let dir = native_dir(name)
     let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
     if c.cpu > 0 { cfg.cpu = c.cpu }
     if c.memory > 0 { cfg.memory = c.memory }
+    if c.mounts is .Some(paths) { cfg.mounts = paths.clone() }
     if c.disk > cfg.disk {
         let grown = run(["qemu-img", "resize", std.path.join(dir, "disk.qcow2"), "${c.disk}G"], false)
         if grown.code != 0 { return grown }

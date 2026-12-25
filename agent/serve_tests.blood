@@ -52,3 +52,10 @@ test "pty allocator creates a /dev/pts slave on Linux" {
         set_pty_size(master, 120, 40)
     }
 }
+
+test "mount spec parser handles spaces and ignores invalid lines" {
+    let specs = parse_mount_specs("vial0\t/work/my repo\nbadline\nvial1\t/\nvial2\t/data\n")
+    assert specs.len() == 2
+    assert specs[0].0 == "vial0" && specs[0].1 == "/work/my repo"
+    assert specs[1].0 == "vial2" && specs[1].1 == "/data"
+}
