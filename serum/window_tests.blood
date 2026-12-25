@@ -1,7 +1,7 @@
 /// Drives the window against a compositor made of a socket pair.
 namespace serum
 
-priv bundle WindowTest = { std.sys.Host, std.tasks.Tasks, WireOs, WayOs, std.Unsafe }
+priv bundle WindowTest = { std.sys.Host, std.tasks.Tasks, WireOs, std.Unsafe }
 
 priv const KEYMAP: str = """
 xkb_keymap {
@@ -173,30 +173,27 @@ priv fn has(seen: [Request], id: u32, opcode: u32, args: [u32]) -> bool {
     false
 }
 
-/// Hands the client a keymap in shared memory along with its event.
-priv fn send_keymap(peer: std.os.Fd, keyboard: u32, text: str) needs { WireOs, WayOs, std.Unsafe } { send_sized_keymap(peer, keyboard, text, text.len() + 1) }
+/// Hands the client a keymap in a file along with its event.
+priv fn send_keymap(peer: std.os.Fd, keyboard: u32, text: str) needs { WindowTest } { send_sized_keymap(peer, keyboard, text, text.len() + 1) }
 
 /// The same, with any size in the event.
-priv fn send_sized_keymap(peer: std.os.Fd, keyboard: u32, text: str, size: u64) needs { WireOs, WayOs, std.Unsafe } {
+priv fn send_sized_keymap(peer: std.os.Fd, keyboard: u32, text: str, size: u64) needs { WindowTest } {
     let raw = std.bytes.of_str(text)
     raw.push(0u8)
-    let fd = WayOs.memfd_create(c"vial-test", 1) ?? -1
-    let _ = WayOs.ftruncate(fd, raw.len().to_i64()) ?? 0
-    let map = std.ffi.MutPtr.from_raw<u8>((WayOs.mmap(0, raw.len(), 3, 1, fd, 0) ?? 0).to_u64())
-    let _ = WayOs.copy_in(map, raw, raw.len())
-    let _ = WayOs.munmap(map, raw.len())
+    let made = (try nameless_file(std.sys.temp_dir(), raw)).ok()
+    let .Some(file) = move made else { return }
     let data = event(keyboard, 0, [1, size.to_u32()])
     let io = WireOs.malloc(4096)
-    let _ = WayOs.copy_in(io, data, data.len())
+    for i in 0..data.len() { io.write_at(i, data[i]) }
     wl_put_u64_ptr(io, 1024, io.raw())
     wl_put_u64_ptr(io, 1032, data.len())
     wl_put_u64_ptr(io, 2048, 20)
     wl_put_u32_ptr(io, 2056, 1)
     wl_put_u32_ptr(io, 2060, 1)
-    wl_put_u32_ptr(io, 2064, fd.to_u32())
+    wl_put_u32_ptr(io, 2064, file.borrow().raw_fd().to_u32())
     let hdr = MsgHdr { name: 0, namelen: 0, _pad0: 0, iov: io.raw() + 1024, iovlen: 1, control: io.raw() + 2048, controllen: 24, flags: 0, _pad1: 0 }
     let _ = WireOs.sendmsg(peer.borrow().raw_fd(), hdr, 0) ?? 0
-    let _ = WireOs.close_fd(fd)
+    std.sys.close_quiet(move file)
     WireOs.free(io)
 }
 
@@ -207,12 +204,15 @@ priv linear struct Desk {
     seen: Vec<Request>
 }
 
-priv fn Desk.open() -> Option<Desk> needs { WindowTest } fails { std.sys.IoError } {
+priv fn Desk.open() -> Option<Desk> needs { WindowTest } fails { std.sys.IoError } { Desk.open_in(std.sys.temp_dir())? }
+
+/// The same, with the files for the frames in `dir`.
+priv fn Desk.open_in(dir: str) -> Option<Desk> needs { WindowTest } fails { std.sys.IoError } {
     let (ours, peer) = std.sys.Unix.pair()?
     let seen: Vec<Request> = []
     let opened = scope {
         let server = fork { answer_handshake(peer) }
-        let w = Wayland.connect_fd(move ours)
+        let w = Wayland.connect_fd(move ours, dir)
         seen = std.tasks.Task.join_ok(move server)
         w
     }
@@ -262,7 +262,7 @@ priv fn Desk.window(mut s: Desk) -> u32 needs { WindowTest } {
 priv fn whole() -> Clip { Clip { x0: 0, y0: 0, x1: 4, y1: 2 } }
 
 test "the handshake binds each global at a version the panel speaks" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         s.watch()
         let wanted: [(str, u32); 6] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_seat", 7), ("xdg_wm_base", 5), ("wp_cursor_shape_manager_v1", 1), ("wl_output", 0)]
@@ -278,7 +278,7 @@ test "the handshake binds each global at a version the panel speaks" {
 }
 
 test "the window has one size, reports its scale, and sends only what changed" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         let px: Vec<u32> = [1, 2, 3, 4, 5, 6, 7, 8]
         assert !s.w.present(px, 4, 2, 4, 2, [whole()])
@@ -325,8 +325,88 @@ test "the window has one size, reports its scale, and sends only what changed" {
     }
 }
 
+/// Whether the compositor finds these pixels in the file of the buffer at `slot`.
+priv fn Desk.shows(s: Desk, slot: u64, px: [u32]) -> bool {
+    if slot >= s.w.buffers.len() || s.w.buffers[slot].map.len() != px.len() * 4 { return false }
+    for i in 0..px.len() { if s.w.buffers[slot].map.load_u32_le(i * 4) != px[i] { return false } }
+    true
+}
+
+/// Lets go of the buffer at `slot`, as a compositor does once another one is on screen.
+priv fn Desk.release(mut s: Desk, slot: u64) needs { WindowTest } {
+    send(s.peer, s.w.buffers[slot].id, 0, [])
+    assert s.w.pump(0.0).is_empty()
+}
+
+test "a buffer that sat out a frame catches up, and no file is left behind" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
+        let dir = std.test.TempDir.keep(std.test.TempDir.new()?)
+        let .Some(s) = Desk.open_in(dir)? else { return }
+        let _ = s.window()
+        let px: Vec<u32> = [0xff000001, 0x80000002, 3, 0xffffffff, 5, 6, 7, 0x12345678]
+        assert s.w.present(px, 4, 2, 4, 2, [whole()]) && s.shows(0, px)
+        px[5] = 60
+        assert s.w.present(px, 4, 2, 4, 2, [Clip { x0: 1, y0: 1, x1: 2, y1: 2 }]) && s.shows(1, px)
+        s.release(0)
+        px[2] = 30
+        px[3] = 40
+        assert s.w.present(px, 4, 2, 4, 2, [Clip { x0: 2, y0: 0, x1: 4, y1: 1 }]) && s.shows(0, px)
+        s.release(1)
+        px[7] = 80
+        assert s.w.present(px, 4, 2, 4, 2, [Clip { x0: 3, y0: 1, x1: 4, y1: 2 }]) && s.shows(1, px)
+        s.release(1)
+        s.release(0)
+        assert s.w.present(px, 4, 2, 4, 2, [Clip { x0: 0, y0: 0, x1: 4, y1: -1 }]) && s.shows(0, px)
+        assert s.w.present(px, 3, 1, 3, 1, [Clip { x0: 0, y0: 0, x1: 3, y1: 1 }]) && s.shows(0, px[..3])
+        let wide = MAX_STALE.to_i64() + 1
+        let row = Vec.filled<u32>(MAX_STALE + 1, 1u32)
+        assert s.w.present(row, wide.to_i32(), 1, 9, 9, [Clip { x0: 0, y0: 0, x1: wide, y1: 1 }]) && s.shows(0, row)
+        s.release(0)
+        let dots: Vec<Clip> = []
+        for i in 0..wide {
+            row[i.to_u64()] = 2
+            dots.push(Clip { x0: i, y0: 0, x1: i + 1, y1: 1 })
+        }
+        assert s.w.present(row, wide.to_i32(), 1, 9, 9, dots) && s.shows(0, row)
+        s.close()
+        assert (std.sys.Fs.list(dir)?).is_empty()
+        std.sys.Fs.remove_tree(dir)?
+
+        let .Some(lost) = Desk.open_in(dir)? else { return }
+        let _ = lost.window()
+        assert !lost.w.present(px, 4, 2, 4, 2, [whole()])
+        assert lost.w.is_open()
+        lost.close()
+    }
+}
+
+test "every buffer holds the whole picture while the blood moves" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
+        let stage = canvas()?
+        let p = opened([WEB, LAB, WEB.replace("web", "db")])
+        let .Some(s) = Desk.open()? else { return }
+        let _ = s.window()
+        let used: Vec<u64> = []
+        for step in 0..40 {
+            let now = step.to_f64() * 60.0
+            if step % 7 == 3 { p.motion((step * 9).to_f64(), 250.0 + step.to_f64() * 9.0, now) }
+            if step % 13 == 12 { p.wheel(40.0) }
+            if !stage.advance(mut p, now) { continue }
+            let slot = s.w.buffers.len()
+            for i in 0..s.w.buffers.len() { if slot == s.w.buffers.len() && !s.w.buffers[i].busy { slot = i } }
+            let (w, h) = (stage.e.c.w.to_i32(), stage.e.c.h.to_i32())
+            assert s.w.present(stage.e.c.px, w, h, w, h, stage.damage) && s.shows(slot, stage.e.c.px)
+            used.push(slot)
+            // The compositor holds on to one frame, and at times to two.
+            while used.len() > if step % 5 == 4 { 2 } else { 1 } { s.release(used.try_remove(0) ?? 0) }
+        }
+        assert s.w.buffers.len() == BUFFERS
+        s.close()
+    }
+}
+
 test "the pointer moves, presses, scrolls, and drags the window" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         let surface = s.window()
         let p = s.pointer()
@@ -369,7 +449,7 @@ test "the pointer moves, presses, scrolls, and drags the window" {
 }
 
 test "keys arrive as keysyms and text, and a held key repeats on time" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         let k = s.keyboard()
         // This event claims more than its file holds.
@@ -409,7 +489,7 @@ test "keys arrive as keysyms and text, and a held key repeats on time" {
 }
 
 test "a keyboard that leaves and returns gets a new object" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         let k = s.keyboard()
         let seat = s.id_of("wl_seat")
@@ -454,7 +534,7 @@ priv fn quit_at_once(panel: Panel, path: str) needs { WindowTest } fails { FontE
 }
 
 test "a panel that quits lets the last command finish and leaves the socket of the next one alone" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let path = std.test.TempDir.keep(std.test.TempDir.new()?)
         // This command takes its time and then stands in for a new panel that listens on the same path.
         std.sys.Fs.write("$path/vial", std.bytes.of_str("#!/bin/sh\necho \"$$*\" >> $path/calls\ntest \"$$2\" = snapshot && exit\nsleep 0.2\necho late >&2\necho \"$$*\" >> $path/done\ntouch $path/socket\n"))?
@@ -473,7 +553,7 @@ test "a panel that quits lets the last command finish and leaves the socket of t
 }
 
 test "a lost compositor ends the panel once" {
-    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs, std.Unsafe } {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         let _ = s.window()
         let m = WlMsg.new(1, 0u16)

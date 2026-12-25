@@ -25,9 +25,22 @@ struct MsgHdr {
 pub shareable extern service WireOs {
     fn sendmsg(fd: i32, msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
     fn recvmsg(fd: i32, mut msg: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
-    fn close_fd(fd: i32) -> i32 = "close"
     fn malloc(size: u64) -> std.ffi.MutPtr<u8> = "malloc"
     fn free(ptr: std.ffi.MutPtr<u8>) = "free"
+}
+
+/// Closes a descriptor that came with a message or left with one.
+fn close_raw(fd: i32) needs { std.sys.Fs } { std.sys.close_quiet(std.os.from_raw(fd)) }
+
+/// Makes a file that holds `bytes` and has no name, so nothing is left to clean up.
+fn nameless_file(dir: str, bytes: [u8]) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let (pid, nonce) = std.sys.Fs.temp_seed("vial")
+    let path = std.os.temp_name(dir, "vial", pid, nonce)
+    let file = std.sys.Fs.open(path, .ReadWriteCreateNew)?
+    errdefer std.sys.close_quiet(move file)
+    std.sys.Fs.remove(path)?
+    std.sys.Fs.write_all(file, bytes)?
+    file
 }
 
 /// Encodes one Wayland wire message with 32-bit aligned payload and NUL-terminated strings.

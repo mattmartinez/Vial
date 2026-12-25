@@ -6,8 +6,8 @@ Package {
     test_caps: [.Random, .Tty]
     ffi: .Some { value: Ffi {
         symbols: [
-            "sendmsg", "recvmsg", "close", "malloc", "free", "mmap", "munmap", "memfd_create", "ftruncate", "lseek", "memcpy",
-            "NSNumber", "NSMutableDictionary", "numberWithLongLong:", "dictionary", "setObject:forKey:", "CGColorSpaceCopyPropertyList", "IOSurfaceCreate", "IOSurfaceSetValue", "IOSurfaceIsInUse", "IOSurfaceLock", "IOSurfaceUnlock", "IOSurfaceGetBaseAddress", "IOSurfaceGetBytesPerRow",
+            "sendmsg", "recvmsg", "malloc", "free",
+            "memcpy", "NSNumber", "NSMutableDictionary", "numberWithLongLong:", "dictionary", "setObject:forKey:", "CGColorSpaceCopyPropertyList", "IOSurfaceCreate", "IOSurfaceSetValue", "IOSurfaceIsInUse", "IOSurfaceLock", "IOSurfaceUnlock", "IOSurfaceGetBaseAddress", "IOSurfaceGetBytesPerRow",
             "NSObject", "NSApplication", "NSString", "NSDate", "NSEvent", "NSStatusBar", "NSImage", "NSView", "NSBox", "NSColor", "NSViewController",
             "NSTrackingArea", "NSPopover", "NSAppearance", "NSMenu", "NSCursor", "NSWorkspace", "new", "alloc", "retain", "stringWithUTF8String:",
             "UTF8String", "dateWithTimeIntervalSinceNow:", "distantFuture", "distantPast", "sharedApplication", "setActivationPolicy:",

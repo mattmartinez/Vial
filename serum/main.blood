@@ -193,6 +193,6 @@ pub fn main() -> u8 {
         return provide { std.sys.Host, std.tasks.PoolTasks, Cocoa, Runtime, Graphics } { mac_command(std.os.args()) }
     }
     provide { std.Unsafe } {
-        provide { std.sys.Host, std.tasks.PoolTasks, WireOs, WayOs } { command(std.os.args()) }
+        provide { std.sys.Host, std.tasks.PoolTasks, WireOs } { command(std.os.args()) }
     }
 }
