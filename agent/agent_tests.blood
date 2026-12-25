@@ -72,7 +72,7 @@ test "history reads across the rollover and skips torn lines" {
     }
 }
 
-test "history names a crash, a clean stop, a gap, and a kill" {
+test "history names a crash, a clean stop, a gap, a sleep, and a kill" {
     let clean = at(50)
     clean.stopped = true
     let killed = at(51)
@@ -80,6 +80,10 @@ test "history names a crash, a clean stop, a gap, and a kill" {
     assert event(at(50), at(4)).starts_with("The machine died")
     assert event(clean, at(4)).starts_with("The machine shut down")
     assert event(at(50), at(62)) == "No readings for 12 seconds."
+    let woken = at(51)
+    woken.at += 1800
+    assert event(at(50), woken) == "The clock jumped ahead by 30 minutes. The computer may have slept."
+    assert event(woken, at(52)).is_empty()
     assert event(at(50), killed) == "Memory ran out. Processes killed by Linux: 2."
     assert event(at(50), at(51)).is_empty() && event(clean, at(90)).is_empty()
 }

@@ -34,13 +34,20 @@ fn rebooted(before: Reading, now: Reading) -> bool {
     now.boot != before.boot
 }
 
+fn span(seconds: u64) -> str { if seconds < 120 { "$seconds seconds" } else { "${seconds / 60} minutes" } }
+
 fn event(before: Reading, now: Reading) -> str {
     if rebooted(before, now) {
         if before.stopped { return "The machine shut down and started again." }
         return "The machine died without shutting down, then started again."
     }
     if now.kills > before.kills { return "Memory ran out. Processes killed by Linux: ${now.kills - before.kills}." }
-    if !before.stopped && now.uptime > before.uptime + 5 { return "No readings for ${now.uptime - before.uptime} seconds." }
+    if before.stopped { return "" }
+    let passed = less(now.uptime, before.uptime)
+    if passed > 5 { return "No readings for ${span(passed)}." }
+    // While the computer sleeps, the clock and the uptime of a machine can both stand still. Lima then sets only the clock.
+    let jump = less(now.at, before.at + passed)
+    if jump > 5 { return "The clock jumped ahead by ${span(jump)}. The computer may have slept." }
     ""
 }
 
