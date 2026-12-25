@@ -143,7 +143,7 @@ fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
     .None
 }
 
-fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, jobs: std.sync.Channel<BgJob>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, jobs: std.sync.Channel<BgJob>, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Process } {
     if slot >= st.pending.len() || !st.pending[slot].active { return }
     let raw = st.pending[slot].raw
     let fd = std.os.from_raw(raw)
@@ -188,6 +188,10 @@ fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, jobs: std.sync.C
         if std.sync.Channel.try_send(jobs, BgJob { raw: raw, is_exec: false, line: trimmed }) is .Err(_) {
             send_text_and_close(std.os.from_raw(raw), "err busy\n")
         }
+        return
+    }
+    if trimmed.starts_with("time ") {
+        send_text_and_close(std.os.from_raw(raw), apply_guest_time(trimmed))
         return
     }
     let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())

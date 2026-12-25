@@ -44,7 +44,7 @@ fn native_base_dir() -> str needs { std.sys.Env } {
 }
 
 fn native_base_disk() -> str needs { std.sys.Env } {
-    std.path.join(native_base_dir(), "$BASE.qcow2")
+    std.path.join(native_base_dir(), "$BASE.img")
 }
 
 fn remove_file_quiet(path: str) needs { std.sys.Fs } {
@@ -298,7 +298,7 @@ fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool) -> Vec<str> {
         "-cpu", "host",
         "-smp", "${cfg.cpu}",
         "-m", "${cfg.memory}G",
-        "-drive", "file=$dir/disk.qcow2,if=virtio,format=qcow2,discard=unmap",
+        "-drive", "file=$dir/disk.img,if=virtio,format=raw,discard=unmap",
         "-drive", "file=$dir/cidata.iso,media=cdrom,readonly=on",
         "-netdev", "user,id=net0",
         "-device", "virtio-net-pci,netdev=net0",

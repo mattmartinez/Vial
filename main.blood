@@ -170,9 +170,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     }
     if op == "socket" { say(p.socket); return 0 }
     if op == "use" { return use_profile(p) }
-    if op == "autostart" {
-        return if native { error("autostart is not yet enabled in VIAL_ENGINE=native.") } else { register(p, args) }
-    }
+    if op == "autostart" { return register(p, args) }
     if op == "kubernetes" { return kubernetes(p, args) }
     if op == "stop" || op == "restart" || op == "start" { return power(p, op, args) }
     if op == "delete" { return remove(p, args) }
@@ -210,7 +208,7 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
     if !on && p.state != "Stopped" {
         return error("Run vial stop ${p.name} before turning autostart off.")
     }
-    let r = autostart(p.name, on)
+    let r = if use_native() { native_autostart(p.name, on) } else { autostart(p.name, on) }
     if r.code != 0 { return finish(r) }
     if !on { say("${p.name} no longer starts when you log in."); return 0 }
     if p.state == "Running" {
@@ -304,7 +302,7 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
         profiles(result.out)
     }
     for p in mut rows {
-        if !native { p.autostart = starts_at_login(p.name) }
+        p.autostart = if native { native_starts_at_login(p.name) } else { starts_at_login(p.name) }
         let access = kubeconfig_path(p)
         if std.sys.Fs.exists(access) ?? false { p.kubeconfig = access }
     }

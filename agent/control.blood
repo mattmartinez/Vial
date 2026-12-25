@@ -18,6 +18,7 @@ fn build_status(reading: Option<Reading>, ports: [u16]) -> vm.AgentStatus {
             }
             vm.AgentStatus {
                 sampled: true
+                at: r.at
                 cpu: r.cpu
                 memory: r.memory
                 used: r.used
@@ -47,6 +48,14 @@ fn control_reply(line: str, reading: Option<Reading>, ports: [u16]) -> str {
         }
     }
     "err unknown command\n"
+}
+
+fn apply_guest_time(line: str) -> str needs { std.sys.Process } {
+    let parts: Vec<str> = [w.clone() for w in line.trim().split(" ") if !w.is_empty()]
+    if parts.len() != 2 || parts[0] != "time" { return "err invalid time\n" }
+    let sec = std.num.parse_u64(parts[1]) ?? 0
+    if sec < 1_700_000_000 { return "err invalid time\n" }
+    if run_quiet(["date", "-u", "-s", "@$sec"]) { "ok\n" } else { "err cannot set time\n" }
 }
 
 fn history_reply(line: str) -> str needs { std.sys.Fs } {

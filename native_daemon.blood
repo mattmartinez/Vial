@@ -76,12 +76,23 @@ fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs
     st.forwards[idx] = ForwardSlot { active: true, port: port, raw: std.os.into_raw(move ln) }
 }
 
-fn sync_forwards(mut st: DaemonState, mut poller: std.sys.Poller, cid: u32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
-    let .Some(raw_json) = native_control_query(cid, "ports") else { return }
-    let wanted = match try std.json.decode<Vec<u16>>(raw_json.trim()) {
-        .Ok(list) => list,
+fn sync_guest_clock(cid: u32, guest_at: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Fs, VsockConnectSys } {
+    if guest_at == 0 { return }
+    let host_at = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
+    let diff = if host_at > guest_at { host_at - guest_at } else { guest_at - host_at }
+    if diff > 3 {
+        let _ = native_control_query(cid, "time $host_at")
+    }
+}
+
+fn sync_forwards(mut st: DaemonState, mut poller: std.sys.Poller, cid: u32) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+    let .Some(raw_json) = native_control_query(cid, "status") else { return }
+    let status = match try std.json.decode<vm.AgentStatus>(raw_json.trim()) {
+        .Ok(s) => s,
         .Err(_) => return,
     }
+    sync_guest_clock(cid, status.at)
+    let wanted = status.ports
     let floor = min_host_port()
     for slot in mut st.forwards {
         if slot.active && !wanted.contains(slot.port) {
@@ -279,6 +290,16 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         defer std.sys.close_quiet(move docker_ln)
         std.sys.Net.set_nonblocking(docker_ln, true)?
         std.sys.Poll.register_fd(mut poller, docker_ln.borrow(), std.sys.Token { raw: DAEMON_TOK_DOCKER }, std.sys.Interest.of(.Readable))?
+
+        let agent_bytes = read_local_agent() ?? []
+        let seed = SeedIso {
+            path: std.path.join(dir, "cidata.iso")
+            instance_id: "vial-$name-${cfg.cid}"
+            hostname: "vial-$name"
+            user_data: profile_user_data()
+            mounts: cfg.mounts.clone()
+        }
+        let _ = write_cidata_iso(seed, move agent_bytes)
 
         let qcmd = std.sys.argv_command(qemu_argv(dir, cfg, true))
         let qemu_log = std.path.join(dir, "qemu.log")

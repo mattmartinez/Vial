@@ -42,10 +42,10 @@ fn native_build_base(arch: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sy
     if (try std.sys.Fs.make_dir_all(draft)).is_err() {
         return Reply { code: 1, err: "Could not create $draft." }
     }
-    let disk = std.path.join(draft, "disk.qcow2")
-    let copied = run(["cp", "--reflink=auto", img.out, disk.clone()], false)
+    let disk = std.path.join(draft, "disk.img")
+    let copied = run(["qemu-img", "convert", "-O", "raw", img.out, disk.clone()], true)
     if copied.code != 0 { return copied }
-    let grown = run(["qemu-img", "resize", disk.clone(), "10G"], false)
+    let grown = run(["qemu-img", "resize", "-f", "raw", disk.clone(), "10G"], true)
     if grown.code != 0 { return grown }
     let iso = std.path.join(draft, "cidata.iso")
     let seed = SeedIso { path: iso.clone(), instance_id: "vial-base", hostname: "vial-base", user_data: base_user_data() }
@@ -131,13 +131,13 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
         return Reply { code: 1, err: "Could not create $dir." }
     }
     let disk_gb = if c.disk > 0 { c.disk } else { 60 }
-    let disk = std.path.join(dir, "disk.qcow2")
-    let copied = run(["cp", "--reflink=auto", base, disk.clone()], false)
+    let disk = std.path.join(dir, "disk.img")
+    let copied = run(["cp", "--reflink=auto", "--sparse=always", base, disk.clone()], true)
     if copied.code != 0 {
         let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
         return copied
     }
-    let grown = run(["qemu-img", "resize", disk, "${disk_gb}G"], false)
+    let grown = run(["qemu-img", "resize", "-f", "raw", disk, "${disk_gb}G"], true)
     if grown.code != 0 {
         let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
         return grown
@@ -170,36 +170,36 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
     Reply { code: 0 }
 }
 
-fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, VsockConnectSys } {
-    let dir = native_dir(name)
-    let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
-    if is_native_running(dir) { return Reply { code: 0 } }
-    let agent_bytes = read_local_agent() ?? []
-    let seed = SeedIso {
-        path: std.path.join(dir, "cidata.iso")
-        instance_id: "vial-$name-${cfg.cid}"
-        hostname: "vial-$name"
-        user_data: profile_user_data()
-        mounts: cfg.mounts.clone()
+fn launch_native_daemon(name: str, dir: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    if native_starts_at_login(name) {
+        return run(["systemctl", "--user", "start", native_unit_name(name)], false)
     }
-    let _ = write_cidata_iso(seed, move agent_bytes)
     let self_bin = std.sys.Process.self_path() ?? "vial"
     let dcmd = std.sys.argv_command([self_bin, "_daemon", name.clone()])
     let dlog = std.path.join(dir, "daemon.log")
     let child = match try std.sys.spawn_io(dcmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .File { path: dlog.clone(), append: true },
+        stdin: .Null, stdout: .File { path: dlog, append: true },
         stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: true
     }) {
         .Ok(c) => c,
         .Err(_) => return Reply { code: 1, err: "Could not launch native daemon for $name." },
     }
     match std.sys.IoChild.detach(move child) {
-        .Ok(_) => (),
+        .Ok(_) => Reply { code: 0 },
         .Err(std.sys.IoDetachError { child: stuck, .. }) => {
             std.sys.IoChild.abort(move stuck)
-            return Reply { code: 1, err: "Could not detach native daemon for $name." }
+            Reply { code: 1, err: "Could not detach native daemon for $name." }
         },
     }
+}
+
+fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Net, VsockConnectSys } {
+    let dir = native_dir(name)
+    let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
+    if is_native_running(dir) { return Reply { code: 0 } }
+    let launched = launch_native_daemon(name, dir)
+    if launched.code != 0 { return launched }
+    let dlog = std.path.join(dir, "daemon.log")
     let sock = "unix://$dir/sock/docker.sock"
     for attempt in 0..180 {
         std.sys.Clock.sleep(std.time.millis(500))
@@ -215,9 +215,13 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     Reply { code: 1, err: "Timed out waiting for $name to become ready. Check $dir/serial.log." }
 }
 
-fn native_halt(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+fn native_halt(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process } {
     let dir = native_dir(name)
     if !is_native_running(dir) { return Reply { code: 0 } }
+    if native_starts_at_login(name) {
+        let _ = run(["systemctl", "--user", "stop", native_unit_name(name)], false)
+        if !is_native_running(dir) { return Reply { code: 0 } }
+    }
     let sock = std.path.join(dir, "daemon.sock")
     if (try std.sys.Unix.connect(sock)).ok() is .Some(fd) {
         let _ = (try std.sys.Net.send(fd, std.bytes.of_str("stop\n").view_of())).is_ok()
@@ -231,9 +235,10 @@ fn native_halt(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Cloc
     Reply { code: 1, err: "Timed out waiting for $name to stop." }
 }
 
-fn native_destroy(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net } {
+fn native_destroy(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Process } {
     let halted = native_halt(name)
-    if halted.code != 0 { return halted }
+    native_kill_login_job(name)
+    if halted.code != 0 && is_native_running(native_dir(name)) { return halted }
     let dir = native_dir(name)
     if (try std.sys.Fs.remove_tree(dir)).is_err() {
         return Reply { code: 1, err: "Could not remove $dir." }
@@ -251,7 +256,7 @@ fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs,
     if c.memory > 0 { cfg.memory = c.memory }
     if c.mounts is .Some(paths) { cfg.mounts = paths.clone() }
     if c.disk > cfg.disk {
-        let grown = run(["qemu-img", "resize", std.path.join(dir, "disk.qcow2"), "${c.disk}G"], false)
+        let grown = run(["qemu-img", "resize", "-f", "raw", std.path.join(dir, "disk.img"), "${c.disk}G"], false)
         if grown.code != 0 { return grown }
         cfg.disk = c.disk
     }
