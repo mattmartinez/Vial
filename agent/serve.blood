@@ -48,7 +48,7 @@ fn send_text_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Net, std.s
     let _ = ok
 }
 
-fn bg_worker(jobs: std.sync.Channel<BgJob>) needs { std.sys.Fs, std.sys.Net, std.sys.Process } {
+fn bg_worker(jobs: std.sync.Channel<BgJob>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, PtySys } {
     while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
         let fd = std.os.from_raw(job.raw)
         if job.is_exec {
@@ -298,7 +298,7 @@ fn serve_loop(
     }
 }
 
-fn serve() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys } {
+fn serve() -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys } {
     try {
         let watch = std.sys.Signals.open([.Term, .Int])?
         defer watch.close()?

@@ -3,17 +3,8 @@ namespace agent
 const EXEC_POLL_NS: u64 = 5_000_000
 const EXEC_CHUNK: u64 = 16_384
 
-fn send_frame_blocking(fd: std.os.Fd, tag: u8, data: [u8]) -> bool needs { std.sys.Net } {
-    try {
-        std.sys.Net.set_nonblocking(fd, false)?
-        vm.write_frame(fd, tag, data)?
-        std.sys.Net.set_nonblocking(fd, true)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-}
-
 fn send_error_frame(fd: std.os.Fd, msg: str) needs { std.sys.Net } {
-    let _ = send_frame_blocking(fd, vm.FRAME_ERR, std.bytes.of_str(msg).view_of())
+    let _ = vm.write_frame_nb(fd, vm.FRAME_ERR, std.bytes.of_str(msg).view_of())
 }
 
 fn pump_stdin(fd: std.os.Fd, mut in_buf: std.bytes.Bytes, mut child: std.sys.IoChild, mut open: bool) -> bool needs { std.sys.Net, std.sys.Process } {
@@ -23,29 +14,26 @@ fn pump_stdin(fd: std.os.Fd, mut in_buf: std.bytes.Bytes, mut child: std.sys.IoC
         .Ok(_) => (),
         .Err(e) => if !(e.kind is .WouldBlock) { child.close_stdin(); open = false; return true },
     }
-    while in_buf.len() >= 5 {
-        let tag = in_buf.byte(0)
-        let len: u64 = (in_buf.byte(1).to_u64() << 24)
-            | (in_buf.byte(2).to_u64() << 16)
-            | (in_buf.byte(3).to_u64() << 8)
-            | in_buf.byte(4).to_u64()
-        if len > vm.MAX_FRAME { return false }
-        if in_buf.len() < 5 + len { break }
-        if tag == vm.FRAME_STDIN && len > 0 {
-            let wrote = try { child.write_all(in_buf.view_range(5, 5 + len))?; true } catch { std.sys.IoError { .. } => false }
-            if !wrote { open = false }
-        } else if tag == vm.FRAME_STDIN_EOF {
-            child.close_stdin()
-            open = false
+    loop {
+        match vm.pop_frame(mut in_buf) {
+            .NeedMore => return true,
+            .Invalid => return false,
+            .Ready { frame } => {
+                if frame.tag == vm.FRAME_STDIN && !frame.data.is_empty() {
+                    let wrote = try { child.write_all(frame.data.view_of())?; true } catch { std.sys.IoError { .. } => false }
+                    if !wrote { open = false }
+                } else if frame.tag == vm.FRAME_STDIN_EOF {
+                    child.close_stdin()
+                    open = false
+                }
+            },
         }
-        in_buf.consume(5 + len)
     }
-    true
 }
 
 fn flush_child_stream(fd: std.os.Fd, mut buf: std.bytes.Bytes, tag: u8) -> bool needs { std.sys.Net } {
     if buf.is_empty() { return true }
-    let ok = send_frame_blocking(fd, tag, buf.view_of())
+    let ok = vm.write_frame_nb(fd, tag, buf.view_of())
     buf.clear()
     ok
 }
@@ -103,15 +91,19 @@ fn run_exec_child(fd: std.os.Fd, move child: std.sys.IoChild) needs { std.sys.Ne
         .Ok(st) => exit_code(st),
         .Err(_) => finished ?? 1,
     }
-    let _ = send_frame_blocking(fd, vm.FRAME_EXIT, [code])
+    let _ = vm.write_frame_nb(fd, vm.FRAME_EXIT, [code])
 }
 
-fn handle_exec(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Process, std.sys.Fs } {
+fn handle_exec(move fd: std.os.Fd) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, PtySys } {
     defer std.sys.close_quiet(move fd)
     let line = try { vm.read_line(fd, 65_536)? } catch { std.sys.IoError { .. } => return }
     let .Some(raw_req) = line else { return }
     let req = try { std.json.decode<vm.ExecRequest>(raw_req)? } catch {
         std.json.Bad { .. } => { send_error_frame(fd, "invalid exec request"); return },
+    }
+    if req.tty {
+        run_exec_pty(fd, req)
+        return
     }
     let argv: Vec<str> = if req.argv.is_empty() { ["/bin/bash", "-l"] } else { req.argv.clone() }
     let cmd = std.sys.argv_command(argv)

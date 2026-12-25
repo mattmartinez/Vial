@@ -2,7 +2,7 @@ Package {
     name: "vial"
     version: "0.1.0"
     entry: "vial.main"
-    caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler]
+    caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler, .Tty]
     ffi: .Some { value: Ffi { symbols: ["socket", "connect"] } }
     deps: [
         Dep { name: "vm", caps: [.Fs, .Net] },

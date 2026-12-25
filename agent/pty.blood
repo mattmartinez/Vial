@@ -1,0 +1,207 @@
+namespace agent
+
+const PTY_O_FLAGS: i32 = 2 | 256 | 524288
+const TIOCGPTN: u64 = 0x8004_5430
+const TIOCSWINSZ: u64 = 0x5414
+const TIOCSCTTY: u64 = 0x540E
+
+const PTY_TOK_MASTER: u64 = 1
+const PTY_TOK_SOCK: u64 = 2
+const PTY_WAIT_NS: u64 = 25_000_000
+
+@repr(C)
+@derive(Copy)
+struct PtyWinsize {
+    rows: u16
+    cols: u16
+    x_pixels: u16
+    y_pixels: u16
+}
+
+shareable extern service PtySys {
+    fn posix_openpt(flags: i32) -> i32 fails { std.os.Errno } = "posix_openpt"
+    fn grantpt(fd: i32) -> i32 fails { std.os.Errno } = "grantpt"
+    fn unlockpt(fd: i32) -> i32 fails { std.os.Errno } = "unlockpt"
+    fn dup2(oldfd: i32, newfd: i32) -> i32 fails { std.os.Errno } = "dup2"
+    fn ioctl_u32(fd: i32, req: u64, @ptr mut out: [u32]) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_ws(fd: i32, req: u64, ws: PtyWinsize) -> i32 fails { std.os.Errno } = "ioctl"
+    fn ioctl_int(fd: i32, req: u64, arg: i32) -> i32 fails { std.os.Errno } = "ioctl"
+}
+
+fn open_pty(cols: u16, rows: u16) -> (std.os.Fd, str) needs { PtySys, std.sys.Fs } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, "pty") }
+    let raw = try { PtySys.posix_openpt(PTY_O_FLAGS)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "posix_openpt"),
+    }
+    let master = std.os.from_raw(raw)
+    errdefer std.sys.close_quiet(move master)
+    let mfd = master.borrow().raw_fd()
+    let num: [u32; 1] = [0]
+    try {
+        let _ = PtySys.grantpt(mfd)?
+        let _ = PtySys.unlockpt(mfd)?
+        let _ = PtySys.ioctl_u32(mfd, TIOCGPTN, mut num)?
+    } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "pty"),
+    }
+    set_pty_size(master, cols, rows)
+    (master, "/dev/pts/${num[0]}")
+}
+
+fn set_pty_size(master: std.os.Fd, cols: u16, rows: u16) needs { PtySys } {
+    if cols == 0 || rows == 0 { return }
+    let ws = PtyWinsize { rows: rows, cols: cols, x_pixels: 0, y_pixels: 0 }
+    let _ = (try PtySys.ioctl_ws(master.borrow().raw_fd(), TIOCSWINSZ, ws)).is_ok()
+}
+
+fn with_term_env() -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<str> = []
+    let has_term = false
+    for (k, v) in std.sys.Env.vars() {
+        if k == "TERM" && !v.is_empty() { has_term = true }
+        entries.push("$k=$v")
+    }
+    if !has_term { entries.push("TERM=xterm-256color") }
+    entries
+}
+
+fn pty_exec_helper(args: [str]) -> u8 needs { PtySys, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Signals } {
+    if args.len < 2 { return 2 }
+    let slave_path = args[0]
+    let cwd = args[1]
+    let argv: Vec<str> = []
+    for i in 2..args.len { argv.push(args[i].clone()) }
+    if argv.is_empty() { argv = ["/bin/bash", "-l"] }
+    let slave = match try std.sys.Fs.open(slave_path, .ReadWrite) {
+        .Ok(fd) => fd,
+        .Err(_) => return 126,
+    }
+    let sraw = slave.borrow().raw_fd()
+    let attached = try {
+        let _ = PtySys.ioctl_int(sraw, TIOCSCTTY, 0)?
+        let _ = PtySys.dup2(sraw, 0)?
+        let _ = PtySys.dup2(sraw, 1)?
+        let _ = PtySys.dup2(sraw, 2)?
+        true
+    } catch { std.os.Errno { .. } => false }
+    if sraw > 2 { std.sys.close_quiet(move slave) } else { let _ = std.os.into_raw(move slave) }
+    if !attached { return 126 }
+
+    let sigs = (try std.sys.Signals.open([.Int, .Quit])).ok()
+    let cmd = std.sys.argv_command(argv)
+    if !cwd.is_empty() { cmd.cwd = cwd.clone() }
+    cmd.env = .Some(with_term_env())
+    let code: u8 = match try std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+        stdin: .Inherit, stdout: .Inherit, stderr: .Inherit,
+        own_group: false, reset_sigpipe: true
+    }) {
+        .Ok(child) => match try std.sys.IoChild.wait(move child) {
+            .Ok(st) => exit_code(st),
+            .Err(_) => 1,
+        },
+        .Err(_) => 127,
+    }
+    match sigs {
+        .Some(w) => { let _ = (try w.close()).is_ok() },
+        .None => (),
+    }
+    code
+}
+
+fn pump_pty_sock(fd: std.os.Fd, master: std.os.Fd, mut in_buf: std.bytes.Bytes) -> bool needs { std.sys.Net, std.sys.Fs, PtySys } {
+    match try std.sys.Net.recv_upto(fd, mut in_buf, EXEC_CHUNK) {
+        .Ok(0) => return false,
+        .Ok(_) => (),
+        .Err(e) => if !(e.kind is .WouldBlock) { return false },
+    }
+    loop {
+        match vm.pop_frame(mut in_buf) {
+            .NeedMore => return true,
+            .Invalid => return false,
+            .Ready { frame } => {
+                if frame.tag == vm.FRAME_STDIN && !frame.data.is_empty() {
+                    let _ = (try std.sys.Fs.write_all(master, frame.data.view_of())).is_ok()
+                } else if frame.tag == vm.FRAME_RESIZE {
+                    if vm.decode_resize(frame.data.view_of()) is .Some((cols, rows)) {
+                        set_pty_size(master, cols, rows)
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn drain_pty_master(fd: std.os.Fd, master: std.os.Fd, mut out_buf: std.bytes.Bytes) -> bool needs { std.sys.Fs, std.sys.Net } {
+    out_buf.clear()
+    match try std.sys.Fs.read_some(master, mut out_buf) {
+        .Ok(0) => false,
+        .Ok(_) => vm.write_frame_nb(fd, vm.FRAME_STDOUT, out_buf.view_of()),
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}
+
+fn pty_relay_loop(fd: std.os.Fd, master: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild) -> Option<u8> needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll } {
+    let in_buf = std.bytes.Bytes.new()
+    let out_buf = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    let pty_open = true
+    let finished: Option<u8> = .None
+    while finished is .None {
+        let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(PTY_WAIT_NS))).ok() ?? 0
+        for i in 0..n {
+            let tok = events[i].token.raw
+            if tok == PTY_TOK_MASTER && pty_open {
+                if !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
+            } else if tok == PTY_TOK_SOCK && !pump_pty_sock(fd, master, mut in_buf) {
+                return .None
+            }
+        }
+        if (try child.try_wait()).ok() is .Some(.Some(st)) { finished = .Some(exit_code(st)) }
+    }
+    while pty_open {
+        let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000))).ok() ?? 0
+        if n == 0 || !drain_pty_master(fd, master, mut out_buf) { pty_open = false }
+    }
+    finished
+}
+
+fn run_exec_pty(fd: std.os.Fd, req: vm.ExecRequest) needs { PtySys, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process } {
+    let cols = if req.cols > 0 { req.cols } else { 80 }
+    let rows = if req.rows > 0 { req.rows } else { 24 }
+    let (master, slave_path) = try { open_pty(cols, rows)? } catch {
+        std.sys.IoError { .. } => { send_error_frame(fd, "cannot allocate pseudo-terminal"); return },
+    }
+    defer std.sys.close_quiet(move master)
+
+    let self_bin = std.sys.Process.self_path() ?? PROGRAM
+    let helper_argv: Vec<str> = [self_bin, "_pty-exec", slave_path, if req.cwd.is_empty() { "/" } else { req.cwd.clone() }]
+    for a in req.argv { helper_argv.push(a.clone()) }
+    let child = match try std.sys.spawn_io(std.sys.argv_command(helper_argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null,
+        own_group: true, reset_sigpipe: true, detached: true
+    }) {
+        .Ok(c) => c,
+        .Err(_) => { send_error_frame(fd, "cannot launch pseudo-terminal command"); return },
+    }
+    let poller = match try std.sys.Poll.open() {
+        .Ok(p) => p,
+        .Err(_) => { child.abort(); return },
+    }
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+
+    let setup = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        std.sys.Net.set_nonblocking(master, true)?
+        std.sys.Poll.register_fd(mut poller, master.borrow(), std.sys.Token { raw: PTY_TOK_MASTER }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: PTY_TOK_SOCK }, std.sys.Interest.of(.Readable))?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !setup { child.abort(); return }
+
+    let .Some(finished) = pty_relay_loop(fd, master, mut poller, mut child) else { child.abort(); return }
+    let code = match try std.sys.IoChild.wait(move child) {
+        .Ok(st) => exit_code(st),
+        .Err(_) => finished,
+    }
+    let _ = vm.write_frame_nb(fd, vm.FRAME_EXIT, [code])
+}

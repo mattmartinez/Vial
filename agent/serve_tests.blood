@@ -17,7 +17,7 @@ test "control replies answer ping, ports, latest, and status" {
 }
 
 test "exec handler streams stdin, stdout, stderr, and exit code" {
-    provide { std.sys.Host, std.tasks.PoolTasks } {
+    provide { std.sys.Host, PtySys, std.tasks.PoolTasks } {
         let (client, server) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
         defer std.sys.close_quiet(move client)
         let raw_server = std.os.into_raw(move server)
@@ -40,5 +40,15 @@ test "exec handler streams stdin, stdout, stderr, and exit code" {
             assert code == 0
             assert out.view_of() == std.bytes.of_str("from-host\n").view_of()
         }
+    }
+}
+
+test "pty allocator creates a /dev/pts slave on Linux" {
+    provide { std.sys.Host, PtySys } {
+        if !(std.os.target() is .Linux) { return }
+        let (master, slave) = try { open_pty(100, 30)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move master)
+        assert slave.starts_with("/dev/pts/")
+        set_pty_size(master, 120, 40)
     }
 }

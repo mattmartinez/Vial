@@ -3,7 +3,7 @@ Package {
     version: "0.1.0"
     entry: "agent.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler]
-    ffi: .Some { value: Ffi { symbols: ["statvfs", "fallocate", "socket", "bind", "listen"] } }
+    ffi: .Some { value: Ffi { symbols: ["statvfs", "fallocate", "socket", "bind", "listen", "posix_openpt", "grantpt", "unlockpt", "dup2", "ioctl"] } }
     deps: [
         Dep { name: "vm", caps: [.Fs, .Net] },
     ]

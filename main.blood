@@ -161,7 +161,7 @@ fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sy
     start(p.name)
 }
 
-fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, VsockConnectSys } {
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
     let native = use_native()
     if op == "status" {
         if std.sys.Stdio.is_tty(1) { say(banner()) }
@@ -223,7 +223,7 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
     0
 }
 
-fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.tasks.Tasks, VsockConnectSys } {
+fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
     if op == "history" { return history(p.name, args) }
     if op == "ssh" && use_native() { return native_exec(p.name, args) }
@@ -260,7 +260,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
     finish(run([beside("vial-panel"), std.sys.Process.self_path() ?? ""], true))
 }
 
-fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.tasks.Tasks, VsockConnectSys } {
+fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
     let op = args[0]
     if op == "_panel" { return panel_request(args) }
@@ -296,7 +296,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     dispatch(op, name, args.slice(i, args.len()), json)
 }
 
-fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.tasks.Tasks, VsockConnectSys } {
+fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
     let native = use_native()
     let rows: Vec<Profile> = if native {
         native_profiles()

@@ -305,7 +305,7 @@ fn feed_exec_stdin(raw_fd: i32) needs { std.sys.Stdio, std.sys.Net } {
     let _ = std.os.into_raw(move fd)
 }
 
-fn native_exec(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.tasks.Tasks, VsockConnectSys } {
+fn native_exec(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Tty, std.tasks.Tasks, VsockConnectSys } {
     let .Some(cfg) = read_native_config(native_dir(name)) else { return error("No native profile $name.") }
     let fd = match try vsock_connect(cfg.cid, vm.PORT_EXEC) {
         .Ok(f) => f,
@@ -316,6 +316,9 @@ fn native_exec(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     for i in 0..args.len {
         if i == 0 && args[i] == "--" { continue }
         argv.push(args[i].clone())
+    }
+    if std.sys.Stdio.is_tty(0) && std.sys.Stdio.is_tty(1) {
+        return native_exec_tty(fd, argv)
     }
     let req = vm.ExecRequest { argv: argv, cwd: "/" }
     if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())).is_err() {

@@ -2,6 +2,7 @@ namespace vm
 
 pub const FRAME_STDIN: u8 = 1
 pub const FRAME_STDIN_EOF: u8 = 2
+pub const FRAME_RESIZE: u8 = 3
 
 pub const FRAME_STDOUT: u8 = 1
 pub const FRAME_STDERR: u8 = 2
@@ -53,6 +54,38 @@ pub fn write_frame(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fai
     if data.len > 0 { std.sys.Net.send(fd, data)? }
 }
 
+pub fn write_frame_nb(fd: std.os.Fd, tag: u8, data: [u8]) -> bool needs { std.sys.Net } {
+    try {
+        std.sys.Net.set_nonblocking(fd, false)?
+        write_frame(fd, tag, data)?
+        std.sys.Net.set_nonblocking(fd, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+}
+
+pub enum FramePop {
+    NeedMore
+    Ready { frame: Frame }
+    Invalid
+}
+
+pub fn pop_frame(mut buf: std.bytes.Bytes) -> FramePop {
+    if buf.len() < 5 { return .NeedMore }
+    let tag = buf.byte(0)
+    let len: u64 = (buf.byte(1).to_u64() << 24)
+        | (buf.byte(2).to_u64() << 16)
+        | (buf.byte(3).to_u64() << 8)
+        | buf.byte(4).to_u64()
+    if len > MAX_FRAME { return .Invalid }
+    if buf.len() < 5 + len { return .NeedMore }
+    let data: Vec<u8> = []
+    if len > 0 {
+        for b in buf.view_range(5, 5 + len) { data.push(b) }
+    }
+    buf.consume(5 + len)
+    .Ready { frame: Frame { tag: tag, data: data } }
+}
+
 fn read_exact(fd: std.os.Fd, mut into: std.bytes.Bytes, count: u64) -> bool needs { std.sys.Net } fails { std.sys.IoError } {
     let start = into.len()
     let got: u64 = 0
@@ -81,6 +114,21 @@ pub fn read_frame(fd: std.os.Fd) -> Option<Frame> needs { std.sys.Net } fails { 
         fail std.sys.IoError { kind: .UnexpectedEof, path: "frame" }
     }
     .Some(Frame { tag: tag, data: body.into_vec() })
+}
+
+pub fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
+    let w = std.bytes.Writer.with_capacity(4)
+    w.push_u16_be(cols)
+    w.push_u16_be(rows)
+    w.into_vec()
+}
+
+pub fn decode_resize(data: [u8]) -> Option<(u16, u16)> {
+    if data.len != 4 { return .None }
+    let cols = ((data[0].to_u16() << 8) | data[1].to_u16())
+    let rows = ((data[2].to_u16() << 8) | data[3].to_u16())
+    if cols == 0 || rows == 0 { return .None }
+    .Some((cols, rows))
 }
 
 pub fn read_line(fd: std.os.Fd, max_len: u64) -> Option<str> needs { std.sys.Net } fails { std.sys.IoError } {

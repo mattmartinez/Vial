@@ -206,5 +206,8 @@ test "exec frames round-trip with line header and empty payload" {
         assert f1 is .Some(x) && x.tag == FRAME_STDIN && x.data == std.bytes.of_str("hello")
         assert f2 is .Some(y) && y.tag == FRAME_STDIN_EOF && y.data.is_empty()
         assert f3 is .None
+        let rz = encode_resize(120, 40)
+        assert decode_resize(rz.view_of()) == .Some((120, 40))
+        assert decode_resize([0, 0, 0, 10]) is .None
     }
 }
