@@ -34,8 +34,19 @@ struct ServeState {
     relay: vm.Relay = vm.Relay.new()
     before: Counters = Counters {}
     last: Option<Reading> = .None
+    nat_ports: Vec<u16> = []
     turn: u64 = 0
     known_err: str = ""
+}
+
+fn read_nat_ports() -> Vec<u16> needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists("/etc/rancher/k3s/k3s.yaml") ?? false) { return [] }
+    let cmd = std.sys.argv_command(["iptables-save", "-t", "nat"])
+    cmd.stdout = .Capture
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(r) if r.status is .Code { code: 0 } => vm.parse_nat_ports(r.stdout),
+        _ => [],
+    }
 }
 
 fn send_text_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Fs } {
@@ -179,7 +190,7 @@ fn step_pending(mut st: ServeState, mut poller: std.sys.Poller, jobs: std.sync.C
         }
         return
     }
-    let ports = vm.listening_ports()
+    let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())
     let reply = control_reply(trimmed, st.last, ports.view_of())
     send_text_and_close(std.os.from_raw(raw), reply)
 }
@@ -224,7 +235,7 @@ fn accept_handshake(mut st: ServeState, mut poller: std.sys.Poller, ln: std.os.F
     }
 }
 
-fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, DiskSys } {
+fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Process, DiskSys } {
     let now = count(st.before)
     let reading = compare(st.before, now)
     reading.stopped = stopped
@@ -236,6 +247,7 @@ fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool)
     let _ = std.sync.Channel.try_send(queue, Line { text: "$text\n", flush: flush })
     st.before = now
     st.last = .Some(reading)
+    if !stopped { st.nat_ports = read_nat_ports() }
 }
 
 fn sweep_pending(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
@@ -260,7 +272,7 @@ fn serve_loop(
     exec_ln: std.os.Fd,
     record_q: std.sync.Channel<Line>,
     jobs: std.sync.Channel<BgJob>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, DiskSys } fails { std.sys.IoError } {
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, DiskSys } fails { std.sys.IoError } {
     let st = ServeState { before: count(Counters {}) }
     defer shutdown_serve(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []

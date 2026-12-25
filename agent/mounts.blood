@@ -13,13 +13,38 @@ fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
     }
 }
 
-fn ensure_host_alias() needs { std.sys.Fs } {
+const RESOLVED_DIR: str = "/etc/systemd/resolved.conf.d"
+const RESOLVED_CONF: str = "/etc/systemd/resolved.conf.d/vial.conf"
+const RESOLVED_BODY: str = "[Resolve]\nDNSStubListenerExtra=172.17.0.1\n"
+const DOCKER_DAEMON_JSON: str = "/etc/docker/daemon.json"
+
+fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
     let text = read(HOSTS_FILE)
-    if text.contains("host.docker.internal") { return }
-    let next = text.clone()
-    if !next.is_empty() && !next.ends_with("\n") { next.push("\n") }
-    next.push("$HOST_ALIAS\n")
-    let _ = (try std.sys.Fs.write_atomic(HOSTS_FILE, std.bytes.of_str(next).view_of())).is_ok()
+    if !text.contains("host.docker.internal") {
+        let next = text.clone()
+        if !next.is_empty() && !next.ends_with("\n") { next.push("\n") }
+        next.push("$HOST_ALIAS\n")
+        let _ = (try std.sys.Fs.write_atomic(HOSTS_FILE, std.bytes.of_str(next).view_of())).is_ok()
+    }
+    if read(RESOLVED_CONF) != RESOLVED_BODY {
+        if (try std.sys.Fs.make_dir_all(RESOLVED_DIR)).is_ok() {
+            if (try std.sys.Fs.write_atomic(RESOLVED_CONF, std.bytes.of_str(RESOLVED_BODY).view_of())).is_ok() {
+                let _ = run_quiet(["systemctl", "restart", "systemd-resolved"])
+            }
+        }
+    }
+    let daemon = read(DOCKER_DAEMON_JSON)
+    if !daemon.is_empty() && !daemon.contains("\"dns\"") && daemon.contains("\"log-driver\"") {
+        let updated = r#"{
+  "dns": ["172.17.0.1"],
+  "log-driver": "json-file",
+  "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
+}
+"#
+        if (try std.sys.Fs.write_atomic(DOCKER_DAEMON_JSON, std.bytes.of_str(updated).view_of())).is_ok() {
+            let _ = run_quiet(["systemctl", "reload-or-restart", "docker"])
+        }
+    }
 }
 
 fn parse_mount_specs(text: str) -> Vec<(str, str)> {

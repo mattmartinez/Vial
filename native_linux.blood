@@ -355,6 +355,52 @@ fn native_exec(name: str, args: [str]) -> u8 needs { std.sys.Env, std.sys.Fs, st
     }
 }
 
+fn native_exec_capture(name: str, argv: Vec<str>, input: [u8]) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Net, VsockConnectSys } {
+    let .Some(cfg) = read_native_config(native_dir(name)) else { return Reply { code: 1, err: "No native profile $name." } }
+    let fd = match try vsock_connect(cfg.cid, vm.PORT_EXEC) {
+        .Ok(f) => f,
+        .Err(_) => return Reply { code: 1, err: "Could not connect to guest exec service in $name." },
+    }
+    defer std.sys.close_quiet(move fd)
+    let req = vm.ExecRequest { argv: argv.clone(), cwd: "/" }
+    let sent = try {
+        std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(req)}\n").view_of())?
+        let off: u64 = 0
+        while off < input.len {
+            let end = std.num.min(off + 16_384, input.len)
+            vm.write_frame(fd, vm.FRAME_STDIN, input[off..end])?
+            off = end
+        }
+        vm.write_frame(fd, vm.FRAME_STDIN_EOF, [])?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent { return Reply { code: 1, err: "Could not send guest command to $name." } }
+    let out = std.bytes.Bytes.new()
+    let err = std.bytes.Bytes.new()
+    loop {
+        let frame = match try vm.read_frame(fd) {
+            .Ok(.Some(f)) => f,
+            _ => return Reply { code: 1, out: out.into_str_lossy().trim(), err: err.into_str_lossy().trim() },
+        }
+        if frame.tag == vm.FRAME_STDOUT {
+            out.push_bytes(frame.data.view_of())
+        } else if frame.tag == vm.FRAME_STDERR {
+            err.push_bytes(frame.data.view_of())
+        } else if frame.tag == vm.FRAME_ERR {
+            err.push_bytes(frame.data.view_of())
+            return Reply { code: 1, out: out.into_str_lossy().trim(), err: err.into_str_lossy().trim() }
+        } else if frame.tag == vm.FRAME_EXIT {
+            let code: u8 = if frame.data.is_empty() { 0 } else { frame.data[0] }
+            return Reply { code: code, out: out.into_str_lossy().trim(), err: err.into_str_lossy().trim() }
+        }
+    }
+}
+
+fn native_as_root(name: str, script: str, arg: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Net, VsockConnectSys } {
+    let argv: Vec<str> = if arg.is_empty() { ["/bin/bash", "-s"] } else { ["/bin/bash", "-s", arg.clone()] }
+    native_exec_capture(name, argv, std.bytes.of_str(script).view_of())
+}
+
 fn read_exec_frames(fd: std.os.Fd) -> u8 needs { std.sys.Net, std.sys.Stdio } {
     loop {
         let frame = match try vm.read_frame(fd) {

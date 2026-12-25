@@ -27,6 +27,7 @@ fn ignored_ip(addr: str) -> bool {
 
 fn ignored_port(port: u16) -> bool {
     port == 0 || port == 22 || port == 53 || port == 323 || port == 5353
+        || port == 10010 || (port >= 10248 && port <= 10259)
 }
 
 fn collect_proc_tcp(text: str, mut found: Vec<u16>) {
@@ -43,11 +44,45 @@ fn collect_proc_tcp(text: str, mut found: Vec<u16>) {
     }
 }
 
+fn push_port_token(tok: str, mut found: Vec<u16>) {
+    for part in tok.split(",") {
+        let p = std.num.parse_u64(part) ?? 0
+        if p >= 1 && p <= 65535 {
+            let port = p.to_u16()
+            if !ignored_port(port) && !found.contains(port) { found.push(port) }
+        }
+    }
+}
+
+pub fn parse_nat_ports(nat_rules: str) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for line in nat_rules.lines() {
+        let is_kube = line.starts_with("-A KUBE-NODEPORTS ") || line.starts_with("-A CNI-HOSTPORT-DNAT ")
+        if !is_kube || !line.contains(" -p tcp ") { continue }
+        let cols: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        for i in 0..cols.len() {
+            if (cols[i] == "--dport" || cols[i] == "--dports") && i + 1 < cols.len() {
+                push_port_token(cols[i + 1], mut found)
+            }
+        }
+    }
+    found.sort_by { a, b => a.cmp(b) }
+    found
+}
+
 pub fn parse_listening_ports(tcp4: str, tcp6: str) -> Vec<u16> {
     let found: Vec<u16> = []
     collect_proc_tcp(tcp4, mut found)
     collect_proc_tcp(tcp6, mut found)
     found.sort_by { a, b => a.cmp(b) }
+    found
+}
+
+pub fn merge_ports(a: [u16], b: [u16]) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for p in a { if !found.contains(p) { found.push(p) } }
+    for p in b { if !found.contains(p) { found.push(p) } }
+    found.sort_by { x, y => x.cmp(y) }
     found
 }
 

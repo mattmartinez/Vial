@@ -31,7 +31,7 @@ if ! systemctl is-enabled --quiet k3s 2>/dev/null; then
 docker: true
 disable: [traefik, gateway-api-crd]
 https-listen-port: ${port:-$(shuf -i 20000-29999 -n 1)}
-write-kubeconfig-name: $(cat)
+write-kubeconfig-name: ${1:-$(cat)}
 kubelet-arg:
 - image-gc-high-threshold=100
 - eviction-hard=memory.available<100Mi
@@ -74,12 +74,13 @@ for tables in iptables ip6tables; do "$tables-save" | grep -v -i -E 'KUBE-|CNI-|
 rm -rf /var/lib/cni"#
 }
 
-fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, VsockConnectSys } {
     let .Some(on) = switched("kubernetes", args) else { return 1 }
     if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
+    let native = use_native()
     let path = kubeconfig_path(p)
     if !on {
-        let r = as_root(p.name, retire_script(), [])
+        let r = if native { native_as_root(p.name, retire_script(), "") } else { as_root(p.name, retire_script(), []) }
         if r.code != 0 { return error("Could not turn Kubernetes off in ${p.name}. ${r.err}") }
         if (try std.sys.Fs.remove_tree(path)).is_err() { return error("Could not remove $path") }
         say("Kubernetes is off in ${p.name}. To bring it back with everything in it, run vial kubernetes ${p.name}.")
@@ -87,13 +88,21 @@ fn kubernetes(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.St
     }
     if run(["kubectl", "version", "--client"], false).code != 0 { return error("Install kubectl on this computer first.") }
     if p.kubeconfig.is_empty() { say("Setting up Kubernetes in ${p.name}.") }
-    install_recorder(p.name)
-    let r = as_root(p.name, cluster_script(), std.bytes.of_str("vial-${p.name}").view_of())
+    if !native { install_recorder(p.name) }
+    let r = if native {
+        native_as_root(p.name, cluster_script(), "vial-${p.name}")
+    } else {
+        as_root(p.name, cluster_script(), std.bytes.of_str("vial-${p.name}").view_of())
+    }
     if r.code == 22 { return error("Could not download and verify k3s in ${p.name}. Check network access and try again. ${r.err}") }
     if r.code != 0 { return error("Kubernetes did not start in ${p.name}. For its log, run vial ssh ${p.name} -- sudo journalctl -u k3s. ${r.err}") }
-    let ask = guest(p.name)
-    for a in ["sudo", "cat", "/etc/rancher/k3s/k3s.yaml"] { ask.push(a.clone()) }
-    let access = run(ask, false)
+    let access = if native {
+        native_exec_capture(p.name, ["cat", "/etc/rancher/k3s/k3s.yaml"], [])
+    } else {
+        let ask = guest(p.name)
+        for a in ["sudo", "cat", "/etc/rancher/k3s/k3s.yaml"] { ask.push(a.clone()) }
+        run(ask, false)
+    }
     if access.code != 0 { return finish(access) }
     if (try std.sys.Fs.write(path, std.bytes.of_str("${access.out}\n"))).is_err() { return error("Could not write $path") }
     if !answers(path) {

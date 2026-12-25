@@ -220,6 +220,7 @@ case $(findmnt -n -o OPTIONS /) in *resuid=65535*) ;; *)
 mkdir -p /etc/docker
 cat > /etc/docker/daemon.json <<'JSON'
 {
+  "dns": ["172.17.0.1"],
   "log-driver": "json-file",
   "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
 }

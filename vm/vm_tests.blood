@@ -41,6 +41,12 @@ test "ports parser keeps listening TCP ports and skips system stubs" {
     // 0x192B = 6443, 0x1F90 = 8080, 0x46A9 = 18089, 0x14E9 = 5353 (skipped), 0x0016 = 22 (skipped).
     let ports = parse_listening_ports(tcp4, tcp6)
     assert ports == [6443, 8080, 18089]
+    let nat = r#"-A CNI-HOSTPORT-DNAT -p tcp -m comment --comment "dnat" -m multiport --dports 28080,28081 -j CNI-DN-1
+-A KUBE-NODEPORTS -p tcp -m comment --comment "default/web-np" -m tcp --dport 31080 -j KUBE-EXT-1
+-A KUBE-NODEPORTS -p udp -m udp --dport 31081 -j KUBE-EXT-2
+"#
+    assert parse_nat_ports(nat) == [28080, 28081, 31080]
+    assert merge_ports(ports.view_of(), parse_nat_ports(nat).view_of()) == [6443, 8080, 18089, 28080, 28081, 31080]
 }
 
 test "ISO builder writes valid cidata volume with Rock Ridge files" {

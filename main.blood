@@ -173,9 +173,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     if op == "autostart" {
         return if native { error("autostart is not yet enabled in VIAL_ENGINE=native.") } else { register(p, args) }
     }
-    if op == "kubernetes" {
-        return if native { error("kubernetes is not yet enabled in VIAL_ENGINE=native.") } else { kubernetes(p, args) }
-    }
+    if op == "kubernetes" { return kubernetes(p, args) }
     if op == "stop" || op == "restart" || op == "start" { return power(p, op, args) }
     if op == "delete" { return remove(p, args) }
     attach(p, op, args)
