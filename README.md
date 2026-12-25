@@ -93,7 +93,7 @@ The first start builds a base disk on your computer. It downloads the official U
 
 ## Work with profiles
 
-Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration. To change a stopped profile, pass new options to `vial start`. Disks only grow.
+Each profile has a separate disk and Docker socket. The default profile gets 4 CPUs, 8 GiB of memory, and a 60 GiB disk. Set resources when you create a profile. Later starts reuse its configuration. To change a stopped profile, pass new options to `vial start`. Disks only grow. Vial holds back 64 MiB of each disk for the system, so a machine can start again after a container fills the rest. Docker's own log files can still use that space.
 
 	./vial start build --cpu 2 --memory 4 --disk 30
 	./vial docker --profile build ps
@@ -121,9 +121,9 @@ Each machine keeps a recording of itself, like the black box in an aircraft. Eve
 	./vial history build --minutes 60
 	./vial history build --json
 
-`vial history` shows the last 10 minutes of readings unless you pass `--minutes`. It marks crashes, clean shutdowns, gaps, and the moment Linux kills a process because memory ran out. Times are in your local time zone.
+`vial history` shows the last 10 minutes of readings unless you pass `--minutes`. It marks crashes, clean shutdowns, gaps, clock jumps, and the moment Linux kills a process because memory ran out. Times are in your local time zone.
 
-`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. A recording uses at most 64 MiB, and `vial delete` removes it. macOS cannot link a program for Linux, so a Mac sends the compiled parts and the machine links them. That takes under a second at each start.
+`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. The recorder sets its disk space aside in advance, so a full disk does not stop it. A recording uses at most 64 MiB, and `vial delete` removes it. macOS cannot link a program for Linux, so a Mac sends the compiled parts and the machine links them. That takes under a second at each start.
 
 ## Use plain docker commands
 

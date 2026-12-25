@@ -17,6 +17,27 @@ ld -pie --gc-sections --defsym=__dso_handle=main -s -z relro -z now --dynamic-li
     "$lib/Scrt1.o" "$lib/crti.o" $(find "$objects" -name '*.o') "-L$lib" -lc "$lib/crtn.o""#
 }
 
+// Ubuntu's image holds no space back, so a container could fill the disk until not even Docker could start again.
+// This keeps 64 MiB for the system's own services. Root usually owns such a reserve, but containers run as root too.
+// So it belongs to user 65535, which nothing runs as. tune2fs writes past the journal, and after a crash the journal
+// would bring the old numbers back. A short freeze empties it.
+fn reserve_script() -> str {
+    r#"set -e
+case $(findmnt -n -o OPTIONS /) in *resuid=65535*) exit ;; esac
+tune2fs -r 16384 -u 65535 "$(findmnt -n -o SOURCE /)" >/dev/null
+mount -o remount,resuid=65535 /
+fsfreeze -f /
+fsfreeze -u /"#
+}
+
+// Readies a machine that has just started.
+fn prepare(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let argv = guest(name)
+    for a in ["sudo", "sh", "-c", reserve_script()] { argv.push(a.clone()) }
+    if feed(argv, []).code != 0 { let _ = error("Could not hold disk space back in $name, so a full disk may stop its next start.") }
+    install_recorder(name)
+}
+
 // A build without a recorder for this machine still works. The guest probe covers the live numbers.
 fn install_recorder(name: str) needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let file = beside("vial-agent")

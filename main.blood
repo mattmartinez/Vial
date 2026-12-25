@@ -78,7 +78,7 @@ fn configure(options: [str]) -> Option<Config> {
 fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
     let result = boot(name)
     if result.code != 0 { return finish(result) }
-    install_recorder(name)
+    prepare(name)
     say("Vial · $name started. Try vial docker --profile $name ps")
     0
 }
@@ -134,7 +134,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     }
     if op == "start" {
         if !args.is_empty() { return reconfigure(p, args) }
-        if p.state == "Running" { install_recorder(p.name); say("${p.name} is running"); return 0 }
+        if p.state == "Running" { prepare(p.name); say("${p.name} is running"); return 0 }
         return start(p.name)
     }
     if op == "delete" {

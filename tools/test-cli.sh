@@ -72,8 +72,11 @@ case "$1" in
 		case "$5" in
 			sudo)
 				test "$6 $7" = "sh -c"
-				cat > "$stub/recorder"
-				test ! -e "$stub/break-recorder" ;;
+				case "$8" in
+					*tune2fs*) cat >/dev/null; echo held > "$stub/held" ;;
+					*) cat > "$stub/recorder" ;;
+				esac
+				test ! -e "$stub/break-guest" ;;
 			/usr/local/bin/vial-agent) test -e "$stub/recorder" || exit 127; cat >/dev/null; echo "$6 $7 $8" ;;
 			sh) printf '12\n1024\n2048\n180\n123456789abc 7 64\nffffffffffff 9 9\n' ;;
 			cat) cat ;;
@@ -141,6 +144,7 @@ reject _panel create web 2 3 20
 test ! -e "$stub/state"
 rm "$stub/break-clone"
 ./vial _panel create web 2 3 20
+test "$(cat "$stub/held")" = held
 reject start web --cpu 1
 test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
@@ -153,6 +157,7 @@ rm "$stub/twin"
 reject _panel container-stop web --help
 test "$(echo hello | ./vial ssh web -- cat)" = hello
 test "$(echo data | ./vial docker --profile web run 'a b')" = data
+test "$(echo next | { ./vial start web >/dev/null; cat; })" = next
 code=0
 ./vial ssh web -- fail || code=$?
 test "$code" = 42
@@ -169,9 +174,11 @@ fi
 if [ -e "$agent" ]; then
 	test "$(./vial start web)" = 'web is running'
 	cmp "$agent" "$stub/recorder"
-	touch "$stub/break-recorder"
-	./vial start web 2>&1 | grep 'Could not update the recorder in web' >/dev/null
-	rm "$stub/break-recorder"
+	touch "$stub/break-guest"
+	./vial start web > "$stub/trouble" 2>&1
+	grep 'Could not hold disk space back in web' "$stub/trouble" >/dev/null
+	grep 'Could not update the recorder in web' "$stub/trouble" >/dev/null
+	rm "$stub/break-guest"
 fi
 touch "$stub/recorder"
 test "$(TZ=UTC ./vial history web)" = 'history 10 0'

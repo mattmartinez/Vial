@@ -2,7 +2,6 @@
 
 ## Next
 
-- [ ] Run heavy containers on Linux, an Apple silicon Mac, and an Intel Mac, and check what `vial history` records.
 - [ ] Share more than one folder with a machine.
 - [ ] Start machines at login.
 - [ ] Run Kubernetes in a machine.
