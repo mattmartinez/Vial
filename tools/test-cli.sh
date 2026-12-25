@@ -74,7 +74,7 @@ case "$1" in
 				test "$6 $7" = "sh -c"
 				cat > "$stub/recorder"
 				test ! -e "$stub/break-recorder" ;;
-			/usr/local/bin/vial-agent) test -e "$stub/recorder" || exit 127; echo "$6 $7 $8" ;;
+			/usr/local/bin/vial-agent) test -e "$stub/recorder" || exit 127; cat >/dev/null; echo "$6 $7 $8" ;;
 			sh) printf '12\n1024\n2048\n180\n123456789abc 7 64\nffffffffffff 9 9\n' ;;
 			cat) cat ;;
 			*) exit 42 ;;
@@ -177,6 +177,7 @@ touch "$stub/recorder"
 test "$(TZ=UTC ./vial history web)" = 'history 10 0'
 test "$(TZ=America/Regina ./vial history web --minutes 60)" = 'history 60 -21600'
 test "$(./vial history web --json --minutes 5)" = 'history 5 json'
+test "$(echo next | { ./vial history web >/dev/null; cat; })" = next
 reject history web --minutes 0
 reject history web --minutes
 reject _panel history web

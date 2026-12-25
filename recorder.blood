@@ -46,7 +46,8 @@ fn history(name: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio,
     }
     let argv = guest(name)
     for a in [RECORDER, "history", minutes, format] { argv.push(a.clone()) }
-    let r = run(argv, true)
+    // SSH would swallow the input of a script that reads its history in a loop.
+    let r = feed(argv, [])
     if r.code == 127 { return error("$name has no recorder. Run tools/build.sh, then vial start $name.") }
     finish(r)
 }
