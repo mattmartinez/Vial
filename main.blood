@@ -3,7 +3,7 @@ namespace vial
 fn usage() -> str {
     r#"VIAL    Local Linux VMs for Docker
 
-  vial start [name] [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]
+  vial start [name] [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]...
   vial stop [name]       Shut down without removing data
   vial restart [name]    Reboot an existing profile
   vial delete [name] --force
@@ -21,8 +21,9 @@ fn usage() -> str {
 
 The default profile is default. A new one gets 4 CPUs, 8 GiB of memory and a
 60 GiB disk. Pass options to vial start on a stopped profile to change it. Disks
-only grow. By default no host directory is mounted. --mount shares one writable
-directory."#
+only grow. By default no host directory is mounted. --mount shares a writable
+directory. Repeat it to share more. The new list replaces the old one, and
+--mount none shares nothing."#
 }
 
 fn say(s: str) needs { std.sys.Stdio } {
@@ -68,7 +69,12 @@ fn configure(options: [str]) -> Option<Config> {
         if k == "--cpu" && n >= 1 && n <= 128 { c.cpu = n }
         else if k == "--memory" && n >= 2 && n <= 1024 { c.memory = n }
         else if k == "--disk" && n >= 10 && n <= 65536 { c.disk = n }
-        else if k == "--mount" && v.starts_with("/") && v != "/" && !v.contains(":") && !v.contains(",") && !v.contains("\n") { c.mount = v.clone() }
+        else if k == "--mount" && v == "none" { c.mounts = .Some([]) }
+        else if k == "--mount" && v.starts_with("/") && v != "/" && !v.contains(":") && !v.contains(",") && !v.contains("\n") {
+            let paths = c.mounts.clone() ?? []
+            paths.push(v.clone())
+            c.mounts = .Some(paths)
+        }
         else { return .None }
         i += 2
     }
@@ -96,6 +102,7 @@ fn describe(p: Profile) -> str {
         msg.push("\nCPU          ${p.cpu}%\nmemory       ${p.used} / ${p.memory} MiB\ndisk         ${p.storage} / ${p.disk} MiB")
     }
     msg.push("\nsocket       ${p.socket}")
+    if !p.mounts.is_empty() { msg.push("\nmounts       ${std.text.join(p.mounts, "\n             ")}") }
     if !p.warning.is_empty() { msg.push("\n${p.warning}") }
     if p.state == "Running" && !p.warning.contains("Docker unavailable") {
         let count: u64 = 0

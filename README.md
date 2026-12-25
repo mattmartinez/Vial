@@ -106,10 +106,15 @@ Each profile has a separate disk and Docker socket. The default profile gets 4 C
 
 `vial delete` removes the machine with its images, containers, and volumes.
 
-Vial shares no host directories by default. For bind mounts, share a single project directory. The guest can write to this directory at the same path.
+Vial shares no host directories by default. For bind mounts, share only the directories that a project needs. The guest can write to each one at the same path.
 
 	./vial start dev --mount "$PWD"
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
+
+Repeat `--mount` to share more than one directory. To change the list, stop the machine and start it with the new list, which replaces the old one. `--mount none` shares nothing. `vial status` shows what a machine shares.
+
+	./vial stop dev
+	./vial start dev --mount "$PWD" --mount /path/to/data
 
 Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
 

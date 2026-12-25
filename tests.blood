@@ -9,13 +9,14 @@ test "profiles are safe Lima suffixes" {
 }
 
 test "only Vial instances are returned and sizes are MiB" {
-    let rows = profiles("other|Running|arm64|2|9|7|/tmp/else\nvial-|Stopped|x|0|0|0|/no\nvial-bad\nvial-web|Running|aarch64|4|8589934592|64424509440|/home/a b/.lima/vial-web")
+    let rows = profiles("other|Running|arm64|2|9|7|/tmp/else\nvial-|Stopped|x|0|0|0|/no\nvial-bad\nvial-web|Running|aarch64|4|8589934592|64424509440|/home/a b/.lima/vial-web|/work/a b|/data")
     assert rows.len() == 1
     let p = rows[0]
     assert p.name == "web" && p.state == "Running"
     assert p.cores == 4 && p.memory == 8192 && p.disk == 61440
     assert p.socket == "unix:///home/a b/.lima/vial-web/sock/docker.sock"
     assert !p.sampled && p.containers.is_empty()
+    assert describe(p).ends_with("\nmounts       /work/a b\n             /data\ncontainers   0 running")
 }
 
 test "new profiles clone the base with defaults and no mount" {
@@ -30,6 +31,17 @@ test "changing a profile touches only the options given" {
     let options: Vec<str> = ["--memory", "6"]
     let cfg = configure(options.view_of()) ?? Config {}
     assert edit_args("web", cfg) == ["limactl", "edit", "--tty=false", "vial-web", "--memory=6"]
+}
+
+test "a new list of mounts replaces the old one" {
+    for (given, expected) in [
+        ("--mount /a --mount /b/c", "--mount-only=/a:w --mount-only=/b/c:w"),
+        ("--mount /a --mount none", "--mount-none"),
+        ("--mount none --mount /a", "--mount-only=/a:w"),
+    ] {
+        let cfg = configure(given.split(" ").view_of()) ?? Config {}
+        assert std.text.join(edit_args("web", cfg), " ") == "limactl edit --tty=false vial-web $expected"
+    }
 }
 
 test "the base disk stays out of the profile list" {

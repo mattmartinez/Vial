@@ -2,7 +2,6 @@
 
 ## Next
 
-- [ ] Share more than one folder with a machine.
 - [ ] Start machines at login.
 - [ ] Run Kubernetes in a machine.
 

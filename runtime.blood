@@ -19,6 +19,7 @@ struct Profile {
     memory: u64 = 0
     disk: u64 = 0
     socket: str = ""
+    mounts: Vec<str> = []
     cpu: u64 = 0
     used: u64 = 0
     storage: u64 = 0

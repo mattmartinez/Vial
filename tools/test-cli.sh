@@ -17,7 +17,7 @@ case "$1" in
 			if [ -d "$stub/$name" ]; then echo "$name|Stopped|aarch64|2|2147483648|10737418240|$stub/$name"; fi
 		done
 		if [ -f "$stub/state" ]; then
-			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|/data dir/web"
+			echo "vial-web|$(cat "$stub/state")|aarch64|2|3221225472|21474836480|/data dir/web|/work/a b|/data"
 		fi
 		if [ -e "$stub/twin" ]; then echo 'vial-twin|Running|aarch64|2|3221225472|21474836480|/data dir/twin'; fi ;;
 	create)
@@ -148,6 +148,7 @@ rm "$stub/break-clone"
 test "$(cat "$stub/held")" = held
 reject start web --cpu 1
 test "$(./vial socket web)" = 'unix:///data dir/web/sock/docker.sock'
+./vial status web | grep -A 1 'mounts  */work/a b' | grep '^  */data' >/dev/null
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
 	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and
 	(.containers | length == 1 and .[0].name == "api" and .[0].cpu == 7 and .[0].used == 64)))' >/dev/null

@@ -7,7 +7,8 @@ struct Config {
     cpu: u64 = 0
     memory: u64 = 0
     disk: u64 = 0
-    mount: str = ""
+    // .None keeps the mounts that the machine has now.
+    mounts: Option<Vec<str>> = .None
 }
 
 fn engine_tools(os: str, machine: str) -> Vec<str> {
@@ -20,21 +21,24 @@ fn supported(version: str) -> bool {
     parts.len() >= 2 && (number(parts[0]) > 2 || (number(parts[0]) == 2 && number(parts[1]) >= 2))
 }
 
+// A machine with broken settings has no .Config. Without "with", it would break the whole list.
 fn inventory() -> Reply needs { std.sys.Process } {
-    run(["limactl", "list", "--format", "{{.Name}}|{{.Status}}|{{.Arch}}|{{.CPUs}}|{{.Memory}}|{{.Disk}}|{{.Dir}}"], false)
+    let mounts = "{{with .Config}}{{range .Mounts}}|{{.Location}}{{end}}{{end}}"
+    run(["limactl", "list", "--format", "{{.Name}}|{{.Status}}|{{.Arch}}|{{.CPUs}}|{{.Memory}}|{{.Disk}}|{{.Dir}}$mounts"], false)
 }
 
 fn profiles(rows: str) -> Vec<Profile> {
     let list: Vec<Profile> = []
     for line in rows.lines() {
         let a = line.split("|")
-        if a.len() != 7 || !a[0].starts_with("vial-") { continue }
+        if a.len() < 7 || !a[0].starts_with("vial-") { continue }
         let name = a[0][5..a[0].len()].clone()
         if !valid_name(name) { continue }
         list.push(Profile {
             name: name, state: a[1].clone(), arch: a[2].clone(),
             cores: number(a[3]), memory: number(a[4]) / 1048576,
-            disk: number(a[5]) / 1048576, socket: "unix://${a[6]}/sock/docker.sock"
+            disk: number(a[5]) / 1048576, socket: "unix://${a[6]}/sock/docker.sock",
+            mounts: a.slice(7, a.len())
         })
     }
     list
@@ -43,7 +47,7 @@ fn profiles(rows: str) -> Vec<Profile> {
 fn instance_dir(rows: str, instance: str) -> Option<str> {
     for line in rows.lines() {
         let a = line.split("|")
-        if a.len() == 7 && a[0] == instance { return .Some(a[6].clone()) }
+        if a.len() >= 7 && a[0] == instance { return .Some(a[6].clone()) }
     }
     .None
 }
@@ -55,7 +59,10 @@ fn resource_args(c: Config) -> Vec<str> {
     if c.cpu > 0 { args.push("--cpus=${c.cpu}") }
     if c.memory > 0 { args.push("--memory=${c.memory}") }
     if c.disk > 0 { args.push("--disk=${c.disk}") }
-    if !c.mount.is_empty() { args.push("--mount-only=${c.mount}:w") }
+    if c.mounts is .Some(paths) {
+        if paths.is_empty() { args.push("--mount-none") }
+        for path in paths { args.push("--mount-only=$path:w") }
+    }
     args
 }
 
@@ -64,7 +71,7 @@ fn clone_args(name: str, c: Config) -> Vec<str> {
         cpu: if c.cpu > 0 { c.cpu } else { 4 }
         memory: if c.memory > 0 { c.memory } else { 8 }
         disk: if c.disk > 0 { c.disk } else { 60 }
-        mount: c.mount.clone()
+        mounts: c.mounts.clone()
     }
     let args: Vec<str> = ["limactl", "clone", "--tty=false", BASE, "vial-$name"]
     for a in resource_args(full) { args.push(a.clone()) }
