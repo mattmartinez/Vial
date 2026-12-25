@@ -1,0 +1,23 @@
+pkgname=vial-vm-bin
+pkgver=@VERSION@
+pkgrel=1
+pkgdesc='Run Docker in local Linux virtual machines'
+arch=('x86_64')
+url='https://github.com/mattmartinez/Vial'
+license=('MIT' 'OFL-1.1')
+depends=('glibc' 'lima' 'qemu-base' 'docker' 'openssh')
+optdepends=('docker-compose: docker compose support')
+options=('!strip' '!debug')
+source=("$url/releases/download/v$pkgver/vial-v$pkgver-linux-x86_64.tar.gz")
+sha256sums=('@SHA256@')
+
+package() {
+  cd "vial-v$pkgver-linux-x86_64"
+  install -Dm755 -t "$pkgdir/usr/lib/vial" vial vial-agent vial-panel
+  install -Dm644 -t "$pkgdir/usr/lib/vial/panel" panel/*.woff2 panel/*.webp panel/*.svg
+  install -Dm644 -t "$pkgdir/usr/share/applications" dev.mattmartinez.Vial.desktop
+  install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/symbolic/apps" panel/vial-symbolic.svg
+  install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE panel/*-OFL.txt
+  install -d "$pkgdir/usr/bin"
+  ln -s ../lib/vial/vial "$pkgdir/usr/bin/vial"
+}

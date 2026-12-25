@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Vial
+GenericName=Docker machines
+Comment=Run Docker in local Linux virtual machines
+Exec=vial ui
+Icon=vial-symbolic
+Terminal=false
+Categories=Development;
+Keywords=Docker;Containers;Lima;Virtual;Machine;
+StartupWMClass=dev.mattmartinez.Vial

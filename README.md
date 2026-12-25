@@ -29,6 +29,41 @@ On Linux, the panel needs a Wayland desktop, and the flask needs a bar that show
 
 The panel writes its log to `~/.local/state/vial/panel.log` on Linux and to `~/Library/Logs/vial-panel.log` on macOS.
 
+## Requirements
+
+- **Linux** needs an x86_64 processor with AVX2, access to KVM, and glibc 2.36 or newer. Debian 12 is new enough, and Ubuntu 22.04 is not.
+- **macOS** needs version 15 or newer on Apple silicon, and version 15.5 or newer on an Intel Mac.
+
+## Install on Omarchy or Arch Linux
+
+Arch has no Lima package of its own. This example gets it from the Arch User Repository with `yay`, which Omarchy includes. Any other helper works too.
+
+	yay -S --needed base-devel lima-bin
+	mkdir vial-pkg && cd vial-pkg
+	curl -LO https://github.com/mattmartinez/Vial/releases/latest/download/PKGBUILD
+	makepkg -si
+	vial doctor
+
+`makepkg` checks the release archive against its hash before it installs anything. The package puts `vial` on your path, so leave out the `./` in the examples below.
+
+## Install on macOS
+
+This example is for Apple silicon. On an Intel Mac, replace `arm64` with `x86_64`.
+
+	brew install lima docker
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.1.0/vial-v0.1.0-macos-arm64.tar.gz
+	tar -xzf vial-v0.1.0-macos-arm64.tar.gz
+	cd vial-v0.1.0-macos-arm64
+	./vial doctor
+
+Download the archive with `curl`. Apple has not notarized Vial, so macOS blocks a copy that you download with a browser.
+
+## Install on other Linux distributions
+
+Install Lima 2.2 or newer, QEMU, the Docker CLI, and OpenSSH. Download the archive from the [latest release](https://github.com/mattmartinez/Vial/releases/latest), extract it, and run `./vial doctor`.
+
+Keep the files of an archive together. You can link `vial` into a folder on your path.
+
 ## Build
 
 Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
@@ -54,7 +89,7 @@ Keep the `panel` directory beside the executable. `tools/build.sh` also builds t
 	./vial status
 	./vial ui
 
-The first start builds a base disk on your computer. It downloads the official Ubuntu image, then installs Docker from Docker's signed package repository. Each new profile clones that disk and gets its own SSH keys. Once port forwarding starts, open [localhost:8080](http://127.0.0.1:8080). Run `./vial stop` to shut down the default machine and keep its disk.
+The first start builds a base disk on your computer. It downloads the official Ubuntu image, then installs Docker from Docker's signed package repository. Each new profile clones that disk and gets its own SSH host keys. Once port forwarding starts, open [localhost:8080](http://127.0.0.1:8080). Run `./vial stop` to shut down the default machine and keep its disk.
 
 ## Work with profiles
 
@@ -109,7 +144,7 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks.
 	tools/build.sh
 	tools/test-cli.sh
 
-[SECURITY.md](SECURITY.md) explains the security scan and how to report a problem.
+Run `tools/package.sh` to build the release archive for your system. On Arch Linux, it also builds the package. [SECURITY.md](SECURITY.md) explains the security scan and how to report a problem.
 
 ## License
 
