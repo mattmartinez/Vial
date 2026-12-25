@@ -27,7 +27,7 @@ blood check --all-errors
 echo "==> blood test"
 blood test
 echo "==> blood lint"
-findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | test("^(vial|agent|serum)[.]")) | "\(.def_name): \(.rule): \(.message)"')
+findings=$(blood --json lint | jq -r '.findings[] | select(.def_name | test("^(vial|agent|serum|vm)[.]")) | "\(.def_name): \(.rule): \(.message)"')
 if [ -n "$findings" ]; then
 	echo "$findings"
 	exit 1

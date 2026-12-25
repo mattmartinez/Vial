@@ -1,0 +1,185 @@
+namespace vm
+
+fn read_all_blocking(fd: std.os.Fd) -> Vec<u8> needs { std.sys.Net } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        match try std.sys.Net.recv_upto(fd, mut buf, 16_384) {
+            .Ok(0) => break,
+            .Ok(_) => continue,
+            .Err(_) => break,
+        }
+    }
+    buf.into_vec()
+}
+
+fn pump_relay(mut relay: Relay, mut poller: std.sys.Poller, limit: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..limit {
+        if relay.active_count() == 0 { return }
+        let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(50_000_000))? } catch { std.sys.IoError { .. } => 0 }
+        if n == 0 { return }
+        for i in 0..n {
+            let _ = relay.handle(mut poller, events[i])
+        }
+    }
+}
+
+test "ports parser keeps listening TCP ports and skips system stubs" {
+    let tcp4 = r#"  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode
+   0: 00000000:0016 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 100
+   1: 3500007F:0035 00000000:0000 0A 00000000:00000000 00:00000000 00000000   101        0 101
+   2: 3600007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000   101        0 102
+   3: 0100007F:1F90 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 103
+   4: 00000000:46A9 00000000:0000 0A 00000000:00000000 00:00000000 00000000     0        0 104
+   5: 0100007F:9000 0100007F:1F90 01 00000000:00000000 00:00000000 00000000     0        0 105
+"#
+    let tcp6 = r#"  sl  local_address                         remote_address                        st
+   0: 00000000000000000000000000000000:1F90 00000000000000000000000000000000:0000 0A
+   1: 00000000000000000000000000000000:192B 00000000000000000000000000000000:0000 0A
+   2: 00000000000000000000000000000000:14E9 00000000000000000000000000000000:0000 0A
+"#
+    // 0x192B = 6443, 0x1F90 = 8080, 0x46A9 = 18089, 0x14E9 = 5353 (skipped), 0x0016 = 22 (skipped).
+    let ports = parse_listening_ports(tcp4, tcp6)
+    assert ports == [6443, 8080, 18089]
+}
+
+test "ISO builder writes valid cidata volume with Rock Ridge files" {
+    let meta = std.bytes.of_str("instance-id: vial-test\nlocal-hostname: vial-test\n")
+    let user = std.bytes.of_str("#cloud-config\nusers: []\n")
+    let bin: Vec<u8> = []
+    for i in 0..5000 { bin.push((i % 251).to_u8()) }
+    let files: Vec<IsoFile> = [
+        IsoFile { name: "meta-data", mode: 0o100644, data: meta.clone() },
+        IsoFile { name: "user-data", mode: 0o100644, data: user.clone() },
+        IsoFile { name: "vial-agent", mode: 0o100755, data: bin.clone() },
+    ]
+    let iso = build_iso("cidata", files.view_of())
+    assert iso.len() % 2048 == 0
+    // Sector 16 holds the Primary Volume Descriptor starting with 0x01 "CD001".
+    let pvd: u64 = 16 * 2048
+    assert iso[pvd] == 1 && iso[pvd + 1] == 67 && iso[pvd + 2] == 68 && iso[pvd + 5] == 49
+    // Volume label at PVD offset 40..46 is "cidata".
+    assert iso[pvd + 40] == 99 && iso[pvd + 41] == 105 && iso[pvd + 45] == 97
+    // Sector 17 is the terminator (0xFF "CD001").
+    let term: u64 = 17 * 2048
+    assert iso[term] == 255 && iso[term + 1] == 67
+    // Data starts at sector 21 (meta-data), sector 22 (user-data), sectors 23..25 (vial-agent).
+    assert iso[21 * 2048] == meta[0]
+    assert iso[22 * 2048] == user[0]
+    assert iso[23 * 2048 + 4999] == bin[4999]
+}
+
+test "relay preserves half-close in both directions" {
+    provide { std.sys.Host } {
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let relay = Relay.new()
+        defer relay.close_all(mut poller)
+
+        let (client_ext, client_rel) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move client_ext)
+        let (server_rel, server_ext) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move server_ext)
+
+        try { relay.add(mut poller, move client_rel, move server_rel)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert relay.active_count() == 1
+
+        // Client sends request and half-closes stdin, like docker exec -i.
+        let _ = try std.sys.Net.send(client_ext, std.bytes.of_str("ping-stdin").view_of())
+        let _ = try std.sys.Net.shutdown_write(client_ext)
+        pump_relay(mut relay, mut poller, 8)
+        assert read_all_blocking(server_ext) == std.bytes.of_str("ping-stdin")
+        // Pair must still stay open for server's reply.
+        assert relay.active_count() == 1
+
+        let _ = try std.sys.Net.send(server_ext, std.bytes.of_str("pong-stdout").view_of())
+        let _ = try std.sys.Net.shutdown_write(server_ext)
+        pump_relay(mut relay, mut poller, 8)
+        assert read_all_blocking(client_ext) == std.bytes.of_str("pong-stdout")
+        assert relay.active_count() == 0
+    }
+}
+
+test "relay moves multi-buffer payload under backpressure across concurrent pairs" {
+    provide { std.sys.Host } {
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let relay = Relay.new()
+        defer relay.close_all(mut poller)
+
+        let (c1, r1a) = try { std.sys.Unix.pair_nonblocking()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move c1)
+        let (r1b, s1) = try { std.sys.Unix.pair_nonblocking()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move s1)
+
+        let (c2, r2a) = try { std.sys.Unix.pair_nonblocking()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move c2)
+        let (r2b, s2) = try { std.sys.Unix.pair_nonblocking()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move s2)
+
+        try {
+            relay.add(mut poller, move r1a, move r1b)?
+            relay.add(mut poller, move r2a, move r2b)?
+        } catch { std.sys.IoError { .. } => { assert false; return } }
+        assert relay.active_count() == 2
+
+        let payload = std.bytes.Bytes.new()
+        for i in 0..300_000 { payload.push_byte((i % 251).to_u8()) }
+        let sent1: u64 = 0
+        let sent2: u64 = 0
+        let got1 = std.bytes.Bytes.new()
+        let got2 = std.bytes.Bytes.new()
+        let events: Vec<std.sys.PollEvent> = []
+
+        for _ in 0..400 {
+            if sent1 < payload.len() {
+                if (try std.sys.Net.send_from(c1, payload, sent1)).ok() is .Some(n) { sent1 += n }
+                if sent1 == payload.len() { let _ = try std.sys.Net.shutdown_write(c1) }
+            }
+            if sent2 < payload.len() {
+                if (try std.sys.Net.send_from(c2, payload, sent2)).ok() is .Some(n) { sent2 += n }
+                if sent2 == payload.len() { let _ = try std.sys.Net.shutdown_write(c2) }
+            }
+            let n = try { std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))? } catch { std.sys.IoError { .. } => 0 }
+            for i in 0..n { let _ = relay.handle(mut poller, events[i]) }
+            loop {
+                match try std.sys.Net.recv_upto(s1, mut got1, 32_768) {
+                    .Ok(k) if k > 0 => continue,
+                    _ => break,
+                }
+            }
+            loop {
+                match try std.sys.Net.recv_upto(s2, mut got2, 32_768) {
+                    .Ok(k) if k > 0 => continue,
+                    _ => break,
+                }
+            }
+            if got1.len() == payload.len() && got2.len() == payload.len() { break }
+        }
+        assert got1.view_of() == payload.view_of()
+        assert got2.view_of() == payload.view_of()
+        let _ = try std.sys.Net.shutdown_write(s1)
+        let _ = try std.sys.Net.shutdown_write(s2)
+        pump_relay(mut relay, mut poller, 16)
+        assert relay.active_count() == 0
+    }
+}
+
+test "relay cleans up when a client drops abruptly while server writes" {
+    provide { std.sys.Host } {
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let relay = Relay.new()
+        defer relay.close_all(mut poller)
+
+        let (client_ext, client_rel) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        let (server_rel, server_ext) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer std.sys.close_quiet(move server_ext)
+
+        try { relay.add(mut poller, move client_rel, move server_rel)? } catch { std.sys.IoError { .. } => { assert false; return } }
+        std.sys.close_quiet(move client_ext)
+        let _ = try std.sys.Net.send(server_ext, std.bytes.of_str("after-drop").view_of())
+        pump_relay(mut relay, mut poller, 16)
+        assert relay.active_count() == 0
+    }
+}

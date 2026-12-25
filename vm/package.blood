@@ -1,0 +1,7 @@
+Package {
+    name: "vm"
+    version: "0.1.0"
+    caps: [.Fs, .Net, .Clock, .Env]
+    test_caps: [.Fs, .Net, .Clock, .Env, .Process, .Stdio]
+    ffi: .Some { value: Ffi { symbols: ["socket", "bind", "listen", "connect"] } }
+}

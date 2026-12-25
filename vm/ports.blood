@@ -1,0 +1,58 @@
+namespace vm
+
+fn hex_value(b: u8) -> i32 {
+    if b >= 48 && b <= 57 { return (b - 48).to_i32() }
+    if b >= 65 && b <= 70 { return (b - 55).to_i32() }
+    if b >= 97 && b <= 102 { return (b - 87).to_i32() }
+    -1
+}
+
+fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4 { return .None }
+    let acc: u32 = 0
+    for i in 0..s.len() {
+        let d = hex_value(s.byte(i))
+        if d < 0 { return .None }
+        acc = (acc << 4) | d.to_u32()
+    }
+    .Some(acc.to_u16())
+}
+
+// Skip systemd-resolved's local stub listeners (127.0.0.53 and 127.0.0.54 in little-endian hex).
+fn ignored_ip(addr: str) -> bool {
+    addr == "3500007F" || addr == "3600007F"
+        || addr == "0000000000000000FFFF00003500007F"
+        || addr == "0000000000000000FFFF00003600007F"
+}
+
+fn ignored_port(port: u16) -> bool {
+    port == 0 || port == 22 || port == 53 || port == 323 || port == 5353
+}
+
+fn collect_proc_tcp(text: str, mut found: Vec<u16>) {
+    let first = true
+    for line in text.lines() {
+        if first { first = false; continue }
+        let cols: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if cols.len() < 4 || cols[3] != "0A" { continue }
+        let parts = cols[1].split(":")
+        if parts.len() != 2 || ignored_ip(parts[0]) { continue }
+        let .Some(port) = parse_hex_u16(parts[1]) else { continue }
+        if ignored_port(port) || found.contains(port) { continue }
+        found.push(port)
+    }
+}
+
+pub fn parse_listening_ports(tcp4: str, tcp6: str) -> Vec<u16> {
+    let found: Vec<u16> = []
+    collect_proc_tcp(tcp4, mut found)
+    collect_proc_tcp(tcp6, mut found)
+    found.sort_by { a, b => a.cmp(b) }
+    found
+}
+
+pub fn listening_ports() -> Vec<u16> needs { std.sys.Fs } {
+    let tcp4 = std.sys.Fs.read_text("/proc/net/tcp") ?? ""
+    let tcp6 = std.sys.Fs.read_text("/proc/net/tcp6") ?? ""
+    parse_listening_ports(tcp4, tcp6)
+}

@@ -1,0 +1,236 @@
+namespace vm
+
+pub const RELAY_TOKEN_BASE: u64 = 1_000_000
+const BUF_CAP: u64 = 65_536
+const MAX_SLOTS: u64 = 65_535
+
+const WATCH_NONE: u8 = 0
+const WATCH_READ: u8 = 1
+const WATCH_WRITE: u8 = 2
+
+struct Side {
+    raw: i32 = -1
+    tok: u64 = 0
+    watched: u8 = 0
+    read_eof: bool = false
+    write_closed: bool = false
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+struct Pair {
+    active: bool = false
+    gen: u64 = 0
+    a: Side = Side {}
+    b: Side = Side {}
+}
+
+pub struct Relay {
+    priv slots: Vec<Pair> = []
+    priv free_slots: Vec<u64> = []
+    priv next_gen: u64 = 0
+    priv active: u64 = 0
+}
+
+pub fn Relay.new() -> Relay { Relay {} }
+
+pub fn Relay.active_count(r: Relay) -> u64 { r.active }
+
+fn side_recv(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.recv_upto(fd, mut dst, max_bytes)
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn side_send(raw: i32, src: std.bytes.Bytes) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let res = try std.sys.Net.send_from(fd, src, 0)
+    let _ = std.os.into_raw(move fd)
+    res
+}
+
+fn side_shutdown_write(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let ok = try { std.sys.Net.shutdown_write(fd)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    ok
+}
+
+fn close_side(mut poller: std.sys.Poller, mut s: Side) needs { std.sys.Poll, std.sys.Fs } {
+    if s.raw < 0 { return }
+    if s.watched != WATCH_NONE {
+        try {
+            std.sys.Poll.deregister(mut poller, s.raw)?
+            s.watched = WATCH_NONE
+        } catch {
+            std.sys.IoError { .. } => s.watched = WATCH_NONE,
+        }
+    }
+    let raw = s.raw
+    s.raw = -1
+    s.out.clear()
+    std.sys.close_quiet(std.os.from_raw(raw))
+}
+
+fn interest_for(mask: u8) -> std.sys.Interest {
+    if mask == (WATCH_READ | WATCH_WRITE) {
+        return std.sys.Interest.of(.Readable).with(.Writable)
+    }
+    if mask == WATCH_WRITE { return std.sys.Interest.of(.Writable) }
+    std.sys.Interest.of(.Readable)
+}
+
+fn desired_mask(me: Side, peer: Side) -> u8 {
+    let mask: u8 = WATCH_NONE
+    if !me.read_eof && !peer.write_closed && peer.out.len() < BUF_CAP { mask = mask | WATCH_READ }
+    if !me.write_closed && !me.out.is_empty() { mask = mask | WATCH_WRITE }
+    mask
+}
+
+fn apply_watch(mut poller: std.sys.Poller, mut s: Side, want: u8) -> bool needs { std.sys.Poll } {
+    if want == s.watched || s.raw < 0 { return true }
+    let ok = try {
+        if want == WATCH_NONE {
+            std.sys.Poll.deregister(mut poller, s.raw)?
+        } else if s.watched == WATCH_NONE {
+            std.sys.Poll.register(mut poller, s.raw, std.sys.Token { raw: s.tok }, interest_for(want))?
+        } else {
+            std.sys.Poll.modify(mut poller, s.raw, std.sys.Token { raw: s.tok }, interest_for(want))?
+        }
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if ok { s.watched = want }
+    ok
+}
+
+fn flush_side(mut dst: Side, mut src: Side) needs { std.sys.Net } {
+    while !dst.write_closed && !dst.out.is_empty() {
+        match side_send(dst.raw, dst.out) {
+            .Ok(n) => if n == 0 { break } else { dst.out.consume(n) },
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                dst.out.clear()
+                dst.write_closed = true
+                src.read_eof = true
+                break
+            },
+        }
+    }
+    if !dst.write_closed && src.read_eof && dst.out.is_empty() {
+        let _ = side_shutdown_write(dst.raw)
+        dst.write_closed = true
+    }
+}
+
+fn drain_side(mut src: Side, mut dst: Side, failed: bool) needs { std.sys.Net } {
+    while !src.read_eof && !dst.write_closed && dst.out.len() < BUF_CAP {
+        let room = BUF_CAP - dst.out.len()
+        match side_recv(src.raw, mut dst.out, room) {
+            .Ok(0) => { src.read_eof = true; break },
+            .Ok(_) => continue,
+            .Err(e) => {
+                if e.kind is .WouldBlock { break }
+                src.read_eof = true
+                break
+            },
+        }
+    }
+    if failed && src.read_eof {
+        src.out.clear()
+        src.write_closed = true
+        dst.read_eof = true
+    }
+}
+
+fn step_side(mut me: Side, mut peer: Side, ev: std.sys.PollEvent) needs { std.sys.Net } {
+    if ev.writable { flush_side(mut me, mut peer) }
+    if ev.readable || ev.hangup || ev.error {
+        drain_side(mut me, mut peer, ev.error)
+        flush_side(mut peer, mut me)
+    }
+    if peer.read_eof && me.out.is_empty() && !me.write_closed {
+        flush_side(mut me, mut peer)
+    }
+}
+
+fn sync_pair(mut poller: std.sys.Poller, mut p: Pair) -> bool needs { std.sys.Poll } {
+    let want_a = desired_mask(p.a, p.b)
+    let want_b = desired_mask(p.b, p.a)
+    apply_watch(mut poller, mut p.a, want_a) && apply_watch(mut poller, mut p.b, want_b)
+}
+
+fn release_slot(mut r: Relay, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
+    if !r.slots[slot].active { return }
+    close_side(mut poller, mut r.slots[slot].a)
+    close_side(mut poller, mut r.slots[slot].b)
+    r.slots[slot].active = false
+    r.free_slots.push(slot)
+    if r.active > 0 { r.active -= 1 }
+}
+
+pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let err: Option<std.sys.IoError> = try {
+        std.sys.Net.set_nonblocking(a, true)?
+        std.sys.Net.set_nonblocking(b, true)?
+        .None
+    } catch { std.sys.IoError { kind, path } => .Some(std.sys.IoError { kind, path }) }
+    if err is .Some(e) {
+        std.sys.close_quiet(move a)
+        std.sys.close_quiet(move b)
+        fail e
+    }
+    if r.free_slots.is_empty() && r.slots.len() >= MAX_SLOTS {
+        std.sys.close_quiet(move a)
+        std.sys.close_quiet(move b)
+        fail std.sys.io_of(std.os.EMFILE, "relay")
+    }
+    let slot: u64 = if r.free_slots.is_empty() {
+        let idx = r.slots.len()
+        r.slots.push(Pair {})
+        idx
+    } else {
+        r.free_slots.pop() ?? 0
+    }
+    r.next_gen += 1
+    let gen = r.next_gen
+    let tok_a = RELAY_TOKEN_BASE + (gen << 17) + (slot << 1)
+    let tok_b = tok_a + 1
+    let raw_a = std.os.into_raw(move a)
+    let raw_b = std.os.into_raw(move b)
+    r.slots[slot] = Pair {
+        active: true
+        gen: gen
+        a: Side { raw: raw_a, tok: tok_a }
+        b: Side { raw: raw_b, tok: tok_b }
+    }
+    r.active += 1
+    if !sync_pair(mut poller, mut r.slots[slot]) {
+        release_slot(mut r, mut poller, slot)
+        fail std.sys.io_of(std.os.EINVAL, "relay")
+    }
+}
+
+pub fn Relay.handle(mut r: Relay, mut poller: std.sys.Poller, ev: std.sys.PollEvent) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if ev.token.raw < RELAY_TOKEN_BASE { return false }
+    let off = ev.token.raw - RELAY_TOKEN_BASE
+    let is_b = (off & 1) == 1
+    let slot = (off >> 1) & MAX_SLOTS
+    let gen = off >> 17
+    if slot >= r.slots.len() || !r.slots[slot].active || r.slots[slot].gen != gen { return true }
+    if is_b {
+        step_side(mut r.slots[slot].b, mut r.slots[slot].a, ev)
+    } else {
+        step_side(mut r.slots[slot].a, mut r.slots[slot].b, ev)
+    }
+    let done = r.slots[slot].a.write_closed && r.slots[slot].b.write_closed
+    if done || !sync_pair(mut poller, mut r.slots[slot]) {
+        release_slot(mut r, mut poller, slot)
+    }
+    true
+}
+
+pub fn Relay.close_all(mut r: Relay, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..r.slots.len() {
+        if r.slots[i].active { release_slot(mut r, mut poller, i) }
+    }
+}

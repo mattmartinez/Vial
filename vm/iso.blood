@@ -1,0 +1,216 @@
+namespace vm
+
+const SECTOR: u64 = 2048
+const ROOT_LBA: u32 = 20
+const LPATH_LBA: u32 = 18
+const MPATH_LBA: u32 = 19
+
+pub struct IsoFile {
+    pub name: str
+    pub mode: u32 = 0o100644
+    pub data: Vec<u8>
+}
+
+fn push_both16(mut w: std.bytes.Writer, v: u16) {
+    w.push_u16_le(v)
+    w.push_u16_be(v)
+}
+
+fn push_both32(mut w: std.bytes.Writer, v: u32) {
+    w.push_u32_le(v)
+    w.push_u32_be(v)
+}
+
+fn push_padded(mut w: std.bytes.Writer, text: str, width: u64, fill: u8) {
+    let raw = std.bytes.of_str(text)
+    let keep = std.num.min(raw.len(), width)
+    w.push_bytes(raw.view_of()[0..keep])
+    for _ in keep..width { w.push_u8(fill) }
+}
+
+fn push_zeros(mut w: std.bytes.Writer, count: u64) {
+    for _ in 0..count { w.push_u8(0) }
+}
+
+fn pad_sector(mut w: std.bytes.Writer) {
+    let rem = w.len() % SECTOR
+    if rem != 0 { push_zeros(mut w, SECTOR - rem) }
+}
+
+fn sector_count(bytes: u64) -> u32 {
+    if bytes == 0 { return 0 }
+    ((bytes + SECTOR - 1) / SECTOR).to_u32()
+}
+
+fn push_px(mut w: std.bytes.Writer, mode: u32, links: u32, ino: u32) {
+    w.push_u8(80)
+    w.push_u8(88)
+    w.push_u8(44)
+    w.push_u8(1)
+    push_both32(mut w, mode)
+    push_both32(mut w, links)
+    push_both32(mut w, 0)
+    push_both32(mut w, 0)
+    push_both32(mut w, ino)
+}
+
+fn push_nm(mut w: std.bytes.Writer, name: str) {
+    let raw = std.bytes.of_str(name)
+    let len = std.num.min(raw.len(), 200)
+    w.push_u8(78)
+    w.push_u8(77)
+    w.push_u8((5 + len).to_u8())
+    w.push_u8(1)
+    w.push_u8(0)
+    w.push_bytes(raw.view_of()[0..len])
+}
+
+fn dir_record(lba: u32, size: u32, flags: u8, id: [u8], susp: [u8]) -> Vec<u8> {
+    let w = std.bytes.Writer.new()
+    let base: u64 = 33 + id.len + (if id.len % 2 == 0 { 1 } else { 0 })
+    let total = base + susp.len + (if (base + susp.len) % 2 == 1 { 1 } else { 0 })
+    w.push_u8(total.to_u8())
+    w.push_u8(0)
+    push_both32(mut w, lba)
+    push_both32(mut w, size)
+    // Recording date: 2026-01-01 00:00:00 UTC (years since 1900 = 126).
+    w.push_bytes([126, 1, 1, 0, 0, 0, 0])
+    w.push_u8(flags)
+    w.push_u8(0)
+    w.push_u8(0)
+    push_both16(mut w, 1)
+    w.push_u8(id.len.to_u8())
+    w.push_bytes(id)
+    if id.len % 2 == 0 { w.push_u8(0) }
+    w.push_bytes(susp)
+    if w.len() % 2 == 1 { w.push_u8(0) }
+    w.into_vec()
+}
+
+fn iso_id(index: u64) -> Vec<u8> {
+    let digits = "$index"
+    let tag = "F"
+    for _ in digits.len()..4 { tag.push("0") }
+    tag.push(digits)
+    tag.push(".;1")
+    std.bytes.of_str(tag)
+}
+
+fn push_dir_record(mut dir: std.bytes.Writer, rec: [u8]) {
+    let used = dir.len() % SECTOR
+    if used + rec.len > SECTOR { pad_sector(mut dir) }
+    dir.push_bytes(rec)
+}
+
+fn build_root_dir(files: [IsoFile], root_size: u32, first_data_lba: u32) -> Vec<u8> {
+    let dir = std.bytes.Writer.new()
+    let dot_susp = std.bytes.Writer.new()
+    // SUSP SP signature (0xBE, 0xEF) marks Rock Ridge extensions on the root dot entry.
+    dot_susp.push_bytes([83, 80, 7, 1, 190, 239, 0])
+    push_px(mut dot_susp, 0o040755, 2, 1)
+    push_dir_record(mut dir, dir_record(ROOT_LBA, root_size, 2, [0], dot_susp.view_of()).view_of())
+
+    let parent_susp = std.bytes.Writer.new()
+    push_px(mut parent_susp, 0o040755, 2, 1)
+    push_dir_record(mut dir, dir_record(ROOT_LBA, root_size, 2, [1], parent_susp.view_of()).view_of())
+
+    let next_lba = first_data_lba
+    for i in 0..files.len {
+        let f = files[i]
+        let susp = std.bytes.Writer.new()
+        push_px(mut susp, f.mode, 1, (i + 2).to_u32())
+        push_nm(mut susp, f.name)
+        let id = iso_id(i + 1)
+        let size = f.data.len().to_u32()
+        let lba = if size == 0 { 0 } else { next_lba }
+        next_lba += sector_count(f.data.len())
+        push_dir_record(mut dir, dir_record(lba, size, 0, id.view_of(), susp.view_of()).view_of())
+    }
+    pad_sector(mut dir)
+    dir.into_vec()
+}
+
+fn write_pvd(mut out: std.bytes.Writer, volume: str, total_sectors: u32, root_size: u32) {
+    let start = out.len()
+    out.push_u8(1)
+    out.push_bytes(std.bytes.of_str("CD001").view_of())
+    out.push_u8(1)
+    out.push_u8(0)
+    push_padded(mut out, "", 32, 32)
+    push_padded(mut out, volume, 32, 32)
+    push_zeros(mut out, 8)
+    push_both32(mut out, total_sectors)
+    push_zeros(mut out, 32)
+    push_both16(mut out, 1)
+    push_both16(mut out, 1)
+    push_both16(mut out, SECTOR.to_u16())
+    push_both32(mut out, 10)
+    out.push_u32_le(LPATH_LBA)
+    out.push_u32_le(0)
+    out.push_u32_be(MPATH_LBA)
+    out.push_u32_be(0)
+    out.push_bytes(dir_record(ROOT_LBA, root_size, 2, [0], []).view_of())
+    push_padded(mut out, "", 128, 32)
+    push_padded(mut out, "", 128, 32)
+    push_padded(mut out, "", 128, 32)
+    push_padded(mut out, "VIAL", 128, 32)
+    push_padded(mut out, "", 111, 32)
+    for ts in ["2026010100000000", "2026010100000000", "0000000000000000", "0000000000000000"] {
+        out.push_bytes(std.bytes.of_str(ts).view_of())
+        out.push_u8(0)
+    }
+    out.push_u8(1)
+    push_zeros(mut out, SECTOR - (out.len() - start))
+}
+
+fn write_terminator(mut out: std.bytes.Writer) {
+    out.push_u8(255)
+    out.push_bytes(std.bytes.of_str("CD001").view_of())
+    out.push_u8(1)
+    push_zeros(mut out, SECTOR - 7)
+}
+
+fn write_path_tables(mut out: std.bytes.Writer) {
+    // Type-L path table (little-endian) at sector 18.
+    out.push_u8(1)
+    out.push_u8(0)
+    out.push_u32_le(ROOT_LBA)
+    out.push_u16_le(1)
+    out.push_u8(0)
+    out.push_u8(0)
+    push_zeros(mut out, SECTOR - 10)
+    // Type-M path table (big-endian) at sector 19.
+    out.push_u8(1)
+    out.push_u8(0)
+    out.push_u32_be(ROOT_LBA)
+    out.push_u16_be(1)
+    out.push_u8(0)
+    out.push_u8(0)
+    push_zeros(mut out, SECTOR - 10)
+}
+
+pub fn build_iso(volume: str, files: [IsoFile]) -> Vec<u8> {
+    // First pass finds root directory size in sectors; second pass writes real file extents.
+    let probe = build_root_dir(files, SECTOR.to_u32(), ROOT_LBA + 1)
+    let root_sectors = sector_count(probe.len())
+    let root_size = (root_sectors.to_u64() * SECTOR).to_u32()
+    let data_lba = ROOT_LBA + root_sectors
+    let root = build_root_dir(files, root_size, data_lba)
+
+    let data_sectors: u32 = 0
+    for f in files { data_sectors += sector_count(f.data.len()) }
+    let total_sectors = data_lba + data_sectors
+
+    let out = std.bytes.Writer.with_capacity(total_sectors.to_u64() * SECTOR)
+    push_zeros(mut out, 16 * SECTOR)
+    write_pvd(mut out, volume, total_sectors, root_size)
+    write_terminator(mut out)
+    write_path_tables(mut out)
+    out.push_bytes(root.view_of())
+    for f in files {
+        if f.data.is_empty() { continue }
+        out.push_bytes(f.data.view_of())
+        pad_sector(mut out)
+    }
+    out.into_vec()
+}
