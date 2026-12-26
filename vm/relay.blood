@@ -2,6 +2,7 @@ namespace vm
 
 pub const RELAY_TOKEN_BASE: u64 = 1_000_000_000_000
 pub const RELAY_TOKEN_SPAN: u64 = 1_000_000_000_000
+const MAX_GEN: u64 = RELAY_TOKEN_SPAN >> 17
 const BUF_CAP: u64 = 65_536
 const DEFAULT_MAX_SLOTS: u64 = 400
 const SLOT_MASK: u64 = 65_535
@@ -43,7 +44,7 @@ pub fn Relay.with_limits(token_base: u64, max_slots: u64) -> Relay {
 
 pub fn Relay.set_max_slots(mut r: Relay, max_slots: u64) { r.max_slots = max_slots }
 
-pub fn Relay.has_capacity(r: Relay) -> bool { r.active < r.max_slots }
+pub fn Relay.has_room(r: Relay, pending: u64) -> bool { r.active + pending < r.max_slots }
 
 pub fn Relay.active_count(r: Relay) -> u64 { r.active }
 
@@ -223,7 +224,7 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
     } else {
         r.free_slots.pop() ?? 0
     }
-    r.next_gen += 1
+    r.next_gen = (r.next_gen + 1) % MAX_GEN
     let gen = r.next_gen
     let tok_a = r.token_base + (gen << 17) + (slot << 1)
     let tok_b = tok_a + 1

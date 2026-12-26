@@ -42,7 +42,7 @@ fn native_unit_text(name: str, self_bin: str, resolved_root: str) -> str {
     if !resolved_root.is_empty() && !resolved_root.contains("\n") {
         text.push("Environment=\"VIAL_NATIVE_HOME=${systemd_escape_env(resolved_root)}\"\n")
     }
-    text.push("KillMode=process\nTimeoutStopSec=75s\nRestart=on-failure\nRestartSec=3\n\n")
+    text.push("KillMode=process\nLimitNOFILE=524288\nTimeoutStopSec=75s\nRestart=on-failure\nRestartSec=3\n\n")
     text.push("[Install]\nWantedBy=default.target\n")
     text
 }

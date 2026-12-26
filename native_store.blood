@@ -51,6 +51,14 @@ fn check_linux_devices() -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+fn check_socket_path(dir: str) -> Option<str> {
+    let sock = std.path.join(dir, "sock/docker.sock")
+    if sock.len() > 107 {
+        return .Some("Profile socket path $sock exceeds the 107-byte Unix socket limit. Use a shorter VIAL_NATIVE_HOME.")
+    }
+    .None
+}
+
 fn abs_path(path: str) -> str needs { std.sys.Fs } {
     if std.path.is_abs(path) { return std.path.normalize(path) }
     let base = (try std.path.resolve(".")).ok() ?? "/"

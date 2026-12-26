@@ -131,7 +131,7 @@ priv fn set_listener_armed(mut poller: std.sys.Poller, raw: i32, tok: u64, want:
 }
 
 fn sync_daemon_listeners(mut st: DaemonState, mut poller: std.sys.Poller, docker_ln: std.os.Fd) needs { std.sys.Poll, std.sys.Stdio } {
-    let want_dock = st.docker_relay.has_capacity() && st.dock_pool.active < st.dock_pool.cap
+    let want_dock = st.docker_relay.has_room(st.dock_pool.active) && st.dock_pool.active < st.dock_pool.cap
     set_listener_armed(mut poller, docker_ln.borrow().raw_fd(), DAEMON_TOK_DOCKER, want_dock, mut st.docker_armed)
     if !want_dock && !st.docker_paused_logged {
         daemon_log("docker relay limit reached; pausing accepts")
@@ -140,7 +140,7 @@ fn sync_daemon_listeners(mut st: DaemonState, mut poller: std.sys.Poller, docker
         st.docker_paused_logged = false
     }
 
-    let want_port = st.port_relay.has_capacity() && st.fwd_pool.active < st.fwd_pool.cap
+    let want_port = st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap
     for i in 0..st.forwards.len() {
         if !st.forwards[i].active { continue }
         set_listener_armed(mut poller, st.forwards[i].raw, DAEMON_TOK_PORT_BASE + i, want_port, mut st.forwards[i].armed)
@@ -176,7 +176,7 @@ fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) needs
         .Ok(fd) => fd,
         .Err(e) => { daemon_log("could not bind 127.0.0.1:$port (${std.sys.IoKind.message(e.kind)})"); return },
     }
-    let want = st.port_relay.has_capacity() && st.fwd_pool.active < st.fwd_pool.cap
+    let want = st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap
     let armed = false
     let ready = try {
         std.sys.Net.set_nonblocking(ln, true)?
@@ -314,7 +314,7 @@ fn start_out_connection(
 }
 
 fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, cid: u32, token: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
-    while st.docker_relay.has_capacity() && st.dock_pool.active < st.dock_pool.cap {
+    while st.docker_relay.has_room(st.dock_pool.active) && st.dock_pool.active < st.dock_pool.cap {
         let client = match try std.sys.Net.accept_nonblocking(ln) {
             .Ok(fd) => fd,
             .Err(_) => break,
@@ -327,7 +327,7 @@ fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: 
     if idx >= st.forwards.len() || !st.forwards[idx].active { return }
     let port = st.forwards[idx].port
     let raw_ln = st.forwards[idx].raw
-    while st.port_relay.has_capacity() && st.fwd_pool.active < st.fwd_pool.cap {
+    while st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap {
         let ln = std.os.from_raw(raw_ln)
         let accepted = try std.sys.Net.accept_nonblocking(ln)
         let _ = std.os.into_raw(move ln)
@@ -548,6 +548,15 @@ fn sweep_daemon_pending(mut st: DaemonState, mut poller: std.sys.Poller, now: u6
     sweep_out_pool(mut poller, mut st.fwd_pool, now)
 }
 
+fn qemu_exit_err(st: std.sys.Exit) -> str {
+    match st {
+        .Code { code: 0 } => "",
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        _ => "unknown status",
+    }
+}
+
 fn daemon_loop(
     cid: u32,
     token: str,
@@ -557,13 +566,17 @@ fn daemon_loop(
     docker_ln: std.os.Fd,
     ports_ch: std.sync.Channel<Vec<u16>>,
     mut child: std.sys.IoChild,
+    mut qemu_err: str,
 ) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
     let st = DaemonState {}
     sync_daemon_budgets(mut st)
     defer close_daemon_state(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []
     loop {
-        if (try child.try_wait()).ok() is .Some(.Some(_)) { return .None }
+        if (try child.try_wait()).ok() is .Some(.Some(exit_st)) {
+            qemu_err = qemu_exit_err(exit_st)
+            return .None
+        }
         while std.sync.Channel.try_recv(ports_ch) is .Ok(wanted) {
             reconcile_forwards(mut st, mut poller, wanted.view_of())
         }
@@ -716,10 +729,11 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         let active_tok = cfg.token.clone()
         let cid_copy = cfg.cid
 
+        let qemu_err = ""
         let stop_client: Option<std.os.Fd> = scope {
             let poller_task = fork { guest_poller_worker(cid_copy, active_tok, stop_ch, ports_ch) }
-            let res: Option<std.os.Fd> = match try daemon_loop(cid_copy, active_tok, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut child) {
-                .Ok(client) => client,
+            let res: Option<std.os.Fd> = match try daemon_loop(cid_copy, active_tok, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut child, mut qemu_err) {
+                .Ok(r) => r,
                 .Err(_) => .None,
             }
             std.sync.Channel.close(stop_ch)
@@ -733,6 +747,10 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
                 std.sys.close_quiet(move client)
             },
             .None => (),
+        }
+        if !qemu_err.is_empty() {
+            daemon_log("QEMU exited unexpectedly ($qemu_err)")
+            return 1
         }
         0
     } catch {

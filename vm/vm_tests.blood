@@ -106,6 +106,32 @@ test "relay preserves half-close in both directions" {
     }
 }
 
+test "relay wraps generation counter cleanly within token span" {
+    provide { std.sys.Host } {
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let relay = Relay.with_limits(2_000_000_000_000, 4)
+        relay.next_gen = MAX_GEN - 2
+        defer relay.close_all(mut poller)
+        assert relay.has_room(3) && !relay.has_room(4)
+
+        for _ in 0..4 {
+            let (c_ext, c_rel) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+            defer std.sys.close_quiet(move c_ext)
+            let (s_rel, s_ext) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+            defer std.sys.close_quiet(move s_ext)
+            try { relay.add(mut poller, move c_rel, move s_rel)? } catch { std.sys.IoError { .. } => { assert false; return } }
+            let _ = try std.sys.Net.send(c_ext, std.bytes.of_str("wrap").view_of())
+            let _ = try std.sys.Net.shutdown_write(c_ext)
+            pump_relay(mut relay, mut poller, 8)
+            assert read_all_blocking(s_ext) == std.bytes.of_str("wrap")
+            let _ = try std.sys.Net.shutdown_write(s_ext)
+            pump_relay(mut relay, mut poller, 8)
+            assert relay.active_count() == 0
+        }
+    }
+}
+
 test "relay moves multi-buffer payload under backpressure across concurrent pairs" {
     provide { std.sys.Host } {
         let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }

@@ -141,7 +141,8 @@ fn describe(p: Profile) -> str {
 fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.tasks.Tasks, VsockConnectSys } {
     if json {
         let out: Vec<Profile> = if use_native() {
-            [native_inspected(p) for p in rows]
+            let root = native_root()
+            std.tasks.par_map(rows, |p| native_inspected_in(root.clone(), p))
         } else {
             std.tasks.par_map(rows, inspected)
         }
@@ -163,8 +164,12 @@ fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sy
     }
     if !args.is_empty() { return reconfigure(p, args) }
     if p.state == "Running" {
-        if native && !is_daemon_locked(native_dir(p.name)) { return start(p.name) }
-        if !native { prepare(p.name) }
+        if native {
+            let r = native_boot(p.name)
+            if r.code != 0 { return finish(r) }
+        } else {
+            prepare(p.name)
+        }
         say("${p.name} is running")
         return 0
     }

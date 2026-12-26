@@ -136,8 +136,11 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     let unit = native_unit_text("web", "/opt/my$$bin%/vial", "/var/vial%home")
     assert unit.contains("ExecStart=\"/opt/my$$$$bin%%/vial\" _daemon web")
     assert unit.contains("KillMode=process")
+    assert unit.contains("LimitNOFILE=524288")
     assert unit.contains("CollectMode=inactive-or-failed")
     assert unit.contains("Environment=\"VIAL_NATIVE_HOME=/var/vial%%home\"")
+    assert check_socket_path("/tmp/vial/web") is .None
+    assert check_socket_path("/a/very/long/directory/path/that/definitely/exceeds/the/linux/sun_path/maximum/length/for/unix/sockets/web") is .Some(_)
     assert native_agent_service().contains("LimitNOFILE=1048576")
     assert native_mounts_service().contains("Before=docker.service")
 }

@@ -119,7 +119,9 @@ fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs,
 }
 
 fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random } {
+    if check_linux_devices() is .Some(msg) { return Reply { code: 1, err: msg } }
     let dir = native_dir(name)
+    if check_socket_path(dir) is .Some(msg) { return Reply { code: 1, err: msg } }
     if std.sys.Fs.exists(std.path.join(dir, "config.json")) ?? false {
         return Reply { code: 1, err: "Another vial start already created $name." }
     }
@@ -194,6 +196,7 @@ fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env
             "systemd-run", "--user", "--quiet",
             "--unit=$unit", "--collect",
             "--property=KillMode=process",
+            "--property=LimitNOFILE=524288",
             "--property=TimeoutStopSec=75s",
             "--setenv=VIAL_ENGINE=native",
             "--setenv=VIAL_NATIVE_HOME=$root",
@@ -247,16 +250,24 @@ fn recover_orphan_qemu(dir: str, hard: bool) needs { std.sys.Unix, std.sys.Net, 
 
 fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     if check_linux_devices() is .Some(msg) { return Reply { code: 1, err: msg } }
-    let dir = native_dir(name)
+    let root = native_root()
+    let dir = std.path.join(root, name)
+    if check_socket_path(dir) is .Some(msg) { return Reply { code: 1, err: msg } }
     let .Some(_) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
-    if is_daemon_locked(dir) { return Reply { code: 0 } }
-    if live_proc_pid(dir, "qemu.meta").is_some() { recover_orphan_qemu(dir, false) }
-    let (launched, log_hint) = launch_native_daemon(name, dir)
-    if launched.code != 0 { return launched }
+    let log_hint = std.path.join(dir, "daemon.log")
+    if !is_daemon_locked(dir) {
+        if live_proc_pid(dir, "qemu.meta").is_some() { recover_orphan_qemu(dir, false) }
+        let (launched, hint) = launch_native_daemon(name, dir)
+        if launched.code != 0 { return launched }
+        log_hint = hint
+    } else if std.os.target() is .Linux {
+        let unit = if native_starts_at_login(name) { native_unit_name(name, root) } else { transient_unit_name(name, root) }
+        log_hint = "journalctl --user -u $unit"
+    }
     let qlog = std.path.join(dir, "qemu.log")
     let sock = "unix://$dir/sock/docker.sock"
     for attempt in 0..180 {
-        std.sys.Clock.sleep(std.time.millis(500))
+        if attempt > 0 { std.sys.Clock.sleep(std.time.millis(500)) }
         if attempt >= 4 && !is_native_running(dir) {
             return Reply { code: 1, err: "Native VM $name exited during boot. Check $qlog, $dir/serial.log, and $log_hint." }
         }
@@ -372,10 +383,10 @@ fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs,
     Reply { code: 0 }
 }
 
-fn native_inspected(row: Profile) -> Profile needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
     let p = row.clone()
     if p.state != "Running" { return p }
-    let dir = native_dir(p.name)
+    let dir = std.path.join(root, p.name)
     let status: Option<vm.AgentStatus> = match read_native_config(dir) {
         .Some(cfg) => match native_control_query(cfg.cid, cfg.token, "status", 2_000_000_000) {
             .Some(text) => (try std.json.decode<vm.AgentStatus>(text)).ok(),
@@ -406,6 +417,10 @@ fn native_inspected(row: Profile) -> Profile needs { std.sys.Env, std.sys.Fs, st
         p.warning.push("Docker unavailable. Check the CLI and guest socket.")
     }
     p
+}
+
+fn native_inspected(row: Profile) -> Profile needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+    native_inspected_in(native_root(), row)
 }
 
 fn native_history(name: str, minutes: str, format: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {

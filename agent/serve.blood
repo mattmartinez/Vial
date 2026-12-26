@@ -198,7 +198,7 @@ fn sync_serve_listeners(
     tcp_ln: std.os.Fd,
     exec_ln: std.os.Fd,
 ) needs { std.sys.Poll, std.sys.Stdio } {
-    let want_dock = st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_capacity()
+    let want_dock = st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_room(st.docker_pool.active)
     set_serve_armed(mut poller, docker_ln, TOK_DOCKER, want_dock, mut st.docker_armed)
     if !want_dock && !st.docker_paused_logged {
         log("docker relay limit reached; pausing accepts")
@@ -210,7 +210,7 @@ fn sync_serve_listeners(
     let want_ctrl = st.ctrl_pool.active < st.ctrl_pool.cap
     set_serve_armed(mut poller, control_ln, TOK_CONTROL, want_ctrl, mut st.ctrl_armed)
 
-    let want_tcp = st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_capacity()
+    let want_tcp = st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_room(st.tcp_pool.active + st.dialing_active)
     set_serve_armed(mut poller, tcp_ln, TOK_TCP, want_tcp, mut st.tcp_armed)
     if !want_tcp && !st.port_paused_logged {
         log("port forward limit reached; pausing accepts")
@@ -565,13 +565,17 @@ fn dispatch_serve_event(
     if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
     if tok == TOK_DOCKER {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
-        if st.docker_relay.has_capacity() { accept_into_pool(mut poller, mut st.docker_pool, docker_ln, now) }
+        while st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_room(st.docker_pool.active) {
+            let .Some(client) = accept_allowed(docker_ln) else { break }
+            add_pool_client(mut poller, mut st.docker_pool, move client, now)
+        }
     } else if tok == TOK_CONTROL {
         accept_into_pool(mut poller, mut st.ctrl_pool, control_ln, now)
     } else if tok == TOK_TCP {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
-        if st.port_relay.has_capacity() && st.dialing_active < MAX_DIALING {
-            accept_into_pool(mut poller, mut st.tcp_pool, tcp_ln, now)
+        while st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_room(st.tcp_pool.active + st.dialing_active) {
+            let .Some(client) = accept_allowed(tcp_ln) else { break }
+            add_pool_client(mut poller, mut st.tcp_pool, move client, now)
         }
     } else if tok == TOK_EXEC {
         accept_into_pool(mut poller, mut st.exec_pool, exec_ln, now)

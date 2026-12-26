@@ -6,7 +6,10 @@ arch=('x86_64')
 url='https://github.com/mattmartinez/Vial'
 license=('MIT' 'OFL-1.1')
 depends=('glibc' 'qemu-base' 'curl' 'docker')
-optdepends=('docker-compose: docker compose support')
+optdepends=(
+  'docker-compose: docker compose support'
+  'lima: run older Lima profiles with VIAL_ENGINE=lima'
+)
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/vial-v$pkgver-linux-x86_64.tar.gz")
 sha256sums=('@SHA256@')
