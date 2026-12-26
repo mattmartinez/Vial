@@ -44,31 +44,33 @@ Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
 
 To build only the command line, run `blood pkg fetch` and `blood build vial.main --release -o ./vial`. On Linux, also run `blood build agent.main --release -o ./vial-agent`.
 
-## Install release v0.1.0
+## Install release v0.2.0
 
-The latest published release is [v0.1.0](https://github.com/mattmartinez/Vial/releases/tag/v0.1.0). That release predates the native Linux engine, multiple mounts, login autostart, and Kubernetes. On Linux, `v0.1.0` still requires Lima 2.2 or newer and OpenSSH. Build from source above to use the current features on `main`.
+On Omarchy or Arch Linux, build the package from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0).
 
-On Omarchy or Arch Linux, install `lima-bin` from the Arch User Repository, then build the `v0.1.0` package.
-
-	yay -S --needed base-devel lima-bin
+	sudo pacman -S --needed base-devel
 	mkdir vial-pkg && cd vial-pkg
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.1.0/PKGBUILD
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/PKGBUILD
 	makepkg -si
 	vial doctor
 
-`makepkg` verifies the archive hash before installing. The package puts `vial` on your path, so drop `./` from the commands below.
+`makepkg` installs QEMU and the Docker command line interface, and it verifies the archive hash before installing. The package puts `vial` on your path, so drop `./` from the commands below.
 
 On macOS, install Lima and Docker, then download the archive with `curl`. Replace `arm64` with `x86_64` on an Intel Mac.
 
 	brew install lima docker
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.1.0/vial-v0.1.0-macos-arm64.tar.gz
-	tar -xzf vial-v0.1.0-macos-arm64.tar.gz
-	cd vial-v0.1.0-macos-arm64
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/vial-v0.2.0-macos-arm64.tar.gz
+	tar -xzf vial-v0.2.0-macos-arm64.tar.gz
+	cd vial-v0.2.0-macos-arm64
 	./vial doctor
 
 Apple has not notarized Vial, so macOS blocks archives downloaded with a browser.
 
-On other Linux distributions, install Lima 2.2 or newer, QEMU, the Docker command line interface, and OpenSSH. Extract `vial-v0.1.0-linux-x86_64.tar.gz` from the [v0.1.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.1.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
+On other Linux distributions, install QEMU, `curl`, and the Docker command line interface. Extract `vial-v0.2.0-linux-x86_64.tar.gz` from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
+
+Version 0.1.0 ran Linux machines through Lima. Version 0.2.0 does not list them. To reach an older machine, set `VIAL_ENGINE=lima`.
+
+	VIAL_ENGINE=lima vial list
 
 ## Start a machine
 
@@ -84,7 +86,7 @@ The first start builds a base disk on your computer from an official Ubuntu imag
 
 Each profile has its own disk and Docker socket. A new profile gets 4 processor cores, 8 GiB of memory, and a 60 GiB disk. Pass resource flags to `vial start` to configure a new profile or resize a stopped one. Disks only grow.
 
-Vial reserves 128 MiB of each disk for the system so a machine still boots after a container fills the rest. Each new container keeps at most 30 MiB of logs by default. To change that limit, edit `/etc/docker/daemon.json` inside the machine and restart it. Vial never overwrites that file.
+Vial reserves a little over 1% of each disk for the system so a machine still boots after a container fills the rest. Each new container keeps at most 30 MiB of logs by default. To change that limit, edit `/etc/docker/daemon.json` inside the machine and restart it. Vial never overwrites that file.
 
 	./vial start build --cpu 2 --memory 4 --disk 30
 	./vial docker --profile build ps
@@ -103,6 +105,10 @@ Vial shares no host directories by default. Pass `--mount` to share a writable d
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
 	./vial stop dev
 	./vial start dev --mount "$PWD" --mount /path/to/data
+
+On Linux, files in a shared directory always belong to your user, so a container cannot change their owner. A database image that starts as root fails there. Keep its data in a Docker volume, or run it as your user.
+
+	./vial docker --profile dev run -d --user "$(id -u):$(id -g)" -v "$PWD/data:/var/lib/postgresql/data" -e POSTGRES_PASSWORD=example postgres:17-alpine
 
 Run `./vial --help` for all commands. On Linux, Vial stores native profiles in `~/.local/share/vial/vms` or `$VIAL_NATIVE_HOME` and keeps the base disk at `_base/vialbase-1.img`. Set `VIAL_ENGINE=lima` on Linux to access older Lima instances. On macOS, Vial manages Lima instances named `vial-<profile>` and keeps the base disk in `vialbase-1`.
 
