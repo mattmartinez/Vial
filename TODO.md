@@ -61,4 +61,4 @@ The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurfac
 
 ## Next
 
-- [ ] Run machines without Lima on Apple silicon and Intel macOS. Linux now runs the native Blood engine by default, and `engine.blood` holds the remaining macOS Lima calls.
+- [ ] Run machines without Lima on Apple silicon and Intel macOS. Linux now runs the native Blood engine by default, and `src/lima/engine.blood` holds the remaining macOS Lima calls.
