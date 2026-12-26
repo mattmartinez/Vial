@@ -45,17 +45,26 @@ fn finish(r: Reply) -> u8 needs { std.sys.Stdio } {
     r.code
 }
 
-fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env } {
+fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs } {
     let code: u8 = 0
+    let native = use_native()
     let os = run(["uname", "-s"], false).out
-    let tools = if use_native() { native_engine_tools(host_arch()) } else { engine_tools(os, run(["uname", "-m"], false).out) }
-    let extras: Vec<str> = if use_native() { ["docker"] } else { ["docker", "ssh"] }
+    let arch = host_arch()
+    let tools = if native { native_engine_tools(arch) } else { engine_tools(os, run(["uname", "-m"], false).out) }
+    let extras: Vec<str> = if native { ["docker"] } else { ["docker", "ssh"] }
     for tool in extras { tools.push(tool.clone()) }
     for tool in tools {
         let r = run([tool.clone(), if tool == "ssh" { "-V" } else { "--version" }], false)
         let text = if r.out.is_empty() { r.err.clone() } else { r.out.clone() }
         if r.code != 0 { code = error("Missing $tool on PATH") }
         else { say(text.lines()[0]) }
+    }
+    if native && std.os.target() is .Linux {
+        if check_linux_devices() is .Some(msg) { code = error(msg) }
+        else { say("/dev/kvm and /dev/vhost-vsock ok") }
+        if arch == "aarch64" && find_aarch64_firmware() is .None {
+            code = error("Missing ARM64 UEFI firmware (QEMU_EFI.fd or AAVMF_CODE.fd).")
+        }
     }
     if run(["docker", "compose", "version"], false).code != 0 {
         say("Docker Compose is missing, so docker compose will not work.")

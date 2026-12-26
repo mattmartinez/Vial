@@ -603,6 +603,43 @@ fn cleanup_daemon_sockets(dir: str) needs { std.sys.Fs } {
     remove_file_quiet(std.path.join(dir, "daemon.meta"))
 }
 
+fn cid_in_use_log(qemu_log: str) -> bool needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(qemu_log) ?? ""
+    text.contains("Address already in use") || text.contains("failed to set guest cid")
+}
+
+fn spawn_qemu_with_cid(
+    dir: str,
+    mut cfg: NativeConfig,
+    fw: Option<str>,
+    qemu_log: str,
+    move cid_lock: std.os.Fd,
+) -> (std.sys.IoChild, std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let cur_lock = cid_lock
+    errdefer std.sys.close_quiet(move cur_lock)
+    for attempt in 0..8 {
+        let qcmd = std.sys.argv_command(qemu_argv(dir, cfg, true, false, fw))
+        let child = std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .File { path: qemu_log.clone(), append: false },
+            stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+        })?
+        let early = (try child.wait_within(250_000_000)).ok() ?? .None
+        if early is .None || attempt == 7 || !cid_in_use_log(qemu_log) {
+            return (child, cur_lock)
+        }
+        let _ = (try child.wait()).is_ok()
+        let .Some((next_lock, next_cid)) = acquire_host_cid(cfg.cid + 1) else {
+            fail std.sys.io_of(std.os.EADDRINUSE, "vsock")
+        }
+        std.sys.close_quiet(move cur_lock)
+        cur_lock = next_lock
+        cfg.cid = next_cid
+        let _ = write_native_config(dir, cfg)
+        daemon_log("vsock CID busy on host; retrying with CID ${cfg.cid}")
+    }
+    fail std.sys.io_of(std.os.EADDRINUSE, "vsock")
+}
+
 fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     let dir = native_dir(name)
     let .Some(cfg) = read_native_config(dir) else {
@@ -633,16 +670,6 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         recover_orphan_qemu(dir, false)
     }
 
-    let .Some((cid_lock, active_cid)) = acquire_host_cid(cfg.cid) else {
-        daemon_log("no free vsock CID available")
-        return 1
-    }
-    defer std.sys.close_quiet(move cid_lock)
-    if active_cid != cfg.cid {
-        cfg.cid = active_cid
-        let _ = write_native_config(dir, cfg)
-    }
-
     try {
         cleanup_daemon_sockets(dir)
         defer cleanup_daemon_sockets(dir)
@@ -666,15 +693,20 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         std.sys.Net.set_nonblocking(docker_ln, true)?
         std.sys.Poll.register_fd(mut poller, docker_ln.borrow(), std.sys.Token { raw: DAEMON_TOK_DOCKER }, std.sys.Interest.of(.Readable))?
 
+        let .Some((init_cid_lock, active_cid)) = acquire_host_cid(cfg.cid) else {
+            daemon_log("no free vsock CID available")
+            return 1
+        }
+        if active_cid != cfg.cid {
+            cfg.cid = active_cid
+            let _ = write_native_config(dir, cfg)
+        }
         let agent_bytes = read_local_agent() ?? []
         let _ = write_profile_seed(dir, name, cfg, move agent_bytes)
 
-        let qcmd = std.sys.argv_command(qemu_argv(dir, cfg, true, false, fw))
         let qemu_log = std.path.join(dir, "qemu.log")
-        let child = std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .File { path: qemu_log, append: false },
-            stderr: .MergeStdout, own_group: true, reset_sigpipe: true
-        })?
+        let (child, cid_lock) = spawn_qemu_with_cid(dir, mut cfg, fw, qemu_log, move init_cid_lock)?
+        defer std.sys.close_quiet(move cid_lock)
         write_proc_meta(dir, "qemu.meta", child.pid())
 
         let stop_ch: std.sync.Channel<u8> = std.sync.Channel.new(1)

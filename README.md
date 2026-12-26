@@ -6,7 +6,7 @@
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
-Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line, the runtime, and the panel are written in [Blood](https://github.com/anomalyco/blood). [Lima](https://github.com/lima-vm/lima) boots the guests and provisions Docker.
+Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. The command line, the runtime, the guest agent, and the panel are written in [Blood](https://github.com/anomalyco/blood). Linux runs Vial's native virtual machine engine directly on QEMU, KVM, and `AF_VSOCK` with no Lima or OpenSSH required. macOS currently boots guests through [Lima](https://github.com/lima-vm/lima).
 
 ## Serum
 
@@ -31,14 +31,14 @@ The panel writes its log to `~/.local/state/vial/panel.log` on Linux and to `~/L
 
 ## Requirements
 
-- **Linux** needs an x86_64 processor with AVX2, access to KVM, and glibc 2.36 or newer. Debian 12 is new enough, and Ubuntu 22.04 is not.
+- **Linux** needs an x86_64 processor with AVX2, access to `/dev/kvm` and `/dev/vhost-vsock`, QEMU, `curl`, the Docker command line interface, and glibc 2.36 or newer. Debian 12 is new enough, and Ubuntu 22.04 is not.
 - **macOS** needs version 15 or newer on Apple silicon, and version 15.5 or newer on an Intel Mac.
 
 ## Install on Omarchy or Arch Linux
 
-Arch has no Lima package of its own. This example gets it from the Arch User Repository with `yay`, which Omarchy includes. Any other helper works too.
+Install QEMU, `curl`, and the Docker command line interface from the official repositories, then build and install the Vial package.
 
-	yay -S --needed base-devel lima-bin
+	sudo pacman -S --needed base-devel qemu-base curl docker
 	mkdir vial-pkg && cd vial-pkg
 	curl -LO https://github.com/mattmartinez/Vial/releases/latest/download/PKGBUILD
 	makepkg -si
@@ -60,16 +60,16 @@ Download the archive with `curl`. Apple has not notarized Vial, so macOS blocks 
 
 ## Install on other Linux distributions
 
-Install Lima 2.2 or newer, QEMU, the Docker CLI, and OpenSSH. Download the archive from the [latest release](https://github.com/mattmartinez/Vial/releases/latest), extract it, and run `./vial doctor`.
+Install QEMU, `curl`, and the Docker command line interface, and make sure your user can access `/dev/kvm` and `/dev/vhost-vsock`. Download the archive from the [latest release](https://github.com/mattmartinez/Vial/releases/latest), extract it, and run `./vial doctor`.
 
 Keep the files of an archive together. You can link `vial` into a folder on your path.
 
 ## Build
 
-Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, Lima 2.2 or newer, the Docker CLI, and OpenSSH. The host needs no running Docker daemon.
+Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, and the Docker command line interface. The host needs no running Docker daemon.
 
-- **macOS on Apple silicon** requires Xcode Command Line Tools for the C toolchain. Install Lima and the Docker CLI with `brew install lima docker`.
-- **Linux** requires QEMU and access to KVM.
+- **Linux** requires QEMU, `curl`, and access to `/dev/kvm` and `/dev/vhost-vsock`.
+- **macOS on Apple silicon** requires Xcode Command Line Tools, Lima 2.2 or newer, and OpenSSH. Install Lima and the Docker command line interface with `brew install lima docker`.
 
 Build both the command line and the panel. The panel needs no toolkit or browser engine.
 
@@ -116,14 +116,14 @@ Repeat `--mount` to share more than one directory. To change the list, stop the 
 	./vial stop dev
 	./vial start dev --mount "$PWD" --mount /path/to/data
 
-Run `./vial --help` for all commands. Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`. Use `limactl list` to see the underlying machines.
+Run `./vial --help` for all commands. On Linux, Vial stores native profiles in `~/.local/share/vial/vms` (or `$VIAL_NATIVE_HOME`) and keeps its base disk in `_base/vialbase-1.img`. Set `VIAL_ENGINE=lima` on Linux if you want to reach older Lima instances. On macOS, Vial discovers Lima instances named `vial-<profile>` and keeps its base disk in `vialbase-1`.
 
 ## Start a machine at login
 
 	./vial autostart build
 	./vial autostart build --off
 
-The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before turning autostart off. Lima registers the machine as a systemd user service on Linux and as a launch agent on macOS.
+The machine starts each time you log in, and `vial status` says so. When you log out, it shuts down. Your system limits the time for that. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before turning autostart off. Vial registers a systemd user service on Linux, and Lima registers a launch agent on macOS.
 
 ## Run Kubernetes
 
@@ -137,13 +137,15 @@ Kubernetes uses the machine's Docker, so your pods can run an image right after 
 
 Vial does not change `~/.kube/config`. For other tools such as Helm, use the kubeconfig file that `vial status dev` shows.
 
-	export KUBECONFIG="$HOME/.lima/vial-dev/kubeconfig.yaml"
+	export KUBECONFIG="$HOME/.local/share/vial/vms/dev/kubeconfig.yaml"
+
+On macOS, `vial status dev` points to `$HOME/.lima/vial-dev/kubeconfig.yaml`.
 
 `--off` stops Kubernetes and frees its memory. The next `vial kubernetes dev` brings back everything that ran in it.
 
 ## See what a machine recorded
 
-Each machine keeps a recording of itself, like the black box in an aircraft. Every second, a small recorder called `vial-agent` saves CPU, memory, disk, and per-container use to the machine's own disk. The recording survives a crash. Start the machine again and read it back.
+Each machine keeps a recording of itself, like the black box in an aircraft. Every second, `vial-agent` saves CPU, memory, disk, and per-container use to the machine's own disk. The recording survives a crash. Start the machine again and read it back.
 
 	./vial history build
 	./vial history build --minutes 60
@@ -151,7 +153,7 @@ Each machine keeps a recording of itself, like the black box in an aircraft. Eve
 
 `vial history` shows the last 10 minutes of readings unless you pass `--minutes`. It marks crashes, clean shutdowns, gaps, clock jumps, and the moment Linux kills a process because memory ran out. Times are in your local time zone.
 
-`vial start` installs the recorder in the machine. The recorder has no network access and never talks to Docker. It keeps container names and numbers, but no commands, environment variables, or logs. The recorder sets its disk space aside in advance, so a full disk does not stop it. A recording uses at most 64 MiB, and `vial delete` removes it. macOS cannot link a program for Linux, so a Mac sends the compiled parts and the machine links them. That takes under a second at each start.
+On Linux, `vial-agent` runs inside each guest over an authenticated `AF_VSOCK` channel and handles metrics, history, Docker socket forwarding, TCP port forwarding, and guest shells. It keeps container names and numbers, but no commands, environment variables, or logs. The recorder sets its disk space aside in advance, so a full disk does not stop it. A recording uses at most 64 MiB, and `vial delete` removes it. On macOS, Vial sends the compiled object archive and the guest links it in under a second at each start.
 
 ## Use plain docker commands
 
@@ -166,7 +168,7 @@ Vial leaves your active Docker context alone until you run `vial use`. After tha
 
 ## Development
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks. The CLI integration tests use temporary stand-ins for Lima and Docker. The tests for the Linux panel run against a stand-in for the desktop and need no display.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the pre-push hook and Bandage checks. The command line integration tests cover both the default native Linux engine (without `limactl` or `ssh`) and the Lima backend used on macOS. The tests for the Linux panel run against a stand-in for the desktop and need no display.
 
 	tools/check.sh
 	tools/build.sh

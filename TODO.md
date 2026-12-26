@@ -21,6 +21,6 @@ Vial makes these calls itself:
 
 The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurface, QuartzCore, and the Objective-C runtime, and it copies its picture with `memcpy`. These calls stay, because macOS shows windows only through its own frameworks.
 
-## Someday
+## Next
 
-- [ ] Run machines without Lima. `engine.blood` already holds every call to it.
+- [ ] Run machines without Lima on Apple silicon and Intel macOS. Linux now runs the native Blood engine by default, and `engine.blood` holds the remaining macOS Lima calls.

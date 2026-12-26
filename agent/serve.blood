@@ -597,6 +597,7 @@ fn serve_loop(
     permits: std.sync.Channel<u8>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, DiskSys, VsockListenSys } fails { std.sys.IoError } {
     let st = ServeState { token: token.clone(), before: count(Counters {}) }
+    st.last = .Some(compare(st.before, st.before))
     sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []

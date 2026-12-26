@@ -4,7 +4,7 @@ cd "$(dirname "$0")/.."
 export stub
 stub=$(mktemp -d)
 trap 'rm -rf -- "$stub"' EXIT
-export PATH="$stub:$PATH" XDG_CACHE_HOME="$stub/cache" XDG_CONFIG_HOME="$stub/config"
+export PATH="$stub:$PATH" XDG_CACHE_HOME="$stub/cache" XDG_CONFIG_HOME="$stub/config" VIAL_ENGINE=lima
 export unit="$XDG_CONFIG_HOME/systemd/user/lima-vm@vial-web.service"
 
 cat > "$stub/limactl" <<'LIMA'
@@ -355,4 +355,72 @@ printf '#!/bin/sh\necho "$*" > "$stub/opened"\n' > "$stub/open"
 chmod +x "$stub/uname" "$stub/open"
 ./vial ui
 test "$(cat "$stub/opened")" = "--stderr $HOME/Library/Logs/vial-panel.log $PWD/panel/Vial.app"
+
+if [ "$(uname -s)" = Linux ]; then
+	nstub=$(mktemp -d)
+	trap 'rm -rf -- "$stub" "$nstub"' EXIT
+	mkdir -p "$nstub/bin" "$nstub/vms" "$nstub/cfg"
+	arch=$(/usr/bin/uname -m)
+	printf '#!/bin/sh\necho "qemu-img version 9.0.0"\n' > "$nstub/bin/qemu-img"
+	printf '#!/bin/sh\necho "QEMU emulator version 9.0.0"\n' > "$nstub/bin/qemu-system-$arch"
+	printf '#!/bin/sh\necho "curl 8.10.0"\n' > "$nstub/bin/curl"
+	printf '#!/bin/sh\n/usr/bin/uname "$@"\n' > "$nstub/bin/uname"
+	cat > "$nstub/bin/docker" <<'NDOCK'
+#!/bin/sh
+set -eu
+if [ "$1" = --version ]; then echo "Docker version 29.0.0"; exit; fi
+if [ "$1" = compose ]; then echo "Docker Compose version v2.30.0"; exit; fi
+if [ "$1" = context ]; then
+	case "$2" in
+		show) echo "${DOCKER_CONTEXT:-$(cat "$nstub/ctx")}" ;;
+		inspect) cat "$nstub/ctx-$3" ;;
+		create) echo "${5#host=}" > "$nstub/ctx-$3" ;;
+		update) echo "${5#host=}" > "$nstub/ctx-$3" ;;
+		use) echo "$3" > "$nstub/ctx" ;;
+		rm)
+			rm -f "$nstub/ctx-$4"
+			if [ "$(cat "$nstub/ctx")" = "$4" ]; then echo default > "$nstub/ctx"; fi ;;
+		*) exit 1 ;;
+	esac
+	exit
+fi
+exit 0
+NDOCK
+	printf '#!/bin/sh\nexit 0\n' > "$nstub/bin/systemctl"
+	chmod +x "$nstub/bin/qemu-img" "$nstub/bin/qemu-system-$arch" "$nstub/bin/curl" "$nstub/bin/uname" "$nstub/bin/docker" "$nstub/bin/systemctl"
+	echo default > "$nstub/ctx"
+	export nstub
+	nrun() {
+		env -u VIAL_ENGINE PATH="$nstub/bin" XDG_CONFIG_HOME="$nstub/cfg" VIAL_NATIVE_HOME="$nstub/vms" ./vial "$@"
+	}
+	test "$(nrun list --json)" = '[]'
+	test "$(nrun _panel snapshot)" = '[]'
+	{ nrun doctor || true; } 2>&1 | grep "QEMU emulator version 9.0.0" >/dev/null
+	if { nrun doctor || true; } 2>&1 | grep -i "limactl"; then exit 1; fi
+	mkdir -p "$nstub/vms/web/sock"
+	printf '{"name":"web","cid":10,"arch":"%s","cpu":2,"memory":3,"disk":20,"mounts":["/work/a b","/data"]}\n' "$arch" > "$nstub/vms/web/config.json"
+	: > "$nstub/vms/web/disk.img"
+	nrun list --json | jq -e 'length == 1 and .[0].name == "web" and .[0].state == "Stopped" and .[0].cores == 2 and .[0].memory == 3072 and .[0].disk == 20480' >/dev/null
+	nrun _panel snapshot | jq -e 'length == 1 and .[0].name == "web" and .[0].state == "Stopped"' >/dev/null
+	test "$(nrun socket web)" = "unix://$nstub/vms/web/sock/docker.sock"
+	nrun status web | grep -A 1 'mounts  */work/a b' | grep '^  */data' >/dev/null
+	nrun use web >/dev/null
+	test "$(cat "$nstub/ctx")" = vial-web
+	test "$(cat "$nstub/ctx-vial-web")" = "unix://$nstub/vms/web/sock/docker.sock"
+	nrun autostart web >/dev/null
+	nunit=$(ls "$nstub/cfg/systemd/user/"vial-native-web-*.service)
+	grep 'Environment="VIAL_ENGINE=native"' "$nunit" >/dev/null
+	grep "Environment=\"VIAL_NATIVE_HOME=$nstub/vms\"" "$nunit" >/dev/null
+	grep 'KillMode=process' "$nunit" >/dev/null
+	grep 'TimeoutStopSec=75s' "$nunit" >/dev/null
+	nrun status web | grep 'starts  *at login' >/dev/null
+	nrun autostart web --off >/dev/null
+	test ! -e "$nunit"
+	if nrun start web --disk 10 2>/dev/null; then exit 1; fi
+	if nrun delete web 2>/dev/null; then exit 1; fi
+	nrun delete web --force
+	test ! -d "$nstub/vms/web"
+	test "$(cat "$nstub/ctx")" = default
+	test "$(nrun list --json)" = '[]'
+fi
 echo "ok: CLI and panel commands"

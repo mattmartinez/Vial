@@ -141,3 +141,19 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert native_agent_service().contains("LimitNOFILE=1048576")
     assert native_mounts_service().contains("Before=docker.service")
 }
+
+test "native engine is default on Linux and respects VIAL_ENGINE" {
+    provide { std.sys.Env.Test } {
+        if std.os.target() is .Linux {
+            assert use_native()
+            std.sys.Env.Test.set("VIAL_ENGINE", "lima")
+            assert !use_native()
+            std.sys.Env.Test.set("VIAL_ENGINE", "native")
+            assert use_native()
+        } else {
+            assert !use_native()
+            std.sys.Env.Test.set("VIAL_ENGINE", "native")
+            assert use_native()
+        }
+    }
+}

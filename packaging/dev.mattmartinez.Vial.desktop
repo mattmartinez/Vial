@@ -7,5 +7,5 @@ Exec=vial ui
 Icon=vial-symbolic
 Terminal=false
 Categories=Development;
-Keywords=Docker;Containers;Lima;Virtual;Machine;
+Keywords=Docker;Containers;QEMU;KVM;Virtual;Machine;
 StartupWMClass=dev.mattmartinez.Vial

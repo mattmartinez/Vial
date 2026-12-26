@@ -246,6 +246,7 @@ fn recover_orphan_qemu(dir: str, hard: bool) needs { std.sys.Unix, std.sys.Net, 
 }
 
 fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
+    if check_linux_devices() is .Some(msg) { return Reply { code: 1, err: msg } }
     let dir = native_dir(name)
     let .Some(_) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
     if is_daemon_locked(dir) { return Reply { code: 0 } }

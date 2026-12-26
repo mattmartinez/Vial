@@ -27,7 +27,28 @@ struct ProcMeta {
 }
 
 fn use_native() -> bool needs { std.sys.Env } {
-    (std.sys.Env.var("VIAL_ENGINE") ?? "") == "native"
+    let mode = std.sys.Env.var("VIAL_ENGINE") ?? ""
+    if mode == "native" { return true }
+    if mode == "lima" { return false }
+    std.os.target() is .Linux
+}
+
+fn can_open_rw(path: str) -> bool needs { std.sys.Fs } {
+    match try std.sys.Fs.open(path, .ReadWrite) {
+        .Ok(fd) => { std.sys.close_quiet(move fd); true },
+        .Err(_) => false,
+    }
+}
+
+fn check_linux_devices() -> Option<str> needs { std.sys.Fs } {
+    if !(std.os.target() is .Linux) { return .None }
+    if !can_open_rw("/dev/kvm") {
+        return .Some("Cannot access /dev/kvm. Enable KVM and grant read and write access to your user.")
+    }
+    if !can_open_rw("/dev/vhost-vsock") {
+        return .Some("Cannot access /dev/vhost-vsock. Load the vhost_vsock kernel module and grant read and write access.")
+    }
+    .None
 }
 
 fn abs_path(path: str) -> str needs { std.sys.Fs } {
