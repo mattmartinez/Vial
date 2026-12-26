@@ -57,7 +57,9 @@ fn mount_9p(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, 
         log("cannot create mount point $target")
         return false
     }
-    let ok = run_quiet(["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576", tag.clone(), target.clone()])
+    // SQLite's write-ahead log needs shared memory maps, and cache=mmap allows them. directio keeps other reads and
+    // writes out of that cache, so the computer and the machine see each other's changes at once.
+    let ok = run_quiet(["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,cache=mmap,directio", tag.clone(), target.clone()])
     if !ok { log("cannot mount $tag at $target") }
     ok
 }

@@ -417,6 +417,13 @@ NDOCK
 	nrun autostart web --off >/dev/null
 	test ! -e "$nunit"
 	if nrun start web --disk 10 2>/dev/null; then exit 1; fi
+	mkdir "$nstub/real"
+	ln -s real "$nstub/link"
+	if nrun start web --mount "$nstub/cfg/none" 2>"$nstub/err"; then exit 1; fi
+	grep 'is not an existing directory' "$nstub/err" >/dev/null
+	if nrun start web --mount "$nstub/link" 2>"$nstub/err"; then exit 1; fi
+	if grep 'is not an existing directory' "$nstub/err"; then exit 1; fi
+	jq -e --arg link "$nstub/link" '.mounts == [$link]' "$nstub/vms/web/config.json" >/dev/null
 	if nrun delete web 2>/dev/null; then exit 1; fi
 	nrun delete web --force
 	test ! -d "$nstub/vms/web"

@@ -85,7 +85,8 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
 fn validate_host_mounts(mounts: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs } {
     let .Some(paths) = mounts else { return .None }
     for path in paths {
-        let info = (try std.sys.Fs.stat(path)).ok()
+        // The dot follows a link to the directory that it names.
+        let info = (try std.sys.Fs.stat("$path/.")).ok()
         let is_dir = match info {
             .Some(st) => st.kind is .Dir,
             .None => false,
@@ -248,6 +249,12 @@ fn recover_orphan_qemu(dir: str, hard: bool) needs { std.sys.Unix, std.sys.Net, 
     remove_file_quiet(std.path.join(dir, "qemu.meta"))
 }
 
+fn native_ready(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+    let .Some(active) = read_native_config(dir) else { return false }
+    let ping = native_control_query(active.cid, active.token, "ping", 2_000_000_000) ?? ""
+    ping.trim() == "ok" && run(["docker", "--host", "unix://$dir/sock/docker.sock", "version"], false).code == 0
+}
+
 fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     if check_linux_devices() is .Some(msg) { return Reply { code: 1, err: msg } }
     let root = native_root()
@@ -255,7 +262,8 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     if check_socket_path(dir) is .Some(msg) { return Reply { code: 1, err: msg } }
     let .Some(_) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
     let log_hint = std.path.join(dir, "daemon.log")
-    if !is_daemon_locked(dir) {
+    let joined = is_daemon_locked(dir)
+    if !joined {
         if live_proc_pid(dir, "qemu.meta").is_some() { recover_orphan_qemu(dir, false) }
         let (launched, hint) = launch_native_daemon(name, dir)
         if launched.code != 0 { return launched }
@@ -265,18 +273,22 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         log_hint = "journalctl --user -u $unit"
     }
     let qlog = std.path.join(dir, "qemu.log")
-    let sock = "unix://$dir/sock/docker.sock"
+    let grace = 4
     for attempt in 0..180 {
         if attempt > 0 { std.sys.Clock.sleep(std.time.millis(500)) }
-        if attempt >= 4 && !is_native_running(dir) {
+        if joined && !is_native_running(dir) {
+            // The machine was shutting down when this start found it.
+            joined = false
+            grace = attempt + 4
+            let (launched, hint) = launch_native_daemon(name, dir)
+            if launched.code != 0 { return launched }
+            log_hint = hint
+            continue
+        }
+        if attempt >= grace && !is_native_running(dir) {
             return Reply { code: 1, err: "Native VM $name exited during boot. Check $qlog, $dir/serial.log, and $log_hint." }
         }
-        let .Some(active) = read_native_config(dir) else { continue }
-        let ping = native_control_query(active.cid, active.token, "ping", 2_000_000_000) ?? ""
-        if ping.trim() != "ok" { continue }
-        if run(["docker", "--host", sock.clone(), "version"], false).code == 0 {
-            return Reply { code: 0 }
-        }
+        if native_ready(dir) { return Reply { code: 0 } }
     }
     Reply { code: 1, err: "Timed out waiting for $name to become ready. Check $qlog, $dir/serial.log, and $log_hint." }
 }

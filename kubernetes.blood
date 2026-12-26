@@ -5,12 +5,19 @@ fn kubeconfig_path(p: Profile) -> str {
     std.path.join(profile_dir(p), "kubeconfig.yaml")
 }
 
+// kubectl port-forward runs socat in the machine, and older base disks lack it. Nothing else needs it, so it installs in the
+// background. Ubuntu's own updates can hold the package lock for minutes.
 // k3s uses the machine's Docker, so an image from docker build is ready for a pod. Its kubelet would delete images that no
 // container uses when the disk fills up. Those can be the only copy of someone's work, so both settings that allow this are off.
 // The port must be free on the computer too, because Lima forwards it under the same number. This range is outside the ones
 // that Linux, macOS, and Kubernetes pick from themselves. k3s cannot change its port later, so the first one stays.
 fn cluster_script() -> str {
     r#"set -eu
+if ! command -v socat >/dev/null; then
+    systemd-run --quiet --collect --unit=vial-socat -p Restart=on-failure -p RestartSec=30 -E DEBIAN_FRONTEND=noninteractive \
+        -p ExecStartPre='/usr/bin/apt-get update -q' \
+        /usr/bin/apt-get -o DPkg::Lock::Timeout=300 install -y -q socat 2>/dev/null || true
+fi
 if ! systemctl is-enabled --quiet k3s 2>/dev/null; then
     case $(uname -m) in
         x86_64) file=k3s sum=ad6b0a993104a25431e33689048daa021c446e0dbe084da22ab3efe4cea65107 ;;
