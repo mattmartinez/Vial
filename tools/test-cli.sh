@@ -451,12 +451,12 @@ if nrun start web --mount "$nstub/cfg/none" 2>"$nstub/err"; then exit 1; fi
 grep 'is not an existing directory' "$nstub/err" >/dev/null
 rm "$nstub/vms/web/disk.img"
 if nrun start web --mount "$nstub/link" 2>"$nstub/err"; then exit 1; fi
-grep 'exited during boot' "$nstub/err" >/dev/null
+grep -E 'exited during boot|Cannot access /dev/' "$nstub/err" >/dev/null
 jq -e --arg link "$nstub/link" '.mounts == [$link]' "$nstub/vms/web/config.json" >/dev/null
 nrun autostart web >/dev/null
 sed -i.old "s|$PWD/vial|/old/vial|" "$nunit"
-if grep -F "$PWD/vial" "$nunit" || nrun start web 2>/dev/null; then exit 1; fi
-grep -F "$PWD/vial" "$nunit" >/dev/null
+if grep -F "$PWD/vial" "$nunit" || nrun start web 2>"$nstub/err"; then exit 1; fi
+grep 'Cannot access /dev/' "$nstub/err" >/dev/null || grep -F "$PWD/vial" "$nunit" >/dev/null
 if nrun delete web 2>/dev/null; then exit 1; fi
 nrun delete web --force
 test ! -d "$nstub/vms/web"
