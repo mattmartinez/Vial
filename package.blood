@@ -3,7 +3,9 @@ Package {
     version: "0.2.0"
     entry: "vial.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler, .Tty, .Random]
-    ffi: .Some { value: Ffi { symbols: ["socket", "connect", "getsockopt"] } }
+    ffi: .Some { value: Ffi { symbols: [
+        "socket", "connect", "getsockopt", "setsockopt", "getpeername", "recvmsg", "fcntl", "dup2", "getrlimit", "setrlimit", "malloc", "free", "memcpy",
+    ] } }
     deps: [
         Dep { name: "vm", caps: [.Fs, .Net, .Clock] },
     ]

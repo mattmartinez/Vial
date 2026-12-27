@@ -1,0 +1,145 @@
+/// The line between the daemon and the guest's agent on macOS. Apple's framework takes what the guest sends before
+/// anyone has read it. Once the reader of one connection stops, every connection of the machine waits for that one. So
+/// both ends of a line always read it, and each end sends at most WINDOW bytes that the other one has not passed on yet.
+///
+/// A frame starts with four bytes. Zero is the end of the data. With the PASSED bit, the rest is how many bytes have been
+/// passed on. Any other number is how many bytes of data follow.
+namespace vm
+
+const WINDOW: u64 = 1_048_576
+const PASSED: u64 = 0x8000_0000
+const PASSED_STEP: u64 = 131_072
+const HEAD_BYTES: u64 = 4
+
+@derive(Copy)
+struct Flow {
+    // The start of a frame, as far as it has arrived.
+    head: u64 = 0
+    head_len: u64 = 0
+    // How much of a frame's data is still to come.
+    left: u64 = 0
+    ended: bool = false
+    // What this end has sent and the other one has not passed on yet, and what came in and has been passed on since the
+    // last report.
+    on_way: u64 = 0
+    passed: u64 = 0
+}
+
+/// Nothing more goes over the line in either direction.
+fn end_line(mut p: Pair) {
+    p.a.read_eof = true
+    p.a.write_closed = true
+    drop_waiting(mut p.a)
+    p.flow.ended = true
+}
+
+/// Takes apart what has arrived. Returns false if the other end breaks the rules.
+fn unpack(mut p: Pair, data: [u8]) -> bool {
+    let at: u64 = 0
+    while at < data.len {
+        if p.flow.left > 0 {
+            let n = std.num.min(p.flow.left, data.len - at)
+            if p.b.write_closed { p.flow.passed += n; p.a.wasted += n } else { p.b.out.push_bytes(data[at..at + n]) }
+            p.flow.left -= n
+            at += n
+            continue
+        }
+        p.flow.head = p.flow.head << 8 | data[at].to_u64()
+        p.flow.head_len += 1
+        at += 1
+        if p.flow.head_len < HEAD_BYTES { continue }
+        let head = p.flow.head
+        p.flow.head = 0
+        p.flow.head_len = 0
+        if head == 0 { p.flow.ended = true }
+        else if head < PASSED { p.flow.left = head }
+        else if head - PASSED <= p.flow.on_way { p.flow.on_way -= head - PASSED; note_progress(mut p.a) }
+        else { return false }
+    }
+    true
+}
+
+fn take_frames(mut p: Pair, data: [u8]) { if !unpack(mut p, data) { end_line(mut p) } }
+
+/// Reads what has arrived on the line. After BUF_CAP bytes, the other pairs have their turn. The rest of a frame goes
+/// straight to where it waits for `b`. A read that gets less than it could has emptied the line, so the next event tells
+/// when there is more. No event tells when a line with nothing more to come is empty, so there this looks.
+fn read_line(mut p: Pair, mut arrived: std.bytes.Bytes) needs { std.sys.Net } {
+    let total: u64 = 0
+    while !p.a.read_eof && (total < BUF_CAP || p.a.last) {
+        let rest = if p.b.write_closed { 0 } else { std.num.min(p.flow.left, BUF_CAP) }
+        let most = if rest > 0 { rest } else { BUF_CAP }
+        arrived.clear()
+        match if rest > 0 { side_recv(p.a.raw, mut p.b.out, most) } else { side_recv(p.a.raw, mut arrived, most) } {
+            .Ok(n) if n > 0 => {
+                total += n
+                if rest > 0 { p.flow.left -= n } else { take_frames(mut p, arrived.view_of()) }
+                // The other end sent more than it may.
+                if waiting(p.b) + p.flow.passed > WINDOW { end_line(mut p) }
+                if n < most && !p.a.last { return }
+            },
+            .Err(e) if e.kind is .WouldBlock && !p.a.last => return,
+            _ => end_line(mut p),
+        }
+    }
+}
+
+/// Whether a whole frame may go out now. Small ones would cost both ends more than their data.
+fn has_room(p: Pair) -> bool { p.a.out.is_empty() && p.flow.on_way + BUF_CAP <= WINDOW }
+
+/// Frames what `b` has sent.
+fn pack(mut p: Pair) needs { std.sys.Net } {
+    if p.b.read_eof || !has_room(p) { return }
+    p.a.out.push_u32_be(0)
+    match side_recv(p.b.raw, mut p.a.out, BUF_CAP - HEAD_BYTES) {
+        .Ok(n) if n > 0 => { p.a.out.put_u32_be(0, n.to_u32()); p.flow.on_way += n },
+        .Err(e) if e.kind is .WouldBlock => p.a.out.clear(),
+        _ => p.b.read_eof = true,
+    }
+}
+
+/// Passes on to `b` what has arrived for it, and reports that to the other end. What a `b` that is gone does not take
+/// any more counts as passed on, or the other end could not send the rest.
+fn deliver(mut p: Pair) needs { std.sys.Net } {
+    if !p.b.write_closed {
+        let before = waiting(p.b)
+        if !send_waiting(mut p.b) { drop_waiting(mut p.b); p.b.write_closed = true }
+        else if p.flow.ended && p.b.out.is_empty() { let _ = side_shutdown_write(p.b.raw); p.b.write_closed = true }
+        if waiting(p.b) < before { p.flow.passed += before - waiting(p.b); note_progress(mut p.b) }
+    }
+    if p.flow.passed >= PASSED_STEP && !p.a.write_closed {
+        p.a.out.push_u32_be((PASSED | p.flow.passed).to_u32())
+        p.flow.passed = 0
+    }
+}
+
+/// Handles an event of a pair whose `a` is a line. An end that has nothing more to do says so by ending its own side of
+/// the line, and goes on reading until the other end has done the same. If it closed the line at once, Apple's framework
+/// would drop what is still on its way.
+fn step_line(mut p: Pair, of_b: bool, ev: std.sys.PollEvent, mut arrived: std.bytes.Bytes) needs { std.sys.Net } {
+    let news = ev.readable || ev.hangup || ev.error
+    if news && !of_b { read_line(mut p, mut arrived) }
+    deliver(mut p)
+    if news && of_b {
+        if p.a.write_closed { drain_side(mut p.b, mut p.a, false) } else { pack(mut p) }
+        if ev.error && p.b.read_eof { drop_waiting(mut p.b); p.b.write_closed = true }
+    }
+    if p.a.write_closed { return }
+    if !send_waiting(mut p.a) {
+        drop_waiting(mut p.a)
+        p.a.write_closed = true
+    } else if p.b.read_eof && p.b.write_closed && p.a.out.is_empty() {
+        let _ = side_shutdown_write(p.a.raw)
+        p.a.write_closed = true
+    }
+}
+
+fn line_mask(p: Pair) -> u8 {
+    let mask = if p.a.read_eof { WATCH_NONE } else { WATCH_READ }
+    if p.a.out.is_empty() { mask } else { mask | WATCH_WRITE }
+}
+
+fn plain_mask(p: Pair) -> u8 {
+    let mask = if p.b.read_eof || !p.a.write_closed && !has_room(p) { WATCH_NONE } else { WATCH_READ }
+    if p.b.out.is_empty() { mask } else { mask | WATCH_WRITE }
+}

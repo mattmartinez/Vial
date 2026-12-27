@@ -6,6 +6,12 @@ const MAX_GEN: u64 = RELAY_TOKEN_SPAN >> 17
 const BUF_CAP: u64 = 65_536
 const DEFAULT_MAX_SLOTS: u64 = 400
 const SLOT_MASK: u64 = 65_535
+const SPARE_BUFFERS: u64 = 16
+const SWEEP_NS: u64 = 1_000_000_000
+// How much a side may send to nobody, and for how long, while it takes nothing. On a direct connection, already its next
+// write would fail.
+const MAX_WASTE: u64 = 1_073_741_824
+const MAX_WAIT_NS: u64 = 300_000_000_000
 
 const WATCH_NONE: u8 = 0
 const WATCH_READ: u8 = 1
@@ -17,12 +23,22 @@ struct Side {
     watched: u8 = 0
     read_eof: bool = false
     write_closed: bool = false
+    // Nothing more comes than what has arrived already.
+    last: bool = false
+    // What waits for this side. The first `sent` bytes of it are gone already.
     out: std.bytes.Bytes = std.bytes.Bytes.new()
+    sent: u64 = 0
+    // What this side has sent to nobody since it last took something, and since when.
+    wasted: u64 = 0
+    wasting_since: u64 = 0
 }
 
 struct Pair {
     active: bool = false
     gen: u64 = 0
+    since: u64 = 0
+    framed: bool = false
+    flow: Flow = Flow {}
     a: Side = Side {}
     b: Side = Side {}
 }
@@ -34,6 +50,10 @@ pub struct Relay {
     priv free_slots: Vec<u64> = []
     priv next_gen: u64 = 0
     priv active: u64 = 0
+    priv now: u64 = 0
+    priv next_sweep: u64 = 0
+    priv framed: bool = false
+    priv buffers: Vec<std.bytes.Bytes> = []
 }
 
 pub fn Relay.new() -> Relay { Relay {} }
@@ -43,6 +63,9 @@ pub fn Relay.with_limits(token_base: u64, max_slots: u64) -> Relay {
 }
 
 pub fn Relay.set_max_slots(mut r: Relay, max_slots: u64) { r.max_slots = max_slots }
+
+/// From now on, `a` of each new pair is a line with frames.
+pub fn Relay.use_frames(mut r: Relay) { r.framed = true }
 
 pub fn Relay.has_room(r: Relay, pending: u64) -> bool { r.active + pending < r.max_slots }
 
@@ -75,11 +98,45 @@ fn side_recv(raw: i32, mut dst: std.bytes.Bytes, max_bytes: u64) -> std.Result<u
     res
 }
 
-fn side_send(raw: i32, src: std.bytes.Bytes) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
+fn side_send(raw: i32, src: std.bytes.Bytes, from: u64) -> std.Result<u64, std.sys.IoError> needs { std.sys.Net } {
     let fd = std.os.from_raw(raw)
-    let res = try std.sys.Net.send_from(fd, src, 0)
+    let res = try std.sys.Net.send_from(fd, src, from)
     let _ = std.os.into_raw(move fd)
     res
+}
+
+fn waiting(s: Side) -> u64 { s.out.len() - s.sent }
+
+fn drop_waiting(mut s: Side) {
+    s.out.clear()
+    s.sent = 0
+}
+
+fn note_progress(mut s: Side) {
+    s.wasted = 0
+    s.wasting_since = 0
+}
+
+/// Whether a side sends to nobody and takes nothing of what waits for it, for too long or too much.
+fn is_stuck(mut s: Side, now: u64) -> bool {
+    if s.wasted == 0 { return false }
+    if s.wasting_since == 0 { s.wasting_since = now }
+    s.wasted >= MAX_WASTE || now - s.wasting_since >= MAX_WAIT_NS
+}
+
+/// Sends what waits for a side, as far as it takes it now. Returns false if it takes nothing any more.
+fn send_waiting(mut s: Side) -> bool needs { std.sys.Net } {
+    let open = true
+    while s.sent < s.out.len() {
+        match side_send(s.raw, s.out, s.sent) {
+            .Ok(n) if n > 0 => s.sent += n,
+            .Ok(_) => break,
+            .Err(e) => { open = e.kind is .WouldBlock; break },
+        }
+    }
+    // Moves the rest to the front only once that is less than what is gone, so that no byte is moved again and again.
+    if s.sent == s.out.len() { drop_waiting(mut s) } else if s.sent >= BUF_CAP && s.sent >= waiting(s) { s.out.consume(s.sent); s.sent = 0 }
+    open
 }
 
 fn side_shutdown_write(raw: i32) -> bool needs { std.sys.Net } {
@@ -101,7 +158,8 @@ fn close_side(mut poller: std.sys.Poller, mut s: Side) needs { std.sys.Poll, std
     }
     let raw = s.raw
     s.raw = -1
-    s.out.clear()
+    s.out = std.bytes.Bytes.new()
+    s.sent = 0
     std.sys.close_quiet(std.os.from_raw(raw))
 }
 
@@ -115,7 +173,7 @@ fn interest_for(mask: u8) -> std.sys.Interest {
 
 fn desired_mask(me: Side, peer: Side) -> u8 {
     let mask: u8 = WATCH_NONE
-    if !me.read_eof && !peer.write_closed && peer.out.len() < BUF_CAP { mask = mask | WATCH_READ }
+    if !me.read_eof && waiting(peer) < BUF_CAP { mask = mask | WATCH_READ }
     if !me.write_closed && !me.out.is_empty() { mask = mask | WATCH_WRITE }
     mask
 }
@@ -136,59 +194,81 @@ fn apply_watch(mut poller: std.sys.Poller, mut s: Side, want: u8) -> bool needs 
     ok
 }
 
-fn flush_side(mut dst: Side, mut src: Side) needs { std.sys.Net } {
-    while !dst.write_closed && !dst.out.is_empty() {
-        match side_send(dst.raw, dst.out) {
-            .Ok(n) => if n == 0 { break } else { dst.out.consume(n) },
-            .Err(e) => {
-                if e.kind is .WouldBlock { break }
-                dst.out.clear()
-                dst.write_closed = true
-                src.read_eof = true
-                break
-            },
-        }
+fn flush_side(mut dst: Side, src: Side) needs { std.sys.Net } {
+    if dst.write_closed { return }
+    let before = waiting(dst)
+    if !send_waiting(mut dst) {
+        drop_waiting(mut dst)
+        dst.write_closed = true
+        return
     }
-    if !dst.write_closed && src.read_eof && dst.out.is_empty() {
+    if waiting(dst) < before { note_progress(mut dst) }
+    if src.read_eof && dst.out.is_empty() {
         let _ = side_shutdown_write(dst.raw)
         dst.write_closed = true
     }
 }
 
+/// Reads what `src` has sent, as far as `dst` has room for it. If `dst` is gone, this throws it away, because a program
+/// may take the rest of its input only after someone has read its output.
 fn drain_side(mut src: Side, mut dst: Side, failed: bool) needs { std.sys.Net } {
-    while !src.read_eof && !dst.write_closed && dst.out.len() < BUF_CAP {
-        let room = BUF_CAP - dst.out.len()
-        match side_recv(src.raw, mut dst.out, room) {
-            .Ok(0) => { src.read_eof = true; break },
-            .Ok(_) => continue,
-            .Err(e) => {
-                if e.kind is .WouldBlock { break }
-                src.read_eof = true
+    while !src.read_eof && waiting(dst) < BUF_CAP {
+        match side_recv(src.raw, mut dst.out, BUF_CAP - waiting(dst)) {
+            .Ok(n) if n > 0 => if dst.write_closed {
+                drop_waiting(mut dst)
+                src.wasted += n
                 break
             },
+            .Err(e) if e.kind is .WouldBlock && !src.last => break,
+            _ => src.read_eof = true,
         }
     }
     if failed && src.read_eof {
-        src.out.clear()
+        drop_waiting(mut src)
         src.write_closed = true
-        dst.read_eof = true
+    }
+}
+
+/// Passes on what `src` has sent. No event tells when a side with nothing more to come is empty, so this looks.
+fn pass_on(mut src: Side, mut dst: Side, failed: bool) needs { std.sys.Net } {
+    loop {
+        drain_side(mut src, mut dst, failed)
+        flush_side(mut dst, src)
+        if !src.last || src.read_eof || !dst.out.is_empty() { return }
     }
 }
 
 fn step_side(mut me: Side, mut peer: Side, ev: std.sys.PollEvent) needs { std.sys.Net } {
-    if ev.writable { flush_side(mut me, mut peer) }
-    if ev.readable || ev.hangup || ev.error {
-        drain_side(mut me, mut peer, ev.error)
-        flush_side(mut peer, mut me)
-    }
-    if peer.read_eof && me.out.is_empty() && !me.write_closed {
-        flush_side(mut me, mut peer)
-    }
+    if ev.writable { if peer.last { pass_on(mut peer, mut me, false) } else { flush_side(mut me, peer) } }
+    if ev.readable || ev.hangup || ev.error { pass_on(mut me, mut peer, ev.error) }
+    if peer.read_eof && me.out.is_empty() { flush_side(mut me, peer) }
+}
+
+fn lend_buffer(mut spare: Vec<std.bytes.Bytes>, mut s: Side) {
+    if s.out.cap() == 0 { s.out = spare.pop() ?? std.bytes.Bytes.new() }
+}
+
+fn keep_buffer(mut spare: Vec<std.bytes.Bytes>, move buffer: std.bytes.Bytes) {
+    if spare.len() < SPARE_BUFFERS && buffer.cap() > 0 && buffer.cap() <= 2 * BUF_CAP { spare.push(move buffer) }
+}
+
+/// Handles an event of `b` or of `a`. A side has a buffer only while something waits in it, so that thousands of quiet
+/// connections need next to no memory.
+fn step_pair(mut spare: Vec<std.bytes.Bytes>, mut p: Pair, of_b: bool, ev: std.sys.PollEvent) needs { std.sys.Net } {
+    lend_buffer(mut spare, mut p.a)
+    lend_buffer(mut spare, mut p.b)
+    if p.framed {
+        let arrived = spare.pop() ?? std.bytes.Bytes.new()
+        step_line(mut p, of_b, ev, mut arrived)
+        arrived.clear()
+        keep_buffer(mut spare, move arrived)
+    } else if of_b { step_side(mut p.b, mut p.a, ev) } else { step_side(mut p.a, mut p.b, ev) }
+    if p.a.out.is_empty() { keep_buffer(mut spare, std.mem.take(mut p.a.out)) }
+    if p.b.out.is_empty() { keep_buffer(mut spare, std.mem.take(mut p.b.out)) }
 }
 
 fn sync_pair(mut poller: std.sys.Poller, mut p: Pair) -> bool needs { std.sys.Poll } {
-    let want_a = desired_mask(p.a, p.b)
-    let want_b = desired_mask(p.b, p.a)
+    let (want_a, want_b) = if p.framed { (line_mask(p), plain_mask(p)) } else { (desired_mask(p.a, p.b), desired_mask(p.b, p.a)) }
     apply_watch(mut poller, mut p.a, want_a) && apply_watch(mut poller, mut p.b, want_b)
 }
 
@@ -201,7 +281,21 @@ fn release_slot(mut r: Relay, mut poller: std.sys.Poller, slot: u64) needs { std
     if r.active > 0 { r.active -= 1 }
 }
 
-pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+/// Ends a pair that is over, and watches any other for what it waits for now.
+fn settle(mut r: Relay, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
+    let over = r.slots[slot].a.write_closed && r.slots[slot].b.write_closed && (!r.slots[slot].framed || r.slots[slot].a.read_eof)
+    if over || !sync_pair(mut poller, mut r.slots[slot]) { release_slot(mut r, mut poller, slot) }
+}
+
+/// Reads what has arrived from `a`, and passes it on.
+fn hear_a(mut r: Relay, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let ev = std.sys.PollEvent { token: std.sys.Token { raw: r.slots[slot].a.tok }, readable: true, writable: false, hangup: false, error: false }
+    step_pair(mut r.buffers, mut r.slots[slot], false, ev)
+    settle(mut r, mut poller, slot)
+}
+
+/// Answers with the slot of the new pair.
+fn place(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd) -> u64 needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
     let err: Option<std.sys.IoError> = try {
         std.sys.Net.set_nonblocking(a, true)?
         std.sys.Net.set_nonblocking(b, true)?
@@ -233,6 +327,8 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
     r.slots[slot] = Pair {
         active: true
         gen: gen
+        since: r.now
+        framed: r.framed
         a: Side { raw: raw_a, tok: tok_a }
         b: Side { raw: raw_b, tok: tok_b }
     }
@@ -241,6 +337,19 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
         release_slot(mut r, mut poller, slot)
         fail std.sys.io_of(std.os.EINVAL, "relay")
     }
+    slot
+}
+
+pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let _ = place(mut r, mut poller, move a, move b)?
+}
+
+/// Adds a pair whose `a` has sent `early` before. Closes both if that fails.
+pub fn Relay.join(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(slot) = (try place(mut r, mut poller, move a, move b)).ok() else { return }
+    if early.len == 0 { return }
+    if r.framed { take_frames(mut r.slots[slot], early) } else { r.slots[slot].b.out.push_bytes(early) }
+    hear_a(mut r, mut poller, slot)
 }
 
 pub fn Relay.handle(mut r: Relay, mut poller: std.sys.Poller, ev: std.sys.PollEvent) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
@@ -250,20 +359,40 @@ pub fn Relay.handle(mut r: Relay, mut poller: std.sys.Poller, ev: std.sys.PollEv
     let slot = (off >> 1) & SLOT_MASK
     let gen = off >> 17
     if slot >= r.slots.len() || !r.slots[slot].active || r.slots[slot].gen != gen { return true }
-    if is_b {
-        step_side(mut r.slots[slot].b, mut r.slots[slot].a, ev)
-    } else {
-        step_side(mut r.slots[slot].a, mut r.slots[slot].b, ev)
-    }
-    let done = r.slots[slot].a.write_closed && r.slots[slot].b.write_closed
-    if done || !sync_pair(mut poller, mut r.slots[slot]) {
-        release_slot(mut r, mut poller, slot)
-    }
+    step_pair(mut r.buffers, mut r.slots[slot], is_b, ev)
+    settle(mut r, mut poller, slot)
     true
+}
+
+/// Tells the relay the time. Once a second, it ends the pairs in which one side is gone and the other one is stuck, and
+/// answers with their number.
+pub fn Relay.tick(mut r: Relay, mut poller: std.sys.Poller, now: u64) -> u64 needs { std.sys.Poll, std.sys.Fs } {
+    r.now = now
+    if now < r.next_sweep { return 0 }
+    r.next_sweep = now + SWEEP_NS
+    let ended: u64 = 0
+    for i in 0..r.slots.len() {
+        if !r.slots[i].active || !(is_stuck(mut r.slots[i].a, now) || is_stuck(mut r.slots[i].b, now)) { continue }
+        release_slot(mut r, mut poller, i)
+        ended += 1
+    }
+    ended
 }
 
 pub fn Relay.close_all(mut r: Relay, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
     for i in 0..r.slots.len() {
         if r.slots[i].active { release_slot(mut r, mut poller, i) }
+    }
+}
+
+/// Ends the pairs that are older than `start`, whose `a` will not end by itself. Each `b` still gets all that `a` has
+/// sent.
+pub fn Relay.close_older(mut r: Relay, mut poller: std.sys.Poller, start: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for i in 0..r.slots.len() {
+        if !r.slots[i].active || r.slots[i].since >= start { continue }
+        r.slots[i].a.last = true
+        r.slots[i].a.write_closed = true
+        drop_waiting(mut r.slots[i].a)
+        hear_a(mut r, mut poller, i)
     }
 }

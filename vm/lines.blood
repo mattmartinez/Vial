@@ -1,0 +1,102 @@
+/// Connections that each owe one line before anything else happens with them.
+namespace vm
+
+struct Waiting {
+    active: bool = false
+    raw: i32 = -1
+    deadline: u64 = 0
+    buf: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A line and what has arrived after it so far.
+pub struct ReadyLine {
+    pub raw: i32
+    pub line: str
+    pub tail: Vec<u8>
+}
+
+pub struct LinePool {
+    priv tok_base: u64
+    priv cap: u64
+    priv max_line: u64
+    priv active: u64 = 0
+    priv slots: Vec<Waiting> = []
+}
+
+pub fn LinePool.new(tok_base: u64, cap: u64, max_line: u64) -> LinePool {
+    LinePool { tok_base: tok_base, cap: cap, max_line: max_line }
+}
+
+pub fn LinePool.active_count(p: LinePool) -> u64 { p.active }
+
+pub fn LinePool.has_room(p: LinePool) -> bool { p.active < p.cap }
+
+pub fn LinePool.owns(p: LinePool, tok: u64) -> bool { tok >= p.tok_base && tok < p.tok_base + p.cap }
+
+fn close_waiting(mut p: LinePool, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
+    if !p.slots[slot].active { return }
+    p.slots[slot].active = false
+    p.active -= 1
+    deregister_and_close(mut poller, p.slots[slot].raw)
+    p.slots[slot].buf.clear()
+}
+
+pub fn LinePool.close_all(mut p: LinePool, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..p.slots.len() { close_waiting(mut p, mut poller, i) }
+}
+
+pub fn LinePool.sweep(mut p: LinePool, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..p.slots.len() {
+        if now >= p.slots[i].deadline { close_waiting(mut p, mut poller, i) }
+    }
+}
+
+/// Closes the connection if the pool is full.
+pub fn LinePool.add(mut p: LinePool, mut poller: std.sys.Poller, move fd: std.os.Fd, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if !p.has_room() { std.sys.close_quiet(move fd); return }
+    let slot = p.slots.len()
+    for i in 0..p.slots.len() {
+        if !p.slots[i].active { slot = i; break }
+    }
+    if slot == p.slots.len() { p.slots.push(Waiting {}) }
+    let raw = watch_socket(mut poller, move fd, p.tok_base + slot)
+    if raw < 0 { return }
+    p.slots[slot] = Waiting { active: true, raw: raw, deadline: deadline }
+    p.active += 1
+}
+
+pub fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
+    for i in 0..buf.len() {
+        if buf.byte(i) == 10 { return .Some(i) }
+    }
+    .None
+}
+
+/// Reads from a connection of the pool. Hands it over once its line is complete, and closes it if it ends before that.
+pub fn LinePool.step(mut p: LinePool, mut poller: std.sys.Poller, tok: u64) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let slot = tok - p.tok_base
+    if slot >= p.slots.len() || !p.slots[slot].active { return .None }
+    let raw = p.slots[slot].raw
+    let fd = std.os.from_raw(raw)
+    let had = p.slots[slot].buf.len()
+    let got = try std.sys.Net.recv_upto(fd, mut p.slots[slot].buf, if had < p.max_line { p.max_line - had } else { 0 })
+    let _ = std.os.into_raw(move fd)
+    let ended = match got {
+        .Ok(n) => n == 0,
+        .Err(e) => !(e.kind is .WouldBlock),
+    }
+    let len = p.slots[slot].buf.len()
+    let .Some(end) = find_newline(p.slots[slot].buf) else {
+        if ended || len >= p.max_line { close_waiting(mut p, mut poller, slot) }
+        return .None
+    }
+    let line = (try p.slots[slot].buf.to_str_range(0, end)).ok()
+    let tail: Vec<u8> = []
+    if end + 1 < len { tail = p.slots[slot].buf.view_range(end + 1, len).to_vec() }
+    p.slots[slot].active = false
+    p.slots[slot].buf.clear()
+    p.active -= 1
+    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+    let .Some(text) = line else { std.sys.close_quiet(std.os.from_raw(raw)); return .None }
+    .Some(ReadyLine { raw: raw, line: text, tail: tail })
+}

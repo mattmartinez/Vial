@@ -56,11 +56,14 @@ fn set_pty_size(master: std.os.Fd, cols: u16, rows: u16) needs { PtySys } {
     let _ = (try PtySys.ioctl_ws(master.borrow().raw_fd(), TIOCSWINSZ, ws)).is_ok()
 }
 
-fn with_guest_env(want_term: bool) -> Vec<str> needs { std.sys.Env } {
+/// The environment of a command in the guest, made from the agent's own. What systemd tells the agent alone stays here.
+fn command_env(own: [(str, str)], want_term: bool) -> Vec<str> {
+    let private: Vec<str> = ["GLIBC_TUNABLES", "INVOCATION_ID", "JOURNAL_STREAM", "MEMORY_PRESSURE_WATCH", "MEMORY_PRESSURE_WRITE", "RUNTIME_DIRECTORY", "STATE_DIRECTORY", "SYSTEMD_EXEC_PID"]
     let entries: Vec<str> = []
     let has_term = false
     let has_home = false
-    for (k, v) in std.sys.Env.vars() {
+    for (k, v) in own {
+        if private.contains(k) { continue }
         if k == "TERM" && !v.is_empty() { has_term = true }
         if k == "HOME" && !v.is_empty() { has_home = true }
         entries.push("$k=$v")
@@ -69,6 +72,8 @@ fn with_guest_env(want_term: bool) -> Vec<str> needs { std.sys.Env } {
     if !has_home { entries.push("HOME=/root") }
     entries
 }
+
+fn with_guest_env(want_term: bool) -> Vec<str> needs { std.sys.Env } { command_env(std.sys.Env.vars().view_of(), want_term) }
 
 fn write_oom_score(path: str) needs { std.sys.Fs } {
     let fd = match try std.sys.Fs.open(path, .WriteOnly) {

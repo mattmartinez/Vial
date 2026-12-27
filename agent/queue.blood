@@ -1,0 +1,120 @@
+/// The kernel's queue for packets that wait for a decision of this program. The guest's firewall puts packets there.
+namespace agent
+
+const AF_NETLINK: i32 = 16
+const SOCK_RAW: i32 = 3
+const NETLINK_NETFILTER: i32 = 12
+const QUEUE: u16 = 5650
+
+const NLMSG_ERROR: u16 = 2
+const QUEUE_PACKET: u16 = 0x300
+const QUEUE_VERDICT: u16 = 0x301
+const QUEUE_CONFIG: u16 = 0x302
+const MESSAGE_HEAD: u64 = 20
+
+const NF_DROP: u32 = 0
+const NF_ACCEPT: u32 = 1
+
+/// The first packet of a connection. `who` is the client's address, the port that it wants, and the port that it comes
+/// from.
+@derive(Copy)
+struct Knock {
+    id: u32
+    who: u64
+    port: u16
+}
+
+fn put_attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
+    out.push_u16_le((4 + value.len()).to_u16())
+    out.push_u16_le(kind)
+    out.push_bytes(value)
+    while out.len() % 4 != 0 { out.push_byte(0) }
+}
+
+fn queue_message(kind: u16, attributes: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le((MESSAGE_HEAD + attributes.len()).to_u32())
+    out.push_u16_le(kind)
+    out.push_u16_le(1)
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_u16_be(QUEUE)
+    out.push_bytes(attributes)
+    out
+}
+
+/// Asks for the queue and for the first 128 bytes of each packet.
+fn queue_setup() -> [std.bytes.Bytes; 2] {
+    let bind = std.bytes.Bytes.new()
+    put_attribute(mut bind, 1, [1, 0, 0, 2])
+    let copy = std.bytes.Bytes.new()
+    put_attribute(mut copy, 2, [0, 0, 0, 128, 2])
+    [queue_message(QUEUE_CONFIG, bind.view_of()), queue_message(QUEUE_CONFIG, copy.view_of())]
+}
+
+fn verdict_message(id: u32, verdict: u32, mark: u32) -> std.bytes.Bytes {
+    let attributes = std.bytes.Bytes.new()
+    let decision = std.bytes.Bytes.new()
+    decision.push_u32_be(verdict)
+    decision.push_u32_be(id)
+    put_attribute(mut attributes, 2, decision.view_of())
+    if mark != 0 {
+        let value = std.bytes.Bytes.new()
+        value.push_u32_be(mark)
+        put_attribute(mut attributes, 3, value.view_of())
+    }
+    queue_message(QUEUE_VERDICT, attributes.view_of())
+}
+
+fn read_knock(attributes: [u8]) -> Option<Knock> {
+    let id: u32 = 0
+    let packet: (u64, u64) = (0, 0)
+    let at: u64 = 0
+    while at + 4 <= attributes.len() {
+        let size = std.bytes.load_u16_le(attributes, at).to_u64()
+        if size < 4 || at + size > attributes.len() { return .None }
+        let kind = std.bytes.load_u16_le(attributes, at + 2)
+        if kind == 1 && size >= 8 { id = std.bytes.load_u32_be(attributes, at + 4) }
+        if kind == 10 { packet = (at + 4, at + size) }
+        at += (size + 3) / 4 * 4
+    }
+    let (start, end) = packet
+    if start + 20 > end { return .None }
+    let tcp = start + (attributes[start] & 15).to_u64() * 4
+    if tcp + 4 > end { return .None }
+    let address = std.bytes.load_u32_le(attributes, start + 12).to_u64()
+    let port = std.bytes.load_u16_be(attributes, tcp + 2)
+    let from = std.bytes.load_u16_be(attributes, tcp)
+    .Some(Knock { id: id, who: address << 32 | port.to_u64() << 16 | from.to_u64(), port: port })
+}
+
+/// The packets in what the kernel sent, and the number of an error if it reported one.
+fn read_knocks(data: [u8]) -> (Vec<Knock>, u64) {
+    let knocks: Vec<Knock> = []
+    let error: u64 = 0
+    let at: u64 = 0
+    while at + MESSAGE_HEAD <= data.len() {
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        if size < MESSAGE_HEAD || at + size > data.len() { break }
+        let kind = std.bytes.load_u16_le(data, at + 4)
+        if kind == NLMSG_ERROR { error = less(1 << 32, std.bytes.load_u32_le(data, at + 16).to_u64()) }
+        if kind == QUEUE_PACKET && read_knock(data[at + MESSAGE_HEAD..at + size]) is .Some(k) { knocks.push(k) }
+        at += (size + 3) / 4 * 4
+    }
+    (knocks, error)
+}
+
+/// Opens the queue, or answers with -1. The firewall lets packets pass while nobody has it open.
+fn open_queue() -> i32 needs { VsockListenSys, std.sys.Net, std.sys.Fs } {
+    let raw = try { VsockListenSys.socket(AF_NETLINK, SOCK_RAW | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, NETLINK_NETFILTER)? } catch { std.os.Errno { .. } => return -1 }
+    let queue = std.os.from_raw(raw)
+    for message in queue_setup() {
+        if (try std.sys.Net.send(queue, message.view_of())).is_err() { std.sys.close_quiet(move queue); return -1 }
+    }
+    std.os.into_raw(move queue)
+}
+
+fn decide(queue: i32, id: u32, verdict: u32, mark: u32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(queue)
+    let _ = (try std.sys.Net.send(fd, verdict_message(id, verdict, mark).view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+}

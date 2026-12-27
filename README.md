@@ -6,7 +6,7 @@
 [![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
-Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. Every part of Vial uses [Blood](https://github.com/anomalyco/blood), including the command line interface, runtime, guest agent, and panel. On Linux, Vial runs virtual machines directly on QEMU, `/dev/kvm`, and `AF_VSOCK` without Lima or OpenSSH. On macOS, Vial boots guests through [Lima](https://github.com/lima-vm/lima).
+Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. Every part of Vial uses [Blood](https://github.com/anomalyco/blood), including the command line interface, runtime, guest agent, and panel. On Linux, Vial runs virtual machines directly on QEMU, `/dev/kvm`, and `AF_VSOCK` without Lima or OpenSSH. On macOS, Vial boots guests through [Lima](https://github.com/lima-vm/lima). An engine without Lima is [ready to try](#try-macos-without-lima).
 
 ## Serum
 
@@ -26,7 +26,7 @@ On Linux, the panel requires a Wayland desktop. The flask requires a bar that sh
 ## Requirements
 
 - **Linux** needs QEMU, `curl`, the Docker command line interface, and read and write access to `/dev/kvm` and `/dev/vhost-vsock`. Building on `aarch64` Linux also needs `QEMU_EFI.fd` or `AAVMF_CODE.fd`. Prebuilt Linux archives require an `x86_64` processor with AVX2 and glibc 2.36 or newer. Debian 12 meets this requirement, while Ubuntu 22.04 does not.
-- **macOS** needs version 15 or newer on Apple silicon, or version 15.5 or newer on an Intel Mac. It also needs Lima 2.2 or newer, the Docker command line interface, and OpenSSH.
+- **macOS** needs version 15 or newer on Apple silicon, or version 15.5 or newer on an Intel Mac. It also needs Lima 2.2 or newer, the Docker command line interface, and OpenSSH. The engine without Lima needs only the Docker command line interface.
 
 Neither system needs a running host Docker daemon.
 
@@ -40,7 +40,7 @@ Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
 	tools/build.sh
 	./vial doctor
 
-`tools/build.sh` builds the command line interface, the guest agent, and the panel without any external toolkit or browser engine. On Linux, it writes `vial`, `vial-agent`, and `vial-panel`. On macOS, it writes `vial`, `vial-agent.tar`, and `panel/Vial.app`. Keep those outputs and the `panel` directory beside `vial`.
+`tools/build.sh` builds the command line interface, the guest agent, and the panel without any external toolkit or browser engine. On Linux, it writes `vial`, `vial-agent`, and `vial-panel`. On macOS, it writes `vial`, `vial-machine`, `vial-agent.tar`, and `panel/Vial.app`. Keep those outputs and the `panel` directory beside `vial`.
 
 To build only the command line, run `blood pkg fetch` and `blood build vial.main --release -o ./vial`. On Linux, also run `blood build agent.main --release -o ./vial-agent`.
 
@@ -80,13 +80,27 @@ Version 0.1.0 ran Linux machines through Lima. Version 0.2.0 does not list them.
 	./vial status
 	./vial ui
 
-The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Run `./vial stop` to shut down the default machine and keep its disk.
+The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Without Lima, Vial forwards UDP ports too, and containers reach your computer at `host.docker.internal`. Run `./vial stop` to shut down the default machine and keep its disk.
+
+## Try macOS without Lima
+
+Vial can run machines directly on Apple's Virtualization framework. Release v0.2.0 does not have this engine yet, so [build Vial from source](#build-from-source).
+
+	export VIAL_ENGINE=native
+	./vial start
+	./vial ui
+
+Each engine shows only its own machines. A panel keeps the engine that it started with, so quit the panel before you switch. Run `unset VIAL_ENGINE` to go back to Lima.
+
+- Machines live in `~/.local/share/vial/vms`. Vial keeps that folder out of Time Machine, because each backup would copy whole disks.
+- Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
+- On Apple silicon, containers run images for `arm64` only.
 
 ## Work with profiles
 
 Each profile has its own disk and Docker socket. A new profile gets 4 processor cores, 8 GiB of memory, and a 60 GiB disk. Pass resource flags to `vial start` to configure a new profile or resize a stopped one. Disks only grow.
 
-Vial reserves a little over 1% of each disk for the system so a machine still boots after a container fills the rest. Each new container keeps at most 30 MiB of logs by default. To change that limit, edit `/etc/docker/daemon.json` inside the machine and restart it. Vial never overwrites that file.
+Vial reserves a little over 1% of each disk for the system so a machine still boots after a container fills the rest. Each new container keeps at most 30 MiB of logs by default. To change that limit, edit `/etc/docker/daemon.json` inside the machine and restart it. Vial keeps your changes to that file.
 
 	./vial start build --cpu 2 --memory 4 --disk 30
 	./vial docker --profile build ps
@@ -106,7 +120,9 @@ Vial shares no host directories by default. Pass `--mount` to share a writable d
 	./vial stop dev
 	./vial start dev --mount "$PWD" --mount /path/to/data
 
-On Linux, files in a shared directory always belong to your user, so a container cannot change their owner. A database image that starts as root fails there. Keep its data in a Docker volume, or run it as your user.
+On macOS, a container can see an old or cut-off version of a shared file for a few seconds after you change it.
+
+A Docker volume is the safest place for the data of a database. On Linux, files in a shared directory always belong to your user, so a container cannot change their owner. A database image that starts as root fails there. Run it as your user. On macOS, the same image works as root and fails with `--user`.
 
 	./vial docker --profile dev run -d --user "$(id -u):$(id -g)" -v "$PWD/data:/var/lib/postgresql/data" -e POSTGRES_PASSWORD=example postgres:17-alpine
 
@@ -117,7 +133,7 @@ Run `./vial --help` for all commands. On Linux, Vial stores native profiles in `
 	./vial autostart build
 	./vial autostart build --off
 
-The machine starts each time you log in. `vial status` reports when autostart is enabled. When you log out, the machine shuts down within your system's logout timeout. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before running `--off`. On Linux, Vial registers a systemd user service. On macOS, Lima registers a launch agent.
+The machine starts each time you log in. `vial status` reports when autostart is enabled. When you log out, the machine shuts down within your system's logout timeout. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before running `--off`. On Linux, Vial registers a systemd user service. On macOS, Lima or Vial registers a launch agent.
 
 ## Run Kubernetes
 
@@ -133,7 +149,7 @@ Vial leaves `~/.kube/config` untouched. For tools such as Helm, export the kubec
 
 	export KUBECONFIG="$HOME/.local/share/vial/vms/dev/kubeconfig.yaml"
 
-On macOS, `vial status dev` points to `$HOME/.lima/vial-dev/kubeconfig.yaml`.
+With Lima, `vial status dev` points to `$HOME/.lima/vial-dev/kubeconfig.yaml`.
 
 `--off` stops Kubernetes and frees its memory. Run `vial kubernetes dev` again to restore your workloads.
 
@@ -147,7 +163,9 @@ Every second, `vial-agent` writes processor, memory, disk, and per-container usa
 
 `vial history` shows the last 10 minutes by default in your local time zone. It marks crashes, clean shutdowns, recording gaps, clock jumps, and out-of-memory kills.
 
-On Linux, `vial-agent` communicates over an authenticated `AF_VSOCK` channel. It handles metrics, history, Docker socket forwarding, port forwarding, and guest shells. On macOS, Vial sends `vial-agent.tar` and the guest links it at start. The agent stores container names and usage numbers, never commands, environment variables, or logs. It preallocates at most 64 MiB on disk so a full filesystem does not stop recording. `vial delete` removes the recording with the machine.
+Without Lima, `vial-agent` communicates over an authenticated `AF_VSOCK` channel. It handles metrics, history, Docker socket forwarding, port forwarding, and guest shells. On macOS, Vial sends `vial-agent.tar` and the guest links it at start. The agent stores container names and usage numbers, never commands, environment variables, or logs. It preallocates at most 64 MiB on disk so a full filesystem does not stop recording. `vial delete` removes the recording with the machine.
+
+Without Lima, Vial also keeps the console output of the previous run in `~/.local/share/vial/vms/<profile>/serial.log.old`. Read it after the guest's kernel has crashed.
 
 ## Use plain docker commands
 

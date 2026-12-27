@@ -2,10 +2,20 @@ namespace agent
 
 const CIDATA_MOUNT: str = "/mnt/cidata"
 const HOSTS_FILE: str = "/etc/hosts"
-const HOST_ALIAS: str = "10.0.2.2 host.docker.internal"
+const HOST_ALIAS: str = "$HOST_ADDRESS host.docker.internal"
 const RESOLVED_DIR: str = "/etc/systemd/resolved.conf.d"
-const RESOLVED_CONF: str = "/etc/systemd/resolved.conf.d/vial.conf"
 const RESOLVED_BODY: str = "[Resolve]\nDNSStubListenerExtra=172.17.0.1\n"
+// Ubuntu installs its security updates in the background. Until they are in, the guest would refuse its power button.
+const LOGIND_DIR: str = "/etc/systemd/logind.conf.d"
+const LOGIND_BODY: str = "[Login]\nPowerKeyIgnoreInhibited=yes\n"
+// A service that has just started can miss its stop. Ubuntu would wait 90 seconds for it, but Vial gives the whole guest 50 on macOS. Docker needs 15.
+const SYSTEM_DIR: str = "/etc/systemd/system.conf.d"
+const SYSTEM_BODY: str = "[Manager]\nDefaultTimeoutStopSec=20s\n"
+// After an update of the C library, Ubuntu would restart this agent and so end every open connection.
+const NEEDRESTART_DIR: str = "/etc/needrestart/conf.d"
+const NEEDRESTART_BODY: str = r#"$nrconf{override_rc}{qr(^vial-agent)} = 0;"#
+const DOCKER_CONF: str = "/etc/docker/daemon.json"
+const DOCKER_DNS: str = "  \"dns\": [\"172.17.0.1\"],\n"
 const TOKEN_FILE: str = "/run/vial/token"
 
 fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
@@ -17,6 +27,20 @@ fn run_quiet(move argv: Vec<str>) -> bool needs { std.sys.Process } {
     }
 }
 
+/// Writes a file of settings that is Vial's own. Answers with false if it was there already.
+fn set_conf(dir: str, body: str) -> bool needs { std.sys.Fs } {
+    let path = "$dir/vial.conf"
+    read(path) != body && (try std.sys.Fs.make_dir_all(dir)).is_ok() && (try std.sys.Fs.write_atomic(path, std.bytes.of_str(body).view_of())).is_ok()
+}
+
+/// Lets the guest shut down in the time that Vial gives it, lets Ubuntu's updates go on after a power cut, and lets this agent run on during them.
+fn adjust_ubuntu() needs { std.sys.Fs, std.sys.Process } {
+    let stops = set_conf(SYSTEM_DIR, SYSTEM_BODY)
+    if set_conf(REPAIR_DIR, REPAIR_BODY) || stops { let _ = run_quiet(["systemctl", "daemon-reload"]) }
+    if set_conf(LOGIND_DIR, LOGIND_BODY) { let _ = run_quiet(["systemctl", "reload", "systemd-logind"]) }
+    let _ = set_conf(NEEDRESTART_DIR, NEEDRESTART_BODY)
+}
+
 fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
     let text = read(HOSTS_FILE)
     if !text.contains("host.docker.internal") {
@@ -25,13 +49,26 @@ fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
         next.push("$HOST_ALIAS\n")
         let _ = (try std.sys.Fs.write_atomic(HOSTS_FILE, std.bytes.of_str(next).view_of())).is_ok()
     }
-    if read(RESOLVED_CONF) != RESOLVED_BODY {
-        if (try std.sys.Fs.make_dir_all(RESOLVED_DIR)).is_ok() {
-            if (try std.sys.Fs.write_atomic(RESOLVED_CONF, std.bytes.of_str(RESOLVED_BODY).view_of())).is_ok() {
-                let _ = run_quiet(["systemctl", "restart", "systemd-resolved"])
-            }
-        }
-    }
+    if set_conf(RESOLVED_DIR, RESOLVED_BODY) { let _ = run_quiet(["systemctl", "restart", "systemd-resolved"]) }
+}
+
+/// Docker's own name for the computer, `host-gateway`, means the guest unless this says otherwise. This leaves a file
+/// alone that Vial has not written.
+fn with_host_gateway(conf: str) -> str {
+    if conf.contains("host-gateway") { return conf.clone() }
+    conf.replace(DOCKER_DNS, "$DOCKER_DNS  \"host-gateway-ips\": [\"$HOST_ADDRESS\"],\n")
+}
+
+fn ensure_host_gateway() needs { std.sys.Fs } {
+    let conf = read(DOCKER_CONF)
+    let next = with_host_gateway(conf)
+    if next != conf { let _ = (try std.sys.Fs.write_atomic(DOCKER_CONF, std.bytes.of_str(next).view_of())).is_ok() }
+}
+
+/// By default, a Linux socket has room for 92 waiting datagrams of 1,400 bytes. Longer bursts then lose some of them in
+/// Docker's proxy and again in this agent.
+fn make_room_for_datagrams() needs { std.sys.Process, std.sys.Stdio } {
+    if !run_quiet(["sysctl", "-q", "net.core.rmem_default=4194304"]) { log("cannot make room for datagrams") }
 }
 
 fn parse_mount_specs(text: str) -> Vec<(str, str)> {
@@ -51,7 +88,10 @@ fn already_mounted(target: str) -> bool needs { std.sys.Process } {
     run_quiet(["mountpoint", "-q", target.clone()])
 }
 
-fn mount_9p(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// Apple's framework shares folders over virtiofs, and QEMU over 9p.
+fn on_apple() -> bool needs { std.sys.Fs } { read("/sys/class/dmi/id/sys_vendor").trim() == "Apple Inc." }
+
+fn mount_share(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if already_mounted(target) { return true }
     if (try std.sys.Fs.make_dir_all(target)).is_err() {
         log("cannot create mount point $target")
@@ -59,7 +99,8 @@ fn mount_9p(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, 
     }
     // SQLite's write-ahead log needs shared memory maps, and cache=mmap allows them. directio keeps other reads and
     // writes out of that cache, so the computer and the machine see each other's changes at once.
-    let ok = run_quiet(["mount", "-t", "9p", "-o", "trans=virtio,version=9p2000.L,msize=1048576,cache=mmap,directio", tag.clone(), target.clone()])
+    let (kind, options) = if on_apple() { ("virtiofs", "rw") } else { ("9p", "trans=virtio,version=9p2000.L,msize=1048576,cache=mmap,directio") }
+    let ok = run_quiet(["mount", "-t", kind.clone(), "-o", options.clone(), tag.clone(), target.clone()])
     if !ok { log("cannot mount $tag at $target") }
     ok
 }
@@ -80,6 +121,9 @@ fn read_agent_token() -> str needs { std.sys.Fs, std.sys.Env } {
 
 fn setup_guest_runtime() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     ensure_host_alias()
+    ensure_host_gateway()
+    make_room_for_datagrams()
+    adjust_ubuntu()
     let all_ok = true
     if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return true }
     let mounted_here = !already_mounted(CIDATA_MOUNT) && run_quiet(["mount", "-o", "ro", "LABEL=cidata", CIDATA_MOUNT])
@@ -87,7 +131,7 @@ fn setup_guest_runtime() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.St
         save_agent_token(read("$CIDATA_MOUNT/vial-token"))
         let specs = parse_mount_specs(read("$CIDATA_MOUNT/vial-mounts"))
         for (tag, target) in specs {
-            if !mount_9p(tag, target) { all_ok = false }
+            if !mount_share(tag, target) { all_ok = false }
         }
         if mounted_here { let _ = run_quiet(["umount", CIDATA_MOUNT]) }
     }

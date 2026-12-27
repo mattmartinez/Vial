@@ -26,9 +26,9 @@ const KIND_CONTROL: u8 = 1
 const KIND_TCP: u8 = 2
 const KIND_DOCKER: u8 = 3
 const KIND_EXEC: u8 = 4
+const KIND_SPARE: u8 = 5
 
 const HANDSHAKE_TIMEOUT_NS: u64 = 2_000_000_000
-const DIAL_TIMEOUT_NS: u64 = 2_000_000_000
 const EXEC_WORKERS: u64 = 16
 const MAX_EXEC_LINE: u64 = 131_072
 
@@ -43,40 +43,15 @@ struct ExecJob {
     tail: Vec<u8>
 }
 
-struct Pending {
-    active: bool = false
-    raw: i32 = -1
-    deadline: u64 = 0
-    buf: std.bytes.Bytes = std.bytes.Bytes.new()
-}
-
-struct PendingPool {
-    tok_base: u64
-    cap: u64
-    max_line: u64
-    kind: u8
-    active: u64 = 0
-    slots: Vec<Pending> = []
-}
-
-struct Dialing {
-    active: bool = false
-    client_raw: i32 = -1
-    target_raw: i32 = -1
-    port: u16 = 0
-    tried_v6: bool = false
-    deadline: u64 = 0
-    tail: Vec<u8> = []
-}
-
 struct ServeState {
     token: str = ""
-    docker_pool: PendingPool = PendingPool { tok_base: TOK_DOCK_PEND_BASE, cap: MAX_DOCK_PENDING, max_line: 256, kind: KIND_DOCKER }
-    ctrl_pool: PendingPool = PendingPool { tok_base: TOK_CTRL_PEND_BASE, cap: MAX_CTRL_PENDING, max_line: 256, kind: KIND_CONTROL }
-    tcp_pool: PendingPool = PendingPool { tok_base: TOK_TCP_PEND_BASE, cap: MAX_TCP_PENDING, max_line: 256, kind: KIND_TCP }
-    exec_pool: PendingPool = PendingPool { tok_base: TOK_EXEC_PEND_BASE, cap: MAX_EXEC_PENDING, max_line: MAX_EXEC_LINE, kind: KIND_EXEC }
-    dialing: Vec<Dialing> = []
-    dialing_active: u64 = 0
+    docker_pool: vm.LinePool = vm.LinePool.new(TOK_DOCK_PEND_BASE, MAX_DOCK_PENDING, 256)
+    ctrl_pool: vm.LinePool = vm.LinePool.new(TOK_CTRL_PEND_BASE, MAX_CTRL_PENDING, 256)
+    tcp_pool: vm.LinePool = vm.LinePool.new(TOK_TCP_PEND_BASE, MAX_TCP_PENDING, 256)
+    exec_pool: vm.LinePool = vm.LinePool.new(TOK_EXEC_PEND_BASE, MAX_EXEC_PENDING, MAX_EXEC_LINE)
+    dialer: vm.Dialer = vm.Dialer.new(TOK_DIAL_BASE, MAX_DIALING)
+    host: HostSide = HostSide {}
+    udp: UdpSide = UdpSide {}
     docker_relay: vm.Relay = vm.Relay.with_limits(DOCKER_RELAY_BASE, 128)
     port_relay: vm.Relay = vm.Relay.with_limits(PORT_RELAY_BASE, 512)
     docker_armed: bool = true
@@ -88,6 +63,8 @@ struct ServeState {
     before: Counters = Counters {}
     last: Option<Reading> = .None
     nat_ports: Vec<u16> = []
+    nat_udp: Vec<u16> = []
+    udp_before: Vec<vm.UdpSocket> = []
     turn: u64 = 0
     known_err: str = ""
 }
@@ -99,15 +76,17 @@ fn sync_agent_budgets(mut st: ServeState) needs { std.sys.Fs } {
     st.port_relay.set_max_slots(pmax)
 }
 
-fn read_nat_ports() -> Vec<u16> needs { std.sys.Fs, std.sys.Process } {
-    if !(std.sys.Fs.exists("/etc/rancher/k3s/k3s.yaml") ?? false) { return [] }
+fn read_nat_ports() -> (Vec<u16>, Vec<u16>) needs { std.sys.Fs, std.sys.Process } {
+    if !(std.sys.Fs.exists("/etc/rancher/k3s/k3s.yaml") ?? false) { return ([], []) }
     let cmd = std.sys.argv_command(["iptables-save", "-t", "nat"])
     cmd.stdout = .Capture
     match try std.sys.Process.run_status(cmd) {
-        .Ok(r) if r.status is .Code { code: 0 } => vm.parse_nat_ports(r.stdout),
-        _ => [],
+        .Ok(r) if r.status is .Code { code: 0 } => (vm.parse_nat_ports(r.stdout, "tcp"), vm.parse_nat_ports(r.stdout, "udp")),
+        _ => ([], []),
     }
 }
+
+fn read_udp_sockets() -> Vec<vm.UdpSocket> needs { std.sys.Fs } { vm.udp_sockets(read("/proc/net/udp"), read("/proc/net/udp6")) }
 
 fn send_text_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Net, std.sys.Fs } {
     defer std.sys.close_quiet(move fd)
@@ -118,11 +97,33 @@ fn send_text_and_close(move fd: std.os.Fd, text: str) needs { std.sys.Net, std.s
     } catch { std.sys.IoError { .. } => false }
 }
 
-fn hist_worker(jobs: std.sync.Channel<HistJob>) needs { std.sys.Fs, std.sys.Net } {
+/// Passes on what a command prints, and answers with its exit code.
+fn send_output(fd: std.os.Fd, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Net.set_nonblocking(fd, false)?
+    let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true })?
+    reset_pid_oom_score(child.pid())
+    let part = std.bytes.Bytes.new()
+    while ((try child.read_stdout_some(mut part)).ok() ?? 0) > 0 {
+        if (try std.sys.Net.send(fd, part.view_of())).is_err() { child.abort(); return 0 }
+        part.clear()
+    }
+    exit_code(child.wait()?)
+}
+
+/// Reads the recording in another process. A whole day of it takes 300 MB for a moment, and this process would keep them.
+fn hist_worker(jobs: std.sync.Channel<HistJob>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Stdio } {
     while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
         let fd = std.os.from_raw(job.raw)
-        let reply = history_reply(job.line)
-        send_text_and_close(move fd, reply)
+        let problem = match history_command(job.line) {
+            .Ok(argv) => match try send_output(fd, argv) {
+                .Ok(0) => "",
+                .Ok(1) => "nothing is recorded yet",
+                .Ok(code) => { log("the history command failed with exit code $code"); "" },
+                .Err(e) => { log("cannot run the history command: ${std.sys.IoKind.message(e.kind)}"); "" },
+            },
+            .Err(problem) => problem,
+        }
+        if problem.is_empty() { std.sys.close_quiet(move fd) } else { send_text_and_close(move fd, "err $problem\n") }
     }
 }
 
@@ -144,43 +145,14 @@ fn strip_auth_prefix(line: str, expected: str) -> Option<str> {
     .Some(trimmed[idx + 1..trimmed.len()].trim())
 }
 
-fn close_pool_slot(mut poller: std.sys.Poller, mut pool: PendingPool, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
-    if slot >= pool.slots.len() || !pool.slots[slot].active { return }
-    pool.slots[slot].active = false
-    if pool.active > 0 { pool.active -= 1 }
-    let raw = pool.slots[slot].raw
-    pool.slots[slot].raw = -1
-    vm.deregister_and_close(mut poller, raw)
-    pool.slots[slot].buf.clear()
-}
-
-fn close_pool_all(mut poller: std.sys.Poller, mut pool: PendingPool) needs { std.sys.Poll, std.sys.Fs } {
-    for i in 0..pool.slots.len() { close_pool_slot(mut poller, mut pool, i) }
-}
-
-fn close_dialing(mut st: ServeState, mut poller: std.sys.Poller, slot: u64, send_err: bool) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    if slot >= st.dialing.len() || !st.dialing[slot].active { return }
-    st.dialing[slot].active = false
-    if st.dialing_active > 0 { st.dialing_active -= 1 }
-    let traw = st.dialing[slot].target_raw
-    st.dialing[slot].target_raw = -1
-    vm.deregister_and_close(mut poller, traw)
-    let craw = st.dialing[slot].client_raw
-    st.dialing[slot].client_raw = -1
-    if craw >= 0 {
-        let client = std.os.from_raw(craw)
-        if send_err { send_text_and_close(move client, "err\n") }
-        else { std.sys.close_quiet(move client) }
-    }
-    st.dialing[slot].tail.clear()
-}
-
-fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    close_pool_all(mut poller, mut st.docker_pool)
-    close_pool_all(mut poller, mut st.ctrl_pool)
-    close_pool_all(mut poller, mut st.tcp_pool)
-    close_pool_all(mut poller, mut st.exec_pool)
-    for i in 0..st.dialing.len() { close_dialing(mut st, mut poller, i, false) }
+fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    st.docker_pool.close_all(mut poller)
+    st.ctrl_pool.close_all(mut poller)
+    st.tcp_pool.close_all(mut poller)
+    st.exec_pool.close_all(mut poller)
+    st.dialer.close_all(mut poller)
+    close_host_side(mut st.host, mut poller)
+    close_udp(mut st.udp, mut poller)
     if st.docker_relay.active_count() > 0 { st.docker_relay.close_all(mut poller) }
     if st.port_relay.active_count() > 0 { st.port_relay.close_all(mut poller) }
 }
@@ -190,6 +162,13 @@ priv fn set_serve_armed(mut poller: std.sys.Poller, ln: std.os.Fd, tok: u64, wan
     armed = vm.set_fd_armed(mut poller, ln.borrow().raw_fd(), tok, want)
 }
 
+fn wants_docker(st: ServeState) -> bool { st.docker_pool.has_room() && st.docker_relay.has_room(st.docker_pool.active_count()) }
+
+/// Connections that will join the relay for ports once they are ready.
+fn ports_coming(st: ServeState) -> u64 { st.tcp_pool.active_count() + st.dialer.active_count() + st.host.callers.len() + st.host.welcome.len() }
+
+fn wants_tcp(st: ServeState) -> bool { st.tcp_pool.has_room() && st.dialer.has_room() && st.port_relay.has_room(ports_coming(st)) }
+
 fn sync_serve_listeners(
     mut st: ServeState,
     mut poller: std.sys.Poller,
@@ -198,7 +177,7 @@ fn sync_serve_listeners(
     tcp_ln: std.os.Fd,
     exec_ln: std.os.Fd,
 ) needs { std.sys.Poll, std.sys.Stdio } {
-    let want_dock = st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_room(st.docker_pool.active)
+    let want_dock = wants_docker(st)
     set_serve_armed(mut poller, docker_ln, TOK_DOCKER, want_dock, mut st.docker_armed)
     if !want_dock && !st.docker_paused_logged {
         log("docker relay limit reached; pausing accepts")
@@ -207,10 +186,9 @@ fn sync_serve_listeners(
         st.docker_paused_logged = false
     }
 
-    let want_ctrl = st.ctrl_pool.active < st.ctrl_pool.cap
-    set_serve_armed(mut poller, control_ln, TOK_CONTROL, want_ctrl, mut st.ctrl_armed)
+    set_serve_armed(mut poller, control_ln, TOK_CONTROL, st.ctrl_pool.has_room(), mut st.ctrl_armed)
 
-    let want_tcp = st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_room(st.tcp_pool.active + st.dialing_active)
+    let want_tcp = wants_tcp(st)
     set_serve_armed(mut poller, tcp_ln, TOK_TCP, want_tcp, mut st.tcp_armed)
     if !want_tcp && !st.port_paused_logged {
         log("port forward limit reached; pausing accepts")
@@ -219,118 +197,24 @@ fn sync_serve_listeners(
         st.port_paused_logged = false
     }
 
-    let want_exec = st.exec_pool.active < st.exec_pool.cap
-    set_serve_armed(mut poller, exec_ln, TOK_EXEC, want_exec, mut st.exec_armed)
+    set_serve_armed(mut poller, exec_ln, TOK_EXEC, st.exec_pool.has_room(), mut st.exec_armed)
+    arm_host_queue(mut st, mut poller)
 }
 
-fn add_pool_client(mut poller: std.sys.Poller, mut pool: PendingPool, move fd: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() {
-        std.sys.close_quiet(move fd)
-        return
-    }
-    let slot: u64 = pool.cap
-    for i in 0..pool.slots.len() {
-        if !pool.slots[i].active { slot = i; break }
-    }
-    if slot == pool.cap {
-        if pool.slots.len() >= pool.cap {
-            std.sys.close_quiet(move fd)
-            return
-        }
-        slot = pool.slots.len()
-        pool.slots.push(Pending {})
-    }
-    let raw = std.os.into_raw(move fd)
-    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: pool.tok_base + slot }, std.sys.Interest.of(.Readable))).is_err() {
-        std.sys.close_quiet(std.os.from_raw(raw))
-        return
-    }
-    pool.slots[slot] = Pending { active: true, raw: raw, deadline: now + HANDSHAKE_TIMEOUT_NS, buf: std.bytes.Bytes.new() }
-    pool.active += 1
-}
-
-fn finish_tcp_relay(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, move target: std.os.Fd, tail: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let ok = try {
+/// Tells the computer how its request for a port went, and connects both if something answers there.
+fn finish_dial(mut st: ServeState, mut poller: std.sys.Poller, done: Option<vm.Dialed>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let .Some(d) = done else { return }
+    let client = std.os.from_raw(d.asker)
+    if d.target < 0 { send_text_and_close(move client, "err\n"); return }
+    let target = std.os.from_raw(d.target)
+    let told = try {
         std.sys.Net.set_nonblocking(client, false)?
         std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())?
-        if tail.len > 0 { std.sys.Net.send(target, tail)? }
         true
     } catch { std.sys.IoError { .. } => false }
-    if !ok {
-        std.sys.close_quiet(move client)
-        std.sys.close_quiet(move target)
-        return
-    }
-    let _ = (try st.port_relay.add(mut poller, move client, move target)).is_ok()
-}
-
-fn start_loopback_dial(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, port: u16, tried_v6: bool, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let addr = if tried_v6 {
-        std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: port }
-    } else {
-        std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }
-    }
-    match try std.sys.Net.connect_start(addr) {
-        .Ok(.Connected { fd: target }) => finish_tcp_relay(mut st, mut poller, move client, move target, tail.view_of()),
-        .Ok(.InProgress { fd: target }) => {
-            let slot: u64 = MAX_DIALING
-            for i in 0..st.dialing.len() {
-                if !st.dialing[i].active { slot = i; break }
-            }
-            if slot == MAX_DIALING {
-                if st.dialing.len() >= MAX_DIALING {
-                    std.sys.close_quiet(move target)
-                    send_text_and_close(move client, "err\n")
-                    return
-                }
-                slot = st.dialing.len()
-                st.dialing.push(Dialing {})
-            }
-            let traw = std.os.into_raw(move target)
-            if (try std.sys.Poll.register(mut poller, traw, std.sys.Token { raw: TOK_DIAL_BASE + slot }, std.sys.Interest.of(.Writable))).is_err() {
-                std.sys.close_quiet(std.os.from_raw(traw))
-                send_text_and_close(move client, "err\n")
-                return
-            }
-            st.dialing[slot] = Dialing {
-                active: true, client_raw: std.os.into_raw(move client), target_raw: traw,
-                port: port, tried_v6: tried_v6, deadline: now + DIAL_TIMEOUT_NS, tail: tail
-            }
-            st.dialing_active += 1
-        },
-        .Err(_) => {
-            if !tried_v6 { start_loopback_dial(mut st, mut poller, move client, port, true, move tail, now) }
-            else { send_text_and_close(move client, "err\n") }
-        },
-    }
-}
-
-fn step_dialing(mut st: ServeState, mut poller: std.sys.Poller, slot: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if slot >= st.dialing.len() || !st.dialing[slot].active { return }
-    let craw = st.dialing[slot].client_raw
-    let traw = st.dialing[slot].target_raw
-    let port = st.dialing[slot].port
-    let tried_v6 = st.dialing[slot].tried_v6
-    let tail = st.dialing[slot].tail.clone()
-    st.dialing[slot].active = false
-    st.dialing[slot].client_raw = -1
-    st.dialing[slot].target_raw = -1
-    st.dialing[slot].tail.clear()
-    if st.dialing_active > 0 { st.dialing_active -= 1 }
-    let _ = (try std.sys.Poll.deregister(mut poller, traw)).is_ok()
-
-    let target = std.os.from_raw(traw)
-    let client = std.os.from_raw(craw)
-    if (try std.sys.Net.connect_finish(target)).is_ok() {
-        finish_tcp_relay(mut st, mut poller, move client, move target, tail.view_of())
-        return
-    }
+    if told { st.port_relay.join(mut poller, move client, move target, d.tail.view_of()); return }
+    std.sys.close_quiet(move client)
     std.sys.close_quiet(move target)
-    if !tried_v6 {
-        start_loopback_dial(mut st, mut poller, move client, port, true, move tail, now)
-    } else {
-        send_text_and_close(move client, "err\n")
-    }
 }
 
 fn connect_docker_relay(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, tail: [u8]) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
@@ -338,19 +222,7 @@ fn connect_docker_relay(mut st: ServeState, mut poller: std.sys.Poller, move cli
         .Ok(fd) => fd,
         .Err(_) => { std.sys.close_quiet(move client); return },
     }
-    if tail.len > 0 && (try std.sys.Net.send(target, tail)).is_err() {
-        std.sys.close_quiet(move client)
-        std.sys.close_quiet(move target)
-        return
-    }
-    let _ = (try st.docker_relay.add(mut poller, move client, move target)).is_ok()
-}
-
-fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
-    for i in 0..buf.len() {
-        if buf.byte(i) == 10 { return .Some(i) }
-    }
-    .None
+    st.docker_relay.join(mut poller, move client, move target, tail)
 }
 
 fn dispatch_exec_line(
@@ -386,6 +258,25 @@ fn dispatch_exec_line(
     }
 }
 
+/// Lets a connection of the relay end in this process: for the datagrams of all UDP ports, for a command, or for control.
+/// The reader of an answer may then stop for as long as it likes.
+fn open_session(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, kind: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    let .Ok((outer, inner)) = try std.sys.Unix.pair() else { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
+    if kind == "udp" { open_udp(mut st.udp, mut poller, move inner) }
+    else if kind == "exec" { st.exec_pool.add(mut poller, move inner, now + HANDSHAKE_TIMEOUT_NS) }
+    else { st.ctrl_pool.add(mut poller, move inner, now + HANDSHAKE_TIMEOUT_NS) }
+    finish_dial(mut st, mut poller, .Some(vm.Dialed { asker: raw, target: std.os.into_raw(move outer), tail: tail }))
+}
+
+/// Connects the computer to the TCP port that it asks for, or to this agent itself.
+fn dispatch_port(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, want: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    if want == "udp" || want == "exec" || want == "control" { open_session(mut st, mut poller, raw, want, move tail, now); return }
+    let port = std.num.parse_u64(want) ?? 0
+    if port < 1 || port > 65535 { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
+    let done = st.dialer.start(mut poller, raw, port.to_u16(), tail, now)
+    finish_dial(mut st, mut poller, done)
+}
+
 fn dispatch_pending(
     mut st: ServeState,
     mut poller: std.sys.Poller,
@@ -410,16 +301,17 @@ fn dispatch_pending(
         connect_docker_relay(mut st, mut poller, std.os.from_raw(raw), tail.view_of())
         return
     }
+    if kind == KIND_SPARE {
+        if st.token.is_empty() || !vm.token_eq(line.trim(), st.token) { std.sys.close_quiet(std.os.from_raw(raw)); return }
+        st.host.spares.push(raw)
+        ask_computer(mut st.host, mut poller)
+        return
+    }
     let .Some(payload) = strip_auth_prefix(line, st.token) else {
         send_text_and_close(std.os.from_raw(raw), "err unauthorized\n")
         return
     }
-    if kind == KIND_TCP {
-        let port_u64 = std.num.parse_u64(payload) ?? 0
-        if port_u64 < 1 || port_u64 > 65535 { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
-        start_loopback_dial(mut st, mut poller, std.os.from_raw(raw), port_u64.to_u16(), false, move tail, now)
-        return
-    }
+    if kind == KIND_TCP { dispatch_port(mut st, mut poller, raw, payload, move tail, now); return }
     if payload.starts_with("history ") {
         if std.sync.Channel.try_send(hist_q, HistJob { raw: raw, line: payload }) is .Err(_) {
             send_text_and_close(std.os.from_raw(raw), "err busy\n")
@@ -431,49 +323,9 @@ fn dispatch_pending(
         return
     }
     let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())
-    let reply = control_reply(payload, st.last, ports.view_of())
+    let udp = vm.merge_ports(vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of()).view_of(), st.nat_udp.view_of())
+    let reply = control_reply(payload, st.last, ports.view_of(), udp.view_of())
     send_text_and_close(std.os.from_raw(raw), reply)
-}
-
-struct ReadyLine {
-    kind: u8
-    raw: i32
-    line: str
-    tail: Vec<u8>
-}
-
-fn step_pool_slot(mut poller: std.sys.Poller, mut pool: PendingPool, slot: u64) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if slot >= pool.slots.len() || !pool.slots[slot].active { return .None }
-    let raw = pool.slots[slot].raw
-    let fd = std.os.from_raw(raw)
-    let room = less(pool.max_line, pool.slots[slot].buf.len())
-    let read_res = try std.sys.Net.recv_upto(fd, mut pool.slots[slot].buf, room)
-    let _ = std.os.into_raw(move fd)
-    let hit_eof = match read_res {
-        .Ok(0) => true,
-        .Ok(_) => false,
-        .Err(e) => !(e.kind is .WouldBlock),
-    }
-    let nl = find_newline(pool.slots[slot].buf)
-    if nl is .None {
-        if hit_eof || pool.slots[slot].buf.len() >= pool.max_line {
-            close_pool_slot(mut poller, mut pool, slot)
-        }
-        return .None
-    }
-    let idx = nl ?? 0
-    let parsed_line = (try pool.slots[slot].buf.to_str_range(0, idx)).ok()
-    let tail: Vec<u8> = []
-    if idx + 1 < pool.slots[slot].buf.len() {
-        for b in pool.slots[slot].buf.view_range(idx + 1, pool.slots[slot].buf.len()) { tail.push(b) }
-    }
-    pool.slots[slot].active = false
-    pool.slots[slot].raw = -1
-    pool.slots[slot].buf.clear()
-    if pool.active > 0 { pool.active -= 1 }
-    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
-    let .Some(line) = parsed_line else { std.sys.close_quiet(std.os.from_raw(raw)); return .None }
-    .Some(ReadyLine { kind: pool.kind, raw: raw, line: line, tail: tail })
 }
 
 fn accept_allowed(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Fs, VsockListenSys } {
@@ -487,10 +339,10 @@ fn accept_allowed(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.s
     }
 }
 
-fn accept_into_pool(mut poller: std.sys.Poller, mut pool: PendingPool, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
-    while pool.active < pool.cap {
+fn accept_into_pool(mut poller: std.sys.Poller, mut pool: vm.LinePool, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
+    while pool.has_room() {
         let .Some(client) = accept_allowed(ln) else { break }
-        add_pool_client(mut poller, mut pool, move client, now)
+        pool.add(mut poller, move client, now + HANDSHAKE_TIMEOUT_NS)
     }
 }
 
@@ -507,43 +359,35 @@ fn record_tick(mut st: ServeState, queue: std.sync.Channel<Line>, stopped: bool)
     let _ = std.sync.Channel.try_send(queue, Line { text: "$text\n", flush: flush })
     st.before = now
     st.last = .Some(reading)
-    if !stopped { st.nat_ports = read_nat_ports() }
+    if stopped { return }
+    let (tcp, udp) = read_nat_ports()
+    st.nat_ports = tcp
+    st.nat_udp = udp
+    st.udp_before = read_udp_sockets()
+    route_host(mut st.host)
 }
 
-fn sweep_pool(mut poller: std.sys.Poller, mut pool: PendingPool, now: u64) needs { std.sys.Poll, std.sys.Fs } {
-    for i in 0..pool.slots.len() {
-        if pool.slots[i].active && now >= pool.slots[i].deadline {
-            close_pool_slot(mut poller, mut pool, i)
-        }
-    }
+fn sweep_serve(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    st.docker_pool.sweep(mut poller, now)
+    st.ctrl_pool.sweep(mut poller, now)
+    st.tcp_pool.sweep(mut poller, now)
+    st.exec_pool.sweep(mut poller, now)
+    for raw in st.dialer.sweep(mut poller, now) { send_text_and_close(std.os.from_raw(raw), "err\n") }
+    sweep_host_side(mut st.host, mut poller, now)
+    sweep_udp(mut st.udp, mut poller, now)
+    let stuck = st.docker_relay.tick(mut poller, now) + st.port_relay.tick(mut poller, now)
+    if stuck > 0 { log("closed connections that one side had left and the other one no longer read: $stuck") }
 }
 
-fn sweep_serve(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Net, std.sys.Fs } {
-    sweep_pool(mut poller, mut st.docker_pool, now)
-    sweep_pool(mut poller, mut st.ctrl_pool, now)
-    sweep_pool(mut poller, mut st.tcp_pool, now)
-    sweep_pool(mut poller, mut st.exec_pool, now)
-    for i in 0..st.dialing.len() {
-        if st.dialing[i].active && now >= st.dialing[i].deadline {
-            close_dialing(mut st, mut poller, i, true)
-        }
-    }
-}
-
-fn dispatch_pool_event(mut st: ServeState, mut poller: std.sys.Poller, tok: u64) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if tok >= TOK_DOCK_PEND_BASE && tok < TOK_DOCK_PEND_BASE + MAX_DOCK_PENDING {
-        return step_pool_slot(mut poller, mut st.docker_pool, tok - TOK_DOCK_PEND_BASE)
-    }
-    if tok >= TOK_CTRL_PEND_BASE && tok < TOK_CTRL_PEND_BASE + MAX_CTRL_PENDING {
-        return step_pool_slot(mut poller, mut st.ctrl_pool, tok - TOK_CTRL_PEND_BASE)
-    }
-    if tok >= TOK_TCP_PEND_BASE && tok < TOK_TCP_PEND_BASE + MAX_TCP_PENDING {
-        return step_pool_slot(mut poller, mut st.tcp_pool, tok - TOK_TCP_PEND_BASE)
-    }
-    if tok >= TOK_EXEC_PEND_BASE && tok < TOK_EXEC_PEND_BASE + MAX_EXEC_PENDING {
-        return step_pool_slot(mut poller, mut st.exec_pool, tok - TOK_EXEC_PEND_BASE)
-    }
-    .None
+/// Reads from a connection that owes a line. Answers with the line once it is there, and with the kind of connection.
+fn step_pools(mut st: ServeState, mut poller: std.sys.Poller, tok: u64) -> Option<(u8, vm.ReadyLine)> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let (kind, ready) = if st.docker_pool.owns(tok) { (KIND_DOCKER, st.docker_pool.step(mut poller, tok)) }
+        else if st.ctrl_pool.owns(tok) { (KIND_CONTROL, st.ctrl_pool.step(mut poller, tok)) }
+        else if st.tcp_pool.owns(tok) { (KIND_TCP, st.tcp_pool.step(mut poller, tok)) }
+        else if st.exec_pool.owns(tok) { (KIND_EXEC, st.exec_pool.step(mut poller, tok)) }
+        else { (KIND_SPARE, st.host.pool.step(mut poller, tok)) }
+    let .Some(line) = ready else { return .None }
+    .Some((kind, line))
 }
 
 fn dispatch_serve_event(
@@ -558,31 +402,41 @@ fn dispatch_serve_event(
     exec_q: std.sync.Channel<ExecJob>,
     permits: std.sync.Channel<u8>,
     ev: std.sys.PollEvent,
-) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, VsockListenSys } fails { std.sys.IoError } {
+) -> bool needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Stdio, VsockListenSys } fails { std.sys.IoError } {
     if st.docker_relay.handle(mut poller, ev) || st.port_relay.handle(mut poller, ev) { return false }
     let tok = ev.token.raw
     let now = std.sys.Clock.now()
+    if udp_event(mut st.udp, mut poller, ev, now) { return false }
     if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
     if tok == TOK_DOCKER {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
-        while st.docker_pool.active < st.docker_pool.cap && st.docker_relay.has_room(st.docker_pool.active) {
+        while wants_docker(st) {
             let .Some(client) = accept_allowed(docker_ln) else { break }
-            add_pool_client(mut poller, mut st.docker_pool, move client, now)
+            st.docker_pool.add(mut poller, move client, now + HANDSHAKE_TIMEOUT_NS)
         }
     } else if tok == TOK_CONTROL {
         accept_into_pool(mut poller, mut st.ctrl_pool, control_ln, now)
     } else if tok == TOK_TCP {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
-        while st.tcp_pool.active < st.tcp_pool.cap && st.dialing_active < MAX_DIALING && st.port_relay.has_room(st.tcp_pool.active + st.dialing_active) {
+        while wants_tcp(st) {
             let .Some(client) = accept_allowed(tcp_ln) else { break }
-            add_pool_client(mut poller, mut st.tcp_pool, move client, now)
+            st.tcp_pool.add(mut poller, move client, now + HANDSHAKE_TIMEOUT_NS)
         }
     } else if tok == TOK_EXEC {
         accept_into_pool(mut poller, mut st.exec_pool, exec_ln, now)
-    } else if tok >= TOK_DIAL_BASE && tok < TOK_DIAL_BASE + MAX_DIALING {
-        step_dialing(mut st, mut poller, tok - TOK_DIAL_BASE, now)
-    } else if dispatch_pool_event(mut st, mut poller, tok) is .Some(ready) {
-        dispatch_pending(mut st, mut poller, hist_q, exec_q, permits, ready.kind, ready.raw, ready.line, move ready.tail, now)
+    } else if tok == TOK_HOST_DOOR {
+        accept_callers(mut st, mut poller)
+    } else if tok == TOK_HOST_QUEUE {
+        hear_callers(mut st, mut poller, now)
+    } else if tok >= TOK_ANSWER_BASE && tok < TOK_ANSWER_END {
+        hear_computer(mut st.host, mut poller, (tok - TOK_ANSWER_BASE).to_i32(), now)
+    } else if tok == TOK_HOST_LINE {
+        accept_spares(mut st.host, mut poller, now)
+    } else if st.dialer.owns(tok) {
+        let done = st.dialer.step(mut poller, tok)
+        finish_dial(mut st, mut poller, done)
+    } else if step_pools(mut st, mut poller, tok) is .Some((kind, ready)) {
+        dispatch_pending(mut st, mut poller, hist_q, exec_q, permits, kind, ready.raw, ready.line, move ready.tail, now)
     }
     false
 }
@@ -604,6 +458,12 @@ fn serve_loop(
     st.last = .Some(compare(st.before, st.before))
     sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)
+    if on_apple() {
+        st.docker_relay.use_frames()
+        st.port_relay.use_frames()
+        open_host_side(mut st.host, mut poller)?
+        route_host(mut st.host)
+    }
     let events: Vec<std.sys.PollEvent> = []
     let next_tick = std.sys.Clock.now() + SECOND
     loop {

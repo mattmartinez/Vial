@@ -1,0 +1,15 @@
+namespace vm
+
+/// Takes a lock that lasts as long as the descriptor. A command that only looks whether it is taken holds it for a moment.
+pub fn take_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+    let fd = match try std.sys.Fs.open(path, .ReadWriteCreate) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    for _ in 0..10 {
+        if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return .Some(fd) }
+        std.sys.Clock.sleep(std.time.millis(30))
+    }
+    std.sys.close_quiet(move fd)
+    .None
+}

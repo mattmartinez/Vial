@@ -1,0 +1,92 @@
+/// Carries the datagrams of all UDP ports over one connection. Each frame has its port and the number of its client, so
+/// that an answer finds its way back.
+namespace vm
+
+pub const MAX_UDP_PORTS: u64 = 1000
+pub const MAX_CLIENTS: u64 = 1024
+pub const MAX_DATAGRAM: u64 = 65_507
+const FRAME_HEAD: u64 = 6
+const FRESH: u64 = 0x8000
+const LINE_ROOM: u64 = 1 << 20
+const LINE_READ: u64 = 1 << 18
+
+pub struct Datagram {
+    pub port: u16
+    pub client: u64
+    /// The number belonged to another client before.
+    pub fresh: bool
+    pub data: Vec<u8>
+}
+
+pub struct DatagramLine {
+    priv raw: i32
+    priv tok: u64
+    priv writing: bool = false
+    priv coming: std.bytes.Bytes = std.bytes.Bytes.new()
+    priv going: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// A line without a connection.
+pub fn DatagramLine.none() -> DatagramLine { DatagramLine { raw: -1, tok: 0 } }
+
+pub fn DatagramLine.is_open(l: DatagramLine) -> bool { l.raw >= 0 }
+
+/// Takes over a connection.
+pub fn DatagramLine.open(mut poller: std.sys.Poller, move fd: std.os.Fd, tok: u64) -> DatagramLine needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    DatagramLine { raw: watch_socket(mut poller, move fd, tok), tok: tok }
+}
+
+pub fn DatagramLine.close(mut l: DatagramLine, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    deregister_and_close(mut poller, l.raw)
+    l = DatagramLine.none()
+}
+
+/// Queues a datagram. Without a connection or room for it, this drops it, as a network does, and answers with false.
+pub fn DatagramLine.put(mut l: DatagramLine, port: u16, client: u64, fresh: bool, data: [u8]) -> bool {
+    if l.raw < 0 || l.going.len() + FRAME_HEAD + data.len > LINE_ROOM { return false }
+    l.going.push_u16_be(data.len.to_u16())
+    l.going.push_u16_be(port)
+    l.going.push_u16_be((client | (if fresh { FRESH } else { 0 })).to_u16())
+    l.going.push_bytes(data)
+    true
+}
+
+fn DatagramLine.word(l: DatagramLine, at: u64) -> u16 { (l.coming.byte(at).to_u16() << 8) | l.coming.byte(at + 1).to_u16() }
+
+/// All datagrams that have arrived completely.
+pub fn DatagramLine.take(mut l: DatagramLine) -> Vec<Datagram> {
+    let found: Vec<Datagram> = []
+    let at: u64 = 0
+    while l.coming.len() >= at + FRAME_HEAD {
+        let end = at + FRAME_HEAD + l.word(at).to_u64()
+        if l.coming.len() < end { break }
+        let who = l.word(at + 4).to_u64()
+        found.push(Datagram { port: l.word(at + 2), client: who & (FRESH - 1), fresh: who >= FRESH, data: l.coming.view_range(at + FRAME_HEAD, end).to_vec() })
+        at = end
+    }
+    l.coming.consume(at)
+    found
+}
+
+/// Sends what is queued, and waits for room in the connection only while something is left. Answers with false once the connection is gone.
+pub fn DatagramLine.flush(mut l: DatagramLine, mut poller: std.sys.Poller) -> bool needs { std.sys.Net, std.sys.Poll } {
+    while !l.going.is_empty() {
+        match side_send(l.raw, l.going, 0) {
+            .Ok(n) => l.going.consume(n),
+            .Err(e) => if e.kind is .WouldBlock { break } else { return false },
+        }
+    }
+    let want = !l.going.is_empty()
+    if want == l.writing { return true }
+    l.writing = want
+    let interest = if want { std.sys.Interest.of(.Readable).with(.Writable) } else { std.sys.Interest.of(.Readable) }
+    (try std.sys.Poll.modify(mut poller, l.raw, std.sys.Token { raw: l.tok }, interest)).is_ok()
+}
+
+/// Reads what has arrived. Answers with false once the connection is gone.
+pub fn DatagramLine.fill(mut l: DatagramLine) -> bool needs { std.sys.Net } {
+    match side_recv(l.raw, mut l.coming, LINE_READ) {
+        .Ok(n) => n > 0,
+        .Err(e) => e.kind is .WouldBlock,
+    }
+}

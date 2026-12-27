@@ -63,6 +63,10 @@ priv fn Errands.finds(e: Errands, program: str) -> bool needs { std.sys.Fs } {
 priv const OPEN_TERMINAL: str = """
 on run argv
     set cmd to quoted form of item 1 of argv & " ssh " & quoted form of item 2 of argv
+    repeat with v in {"VIAL_ENGINE", "VIAL_NATIVE_HOME"}
+        set found to system attribute (contents of v)
+        if found is not "" then set cmd to (contents of v) & "=" & quoted form of found & " " & cmd
+    end repeat
     tell application "Terminal"
         do script cmd
         activate

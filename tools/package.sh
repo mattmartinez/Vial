@@ -6,7 +6,7 @@ cd "$(dirname "$0")/.."
 umask 022
 version=$(sed -n 's/^    version: "\(.*\)"/\1/p' package.blood)
 [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-for f in agent/package.blood serum/package.blood panel/Info.plist main.blood README.md; do
+for f in agent/package.blood machine/package.blood serum/package.blood panel/Info.plist main.blood README.md; do
 	grep -qF "$version" "$f" || { echo "$f does not mention version $version" >&2; exit 1; }
 done
 system=linux
@@ -22,7 +22,7 @@ cp LICENSE vial "$stage/$name/"
 cp panel/*.txt panel/*.woff2 panel/*.webp panel/*.svg "$stage/$name/panel/"
 
 if [ "$system" = macos ]; then
-	cp vial-agent.tar "$stage/$name/"
+	cp vial-agent.tar vial-machine "$stage/$name/"
 	cp -R panel/Vial.app "$stage/$name/panel/"
 	/usr/bin/tar --no-mac-metadata --no-xattrs --uid 0 --gid 0 --uname '' --gname '' \
 		-C "$stage" -czf "dist/$name.tar.gz" "$name"

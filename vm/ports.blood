@@ -26,7 +26,7 @@ fn ignored_ip(addr: str) -> bool {
 }
 
 fn ignored_port(port: u16) -> bool {
-    port == 0 || port == 22 || port == 53 || port == 323 || port == 5353
+    port == 0 || port == HOST_DOOR || port == 22 || port == 53 || port == 323 || port == 5353
         || port == 10010 || (port >= 10248 && port <= 10259)
 }
 
@@ -54,11 +54,12 @@ fn push_port_token(tok: str, mut found: Vec<u16>) {
     }
 }
 
-pub fn parse_nat_ports(nat_rules: str) -> Vec<u16> {
+/// The ports of Kubernetes services, for `tcp` or `udp`.
+pub fn parse_nat_ports(nat_rules: str, proto: str) -> Vec<u16> {
     let found: Vec<u16> = []
     for line in nat_rules.lines() {
         let is_kube = line.starts_with("-A KUBE-NODEPORTS ") || line.starts_with("-A CNI-HOSTPORT-DNAT ")
-        if !is_kube || !line.contains(" -p tcp ") { continue }
+        if !is_kube || !line.contains(" -p $proto ") { continue }
         let cols: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
         for i in 0..cols.len() {
             if (cols[i] == "--dport" || cols[i] == "--dports") && i + 1 < cols.len() {
@@ -74,6 +75,40 @@ pub fn parse_listening_ports(tcp4: str, tcp6: str) -> Vec<u16> {
     let found: Vec<u16> = []
     collect_proc_tcp(tcp4, mut found)
     collect_proc_tcp(tcp6, mut found)
+    found.sort_by { a, b => a.cmp(b) }
+    found
+}
+
+/// A UDP socket that anyone on this computer can reach.
+@derive(Copy)
+pub struct UdpSocket {
+    pub port: u16
+    pub inode: u64
+}
+
+pub fn udp_sockets(udp4: str, udp6: str) -> Vec<UdpSocket> {
+    let found: Vec<UdpSocket> = []
+    for line in "$udp4\n$udp6".lines() {
+        let cols: Vec<str> = [w.clone() for w in line.split(" ") if !w.is_empty()]
+        if cols.len() < 10 || cols[3] != "07" { continue }
+        let parts = cols[1].split(":")
+        if parts.len() != 2 || !(parts[0] == "0100007F" || parts[0].replace("0", "").is_empty()) { continue }
+        let port = parse_hex_u16(parts[1]) ?? 0
+        // chrony and the network of Kubernetes
+        if port == 0 || port == 323 || port == 8472 { continue }
+        found.push(UdpSocket { port: port, inode: std.num.parse_u64(cols[9]) ?? 0 })
+    }
+    found
+}
+
+/// The ports of servers among these sockets. UDP has no listening state, so a client that waits for an answer looks the
+/// same. A port from the range for clients therefore counts only if its socket was there at the last look too.
+pub fn udp_ports(now: [UdpSocket], before: [UdpSocket]) -> Vec<u16> {
+    let found: Vec<u16> = []
+    for s in now {
+        let stays = s.port < 32_768 || s.port > 60_999 || (for b in before { if b.inode == s.inode { break true } } else { false })
+        if stays && !found.contains(s.port) { found.push(s.port) }
+    }
     found.sort_by { a, b => a.cmp(b) }
     found
 }

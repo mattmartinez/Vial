@@ -1,0 +1,17 @@
+/// The block type that Blood's `@objc_block` makes. Blood ships a package of this name with far more in it, but
+/// `blood check` refuses that one as a dependency, because parts of it read raw memory.
+namespace objc
+
+@repr(transparent) pub linear struct OnceBlock<Sig> { priv raw: u64 }
+
+@derive(Copy)
+@repr(transparent) struct BlockRaw { priv raw: u64 }
+
+pub shareable extern service BlockSys {
+    priv fn release_raw(block: BlockRaw) = "_Block_release";
+}
+
+pub fn once_block_release<Sig>(move block: OnceBlock<Sig>) needs { BlockSys } {
+    let OnceBlock { raw } = block
+    BlockSys.release_raw(BlockRaw { raw })
+}

@@ -1,0 +1,132 @@
+/// What the engine asks of macOS itself. The process that runs a machine passes connections to the guest through
+/// `vm.DOOR`.
+namespace vial
+
+const SOL_SOCKET_DARWIN: i32 = 0xffff
+const DARWIN_SETFD: i32 = 2
+const DARWIN_CLOEXEC: i32 = 1
+const DARWIN_AF_UNIX: i32 = 1
+const DARWIN_NOFILE: i32 = 8
+/// As many files as the two relays can use at most. macOS starts a program with 256.
+const DARWIN_MOST_FILES: u64 = 10_240
+const DOOR_TIMEOUT_NS: u64 = 2_000_000_000
+const SESSION_TIMEOUT_NS: u64 = 5_000_000_000
+const DOOR_TRIES: u64 = 50
+/// How much a line takes at once. With the 8 KiB that macOS gives it, a large transfer wakes this program for each 8 KiB.
+const LINE_ROOM: i32 = 131_072
+
+/// The path of a socket as Darwin's `struct sockaddr_un`.
+fn unix_address(path: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(path)
+    let all: Vec<u8> = [(raw.len() + 3).to_u8(), DARWIN_AF_UNIX.to_u8()]
+    for b in raw { all.push(b) }
+    all.push(0)
+    all
+}
+
+/// macOS refuses a connection while more than 128 wait to be accepted, so this tries again for a moment.
+fn reach(fd: i32, path: str) needs { VsockConnectSys, std.sys.Clock } fails { std.sys.IoError } {
+    let address = unix_address(path)
+    for attempt in 0..=DOOR_TRIES {
+        let code = try { let _ = VsockConnectSys.connect_path(fd, address.view_of(), address.len().to_u32())?; 0 } catch { std.os.Errno { code } => code }
+        if code == 0 { return }
+        if code != std.os.ECONNREFUSED || attempt == DOOR_TRIES { fail std.sys.io_of(code, path) }
+        std.sys.Clock.sleep(std.time.millis(1))
+    }
+}
+
+/// Connects to a socket in the machine's directory, and sends a request. The answer arrives on the descriptor that this
+/// returns.
+fn request(path: str, text: [u8]) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let raw = try { VsockConnectSys.socket(DARWIN_AF_UNIX, vm.SOCK_STREAM, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    let fd = std.os.from_raw(raw)
+    errdefer std.sys.close_quiet(move fd)
+    let _ = keep_quiet(raw)
+    reach(raw, path)?
+    std.sys.Net.send(fd, text)?
+    fd
+}
+
+/// Asks for a port of the guest.
+fn knock(dir: str, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let asked = std.bytes.Bytes.new()
+    asked.push_u32_le(port)
+    request(std.path.join(dir, vm.DOOR), asked.view_of())?
+}
+
+/// Asks the daemon for a connection to the guest's agent.
+fn mac_session(dir: str, kind: str) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = std.path.join(dir, "daemon.sock")
+    let fd = request(path, std.bytes.of_str("open $kind\n").view_of())?
+    errdefer std.sys.close_quiet(move fd)
+    std.sys.Net.set_nonblocking(fd, true)?
+    if vm.read_line_timeout(fd, 3, SESSION_TIMEOUT_NS) is .None { fail std.sys.io_of(std.os.ECONNREFUSED, path) }
+    std.sys.Net.set_nonblocking(fd, false)?
+    fd
+}
+
+/// Keeps a socket out of other programs that this one starts, and keeps a write to a closed one from ending this program.
+/// Fails if the other end has closed it already.
+fn keep_quiet(raw: i32) -> bool needs { VsockConnectSys } {
+    VsockConnectSys.fcntl(raw, DARWIN_SETFD, DARWIN_CLOEXEC) == 0
+        && VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_NOSIGPIPE, [1], 4) == 0
+}
+
+/// Takes the connection that a message brought. Nothing listens on the port if the other end closed without one.
+fn take_descriptor(from: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
+    let at = VsockConnectSys.malloc(vm.MESSAGE_BYTES)
+    if at == 0 { return .None }
+    defer VsockConnectSys.free(at)
+    let words = vm.descriptor_words(at, 0)
+    let _ = VsockConnectSys.fill(at, words.view_of(), vm.MESSAGE_BYTES)
+    let message = vm.descriptor_message(at)
+    if VsockConnectSys.recvmsg(from.borrow().raw_fd(), mut message, 0) <= 0 { return .None }
+    let _ = VsockConnectSys.read(mut words, at, vm.MESSAGE_BYTES)
+    let .Some(raw) = vm.passed_descriptor(message, words.view_of()) else { return .None }
+    let fd = std.os.from_raw(raw)
+    if keep_quiet(raw) {
+        let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_SNDBUF, [LINE_ROOM], 4)
+        return .Some(fd)
+    }
+    std.sys.close_quiet(move fd)
+    .None
+}
+
+fn mac_connect(dir: str, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let answer = knock(dir, port)?
+    defer std.sys.close_quiet(move answer)
+    if vm.wait_readable(answer, std.sys.Clock.now() + DOOR_TIMEOUT_NS) && take_descriptor(answer) is .Some(guest) { return guest }
+    fail std.sys.io_of(std.os.ECONNREFUSED, "port $port of $dir")
+}
+
+/// Raises the limit on open files as far as the relays need it, and answers with the limit.
+fn raise_file_limit() -> u64 needs { VsockConnectSys } {
+    let limit: [u64; 2] = [0, 0]
+    if VsockConnectSys.getrlimit(DARWIN_NOFILE, mut limit) != 0 { return 0 }
+    let want = std.num.min(limit[1], DARWIN_MOST_FILES)
+    if limit[0] >= want || VsockConnectSys.setrlimit(DARWIN_NOFILE, [want, limit[1]]) != 0 { return limit[0] }
+    want
+}
+
+/// Whether a connection comes from this computer.
+fn from_loopback(client: std.os.Fd) -> bool needs { VsockConnectSys } {
+    let address: [u32; 4] = [0, 0, 0, 0]
+    let len: [u32; 1] = [16]
+    VsockConnectSys.getpeername(client.borrow().raw_fd(), mut address, mut len) == 0 && (address[1] & 255) == 127
+}
+
+/// A version of macOS as a number that grows with each release.
+fn mac_release(version: str) -> u64 {
+    let parts = version.split(".")
+    number(parts[0]) * 1000 + if parts.len() > 1 { number(parts[1]) } else { 0 }
+}
+
+/// Why this Mac cannot run machines, or none if it can. Before macOS 15.5, Apple's framework cannot start the kernel of
+/// a recent Linux on an Intel Mac.
+fn check_mac(arch: str) -> Option<str> needs { std.sys.Process } {
+    let version = run(["sw_vers", "-productVersion"], false).out
+    let least = if arch == "x86_64" { "15.5" } else { "15.0" }
+    if mac_release(version) < mac_release(least) { return .Some("Vial needs macOS $least or newer. This is $version.") }
+    if run(["sysctl", "-n", "kern.hv_support"], false).out != "1" { return .Some("This Mac cannot run virtual machines.") }
+    .None
+}

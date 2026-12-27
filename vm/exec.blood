@@ -34,6 +34,7 @@ pub struct AgentLoad {
 @derive(std.Json)
 pub struct AgentStatus {
     pub sampled: bool = false
+    pub boot: str = ""
     pub at: u64 = 0
     pub cpu: u64 = 0
     pub memory: u64 = 0
@@ -42,6 +43,7 @@ pub struct AgentStatus {
     pub uptime: u64 = 0
     pub containers: Vec<AgentLoad> = []
     pub ports: Vec<u16> = []
+    pub udp: Vec<u16> = []
 }
 
 pub struct Frame {
@@ -195,7 +197,7 @@ pub fn decode_resize(data: [u8]) -> Option<(u16, u16)> {
     .Some((cols, rows))
 }
 
-fn wait_readable(fd: std.os.Fd, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+pub fn wait_readable(fd: std.os.Fd, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
     let now = std.sys.Clock.now()
     if now >= deadline { return false }
     let poller = match try std.sys.Poll.open() {
@@ -268,4 +270,13 @@ pub fn set_fd_armed(mut poller: std.sys.Poller, raw: i32, tok: u64, want: bool) 
         let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
         false
     }
+}
+
+/// Watches a socket without ever blocking on it. Answers with -1 and closes it if that is not possible.
+pub fn watch_socket(mut poller: std.sys.Poller, move fd: std.os.Fd, tok: u64) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if (try std.sys.Net.set_nonblocking(fd, true)).is_err() { std.sys.close_quiet(move fd); return -1 }
+    let raw = std.os.into_raw(move fd)
+    if set_fd_armed(mut poller, raw, tok, true) { return raw }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    -1
 }

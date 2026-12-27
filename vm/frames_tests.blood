@@ -1,0 +1,392 @@
+namespace vm
+
+/// Two relays with lines between them, as the daemon and the guest's agent have them. On macOS, the lines are framed.
+struct Bench { near: Relay, far: Relay }
+
+fn bench(framed: bool) -> Bench {
+    Bench { near: Relay { max_slots: 8, framed: framed }, far: Relay { token_base: 2_000_000_000_000, max_slots: 8, framed: framed } }
+}
+
+/// A socket that is its own owner, so that a test needs no way out for each of them.
+fn quick_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (one, other) = std.sys.Unix.pair_nonblocking()?
+    (std.os.into_raw(move one), std.os.into_raw(move other))
+}
+
+fn hang_up(raw: i32) needs { std.sys.Fs } { std.sys.close_quiet(std.os.from_raw(raw)) }
+
+/// Answers with a client and with the server that it is connected to.
+fn Bench.connect(mut b: Bench, mut poller: std.sys.Poller) -> (i32, i32) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let (client, outside) = quick_pair()?
+    let (near_end, far_end) = quick_pair()?
+    let (inside, server) = quick_pair()?
+    b.near.join(mut poller, std.os.from_raw(near_end), std.os.from_raw(outside), [])
+    b.far.join(mut poller, std.os.from_raw(far_end), std.os.from_raw(inside), [])
+    (client, server)
+}
+
+/// Answers with a client and with the other end of its line, which the test plays itself.
+fn Bench.line(mut b: Bench, mut poller: std.sys.Poller, early: [u8]) -> (i32, i32) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let (client, outside) = quick_pair()?
+    let (line, other_end) = quick_pair()?
+    b.near.join(mut poller, std.os.from_raw(line), std.os.from_raw(outside), early)
+    (client, other_end)
+}
+
+fn Bench.run(mut b: Bench, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..1000 {
+        if ((try std.sys.Poll.wait(mut poller, mut events, .Some(0))).ok() ?? 0) == 0 { return }
+        for ev in events { let _ = b.near.handle(mut poller, ev) || b.far.handle(mut poller, ev) }
+    }
+}
+
+fn Bench.tick(mut b: Bench, mut poller: std.sys.Poller, now: u64) -> u64 needs { std.sys.Poll, std.sys.Fs } {
+    b.near.tick(mut poller, now) + b.far.tick(mut poller, now)
+}
+
+fn Bench.pairs(b: Bench) -> u64 { b.near.active_count() + b.far.active_count() }
+
+/// Bytes from a place in a stream that repeats only after 251 of them.
+fn pattern(from: u64, count: u64) -> std.bytes.Bytes {
+    let bytes = std.bytes.Bytes.new()
+    for i in from..from + count { bytes.push_byte((i % 251).to_u8()) }
+    bytes
+}
+
+/// Sends as much of the pattern as the socket takes, and answers with the new place.
+fn send_pattern(raw: i32, from: u64, end: u64) -> u64 needs { std.sys.Net } {
+    let bytes = pattern(from % 251, std.num.min(end - from, 65_536))
+    if bytes.is_empty() { from } else { from + (side_send(raw, bytes, 0).ok() ?? 0) }
+}
+
+/// How much a socket holds for a reader that does not read. That is 8 KiB on macOS and many times that on Linux.
+fn socket_room() -> u64 needs { std.sys.Unix, std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let (one, other) = quick_pair()?
+    let room: u64 = 0
+    loop {
+        let next = send_pattern(one, room, 100_000_000)
+        if next == room { break }
+        room = next
+    }
+    for raw in [one, other] { hang_up(raw) }
+    room
+}
+
+/// Reads what is there. Answers with the new place in the pattern and with whether the stream has ended.
+fn read_pattern(raw: i32, from: u64, most: u64) -> (u64, bool) needs { std.sys.Net } {
+    let got = std.bytes.Bytes.new()
+    let ended = false
+    while got.len() < most && !ended {
+        match side_recv(raw, mut got, std.num.min(65_536, most - got.len())) {
+            .Ok(n) => ended = n == 0,
+            .Err(_) => break,
+        }
+    }
+    assert got.view_of() == pattern(from % 251, got.len()).view_of()
+    (from + got.len(), ended)
+}
+
+test "a framed line carries a filter that writes ten times what it reads" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let b = bench(true)
+        let (client, server) = b.connect(mut poller)?
+        let size: u64 = 400_000
+        let sent: u64 = 0
+        let taken: u64 = 0
+        let given: u64 = 0
+        let got: u64 = 0
+        let reads = true
+        let over = false
+        for _ in 0..100_000 {
+            if over { break }
+            if sent < size {
+                sent = send_pattern(client, sent, size)
+                if sent == size { let _ = side_shutdown_write(client) }
+            }
+            // The filter reads on only once it has written the answer to what it has read.
+            if given < taken * 10 { given = send_pattern(server, given, taken * 10) }
+            else if reads {
+                let (at, ended) = read_pattern(server, taken, 4096)
+                taken = at
+                if ended && given == taken * 10 { reads = false; let _ = side_shutdown_write(server) }
+            }
+            b.run(mut poller)
+            let (at, ended) = read_pattern(client, got, 65_536)
+            got = at
+            over = ended
+        }
+        assert taken == size && got == size * 10 && over
+        b.run(mut poller)
+        assert b.pairs() == 0
+        for raw in [client, server] { hang_up(raw) }
+    }
+}
+
+test "an event without data sends nothing" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let b = bench(true)
+        let (client, server) = b.connect(mut poller)?
+        for tok in [b.near.slots[0].a.tok, b.near.slots[0].b.tok] {
+            let ev = std.sys.PollEvent { token: std.sys.Token { raw: tok }, readable: true, writable: false, hangup: false, error: false }
+            let _ = b.near.handle(mut poller, ev)
+        }
+        assert send_pattern(client, 0, 1000) == 1000
+        b.run(mut poller)
+        assert read_pattern(server, 0, 65_536) == (1000, false)
+        for raw in [client, server] { hang_up(raw) }
+    }
+}
+
+test "a reader that stops holds back no more than the window, and gets everything in the end" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let b = bench(true)
+        let (slow, source) = b.connect(mut poller)?
+        let (quick, other) = b.connect(mut poller)?
+        let size: u64 = 3_000_000
+        let sent: u64 = 0
+        for _ in 0..200 { sent = send_pattern(source, sent, size); b.run(mut poller) }
+        assert sent < size
+        assert waiting(b.near.slots[0].b) <= WINDOW && b.far.slots[0].flow.on_way + BUF_CAP > WINDOW
+        let _ = send_pattern(other, 0, 1000)
+        b.run(mut poller)
+        assert read_pattern(quick, 0, 65_536) == (1000, false)
+        for days in 1..4 { assert b.tick(mut poller, days * 86_400_000_000_000) == 0 }
+        let got: u64 = 0
+        let over = false
+        for _ in 0..20_000 {
+            if over { break }
+            if sent < size {
+                sent = send_pattern(source, sent, size)
+                if sent == size { let _ = side_shutdown_write(source) }
+            }
+            let (at, ended) = read_pattern(slow, got, 50_000)
+            got = at
+            over = ended
+            b.run(mut poller)
+        }
+        assert got == size && over
+        for buffer in b.near.buffers { assert buffer.cap() <= 2 * BUF_CAP }
+        b.near.close_all(mut poller)
+        b.far.close_all(mut poller)
+        for raw in [slow, source, quick, other] { hang_up(raw) }
+    }
+}
+
+test "a server notices that its client is gone" {
+    provide { std.sys.Host } {
+        for framed in [false, true] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(framed)
+            let (client, server) = b.connect(mut poller)?
+            let sent = send_pattern(client, 0, 5000)
+            hang_up(client)
+            let place: u64 = 0
+            for _ in 0..50 { place = send_pattern(server, place, 100_000_000); b.run(mut poller) }
+            assert b.pairs() == 0
+            assert sent == 5000 && read_pattern(server, 0, 200_000) == (sent, true)
+            hang_up(server)
+        }
+    }
+}
+
+test "a program goes on to the end of its input, although its client left in the middle" {
+    provide { std.sys.Host } {
+        // The daemon itself can also be gone, and then what it held is lost.
+        for (framed, daemon_ends) in [(false, false), (true, false), (false, true), (true, true)] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(framed)
+            let (client, server) = b.connect(mut poller)?
+            let sent: u64 = 0
+            let taken: u64 = 0
+            let given: u64 = 0
+            let ended = false
+            for turn in 0..20_000 {
+                if ended { break }
+                if turn < 100 { sent = send_pattern(client, sent, 100_000_000) }
+                if turn == 100 { if daemon_ends { b.near.close_all(mut poller) } else { hang_up(client) } }
+                // It reads on only once someone has taken the answer to what it has read, or once nobody can.
+                if given < taken * 10 {
+                    match side_send(server, pattern(given % 251, std.num.min(taken * 10 - given, 65_536)), 0) {
+                        .Ok(n) => given += n,
+                        .Err(e) => { if !(e.kind is .WouldBlock) { given = taken * 10 } },
+                    }
+                } else {
+                    let (at, over) = read_pattern(server, taken, 4096)
+                    taken = at
+                    ended = over
+                }
+                b.run(mut poller)
+            }
+            assert ended && sent > 2 * BUF_CAP && (taken == sent || daemon_ends && taken > BUF_CAP) && b.pairs() == 0
+            if daemon_ends { hang_up(client) }
+            hang_up(server)
+        }
+    }
+}
+
+test "a side that takes something is not stuck, however long it takes in all" {
+    provide { std.sys.Host } {
+        for framed in [false, true] {
+            let (ours, theirs) = quick_pair()?
+            let p = Pair { framed: framed, b: Side { raw: ours, wasted: 1 } }
+            assert !is_stuck(mut p.b, 1) && !is_stuck(mut p.b, MAX_WAIT_NS) && is_stuck(mut p.b, MAX_WAIT_NS + 1)
+            p.b.out.push_byte(1)
+            if framed { deliver(mut p) } else { flush_side(mut p.b, p.a) }
+            assert !is_stuck(mut p.b, 2 * MAX_WAIT_NS)
+            for raw in [ours, theirs] { hang_up(raw) }
+        }
+        // The other end of a line reports what its side has taken.
+        let p = Pair { framed: true, flow: Flow { on_way: 5 }, a: Side { wasted: MAX_WASTE } }
+        assert is_stuck(mut p.a, 1) && unpack(mut p, [0x80, 0, 0, 5]) && !is_stuck(mut p.a, 1)
+    }
+}
+
+test "a client gets the whole answer of a server that has read nothing and is gone" {
+    provide { std.sys.Host } {
+        for framed in [false, true] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(framed)
+            let (client, server) = b.connect(mut poller)?
+            let given: u64 = 0
+            for _ in 0..100 { given = send_pattern(server, given, 100_000_000); b.run(mut poller) }
+            hang_up(server)
+            let sent: u64 = 0
+            for _ in 0..5000 { if sent < 10_000_000 { sent = send_pattern(client, sent, 100_000_000); b.run(mut poller) } }
+            assert sent >= 10_000_000 && given > 2 * BUF_CAP
+            let got: u64 = 0
+            let ended = false
+            for _ in 0..200 {
+                if ended { break }
+                let (at, over) = read_pattern(client, got, 65_536)
+                got = at
+                ended = over
+                b.run(mut poller)
+            }
+            assert ended && got == given
+            hang_up(client)
+            b.run(mut poller)
+            assert b.pairs() == 0
+        }
+    }
+}
+
+test "a server that only sends loses its connection some time after its client" {
+    provide { std.sys.Host } {
+        for (framed, much) in [(false, false), (false, true), (true, false), (true, true)] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(framed)
+            let (client, server) = b.connect(mut poller)?
+            let place: u64 = 0
+            // Until the way to the server is full.
+            for _ in 0..1000 {
+                if send_pattern(client, 0, 65_536) == 0 { break }
+                place = send_pattern(server, place, 100_000_000)
+                b.run(mut poller)
+            }
+            hang_up(client)
+            let now: u64 = SWEEP_NS
+            // The daemon gives up first. Only then the agent learns that the client is gone.
+            for left in [2u64, 1] {
+                let end = place + 5_000_000
+                for _ in 0..5000 { if place < end { place = send_pattern(server, place, 100_000_000); b.run(mut poller) } }
+                assert b.pairs() == left && place >= end && b.tick(mut poller, now) == 0
+                if much {
+                    if left == 2 { b.near.slots[0].a.wasted = MAX_WASTE } else { b.far.slots[0].b.wasted = MAX_WASTE }
+                    now += SWEEP_NS
+                } else {
+                    assert b.tick(mut poller, now + MAX_WAIT_NS - SWEEP_NS) == 0
+                    now += MAX_WAIT_NS
+                }
+                assert b.tick(mut poller, now) == 1
+                now += SWEEP_NS
+                b.run(mut poller)
+            }
+            assert b.pairs() == 0 && side_send(server, pattern(0, 1), 0).is_err()
+            hang_up(server)
+        }
+    }
+}
+
+test "a framed line ends its pair if the other end is gone or breaks the rules" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        // A report about bytes that were never sent, and three bytes of a frame that has nine.
+        let cases: [([u8; 7], u64); 2] = [([0x80, 0, 0, 1, 0, 0, 0], 0), ([0, 0, 0, 9, 0, 1, 2], 3)]
+        for (bytes, arrives) in cases {
+            let b = bench(true)
+            let (client, other_end) = b.line(mut poller, bytes)?
+            hang_up(other_end)
+            b.run(mut poller)
+            assert b.pairs() == 0 && read_pattern(client, 0, 100) == (arrives, true)
+            hang_up(client)
+        }
+    }
+}
+
+test "frames may arrive in any pieces" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        // Nine bytes, three more, and the end.
+        let stream = std.bytes.Bytes.new()
+        for (from, count) in [(0u64, 9u64), (9, 3), (12, 0)] {
+            stream.push_u32_be(count.to_u32())
+            stream.push_bytes(pattern(from, count).view_of())
+        }
+        for one in 1..stream.len() {
+            for other in one..stream.len() {
+                let b = bench(true)
+                let (client, other_end) = b.line(mut poller, stream.view_of()[0..one])?
+                for end in [other, stream.len()] {
+                    let from = if end == other { one } else { other }
+                    let piece = std.bytes.Bytes.new()
+                    piece.push_bytes(stream.view_of()[from..end])
+                    if !piece.is_empty() { assert side_send(other_end, piece, 0).ok() == .Some(end - from) }
+                    b.run(mut poller)
+                }
+                assert read_pattern(client, 0, 100) == (12, true)
+                b.near.close_all(mut poller)
+                for raw in [client, other_end] { hang_up(raw) }
+            }
+        }
+    }
+}
+
+test "a frame longer than the window ends the line, and waits for nobody if its client is gone" {
+    provide { std.sys.Host } {
+        for gone in [false, true] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(true)
+            let size: u64 = 3 * WINDOW
+            let head = std.bytes.Bytes.new()
+            head.push_u32_be(size.to_u32())
+            let (client, other_end) = b.line(mut poller, head.view_of())?
+            let sent = send_pattern(other_end, 0, 100)
+            b.run(mut poller)
+            if gone { hang_up(client) }
+            for _ in 0..2000 {
+                sent = send_pattern(other_end, sent, size)
+                b.run(mut poller)
+                assert !gone || b.near.slots[0].b.out.is_empty()
+            }
+            assert sent < size && b.near.slots[0].a.read_eof && waiting(b.near.slots[0].b) <= WINDOW + BUF_CAP
+            assert b.pairs() == if gone { 0 } else { 1 }
+            b.near.close_all(mut poller)
+            hang_up(other_end)
+            if !gone { hang_up(client) }
+        }
+    }
+}

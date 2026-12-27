@@ -22,9 +22,19 @@ fn native_login_unit(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
     std.path.join(std.sys.config_dir() ?? "/", "systemd/user/${native_unit_name(name, native_root())}")
 }
 
-fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
-    if !(std.os.target() is .Linux) { return false }
-    std.sys.Fs.exists(native_login_unit(name)) ?? false
+fn login_file(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.os.target() is .MacOs { login_plist(name) } else { native_login_unit(name) }
+}
+
+fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } { std.sys.Fs.exists(login_file(name)) ?? false }
+
+/// An update can put `vial` in another folder. Without this, the login service would still run it from the old one.
+fn renew_login_job(name: str) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let program = std.sys.Process.self_path() ?? "vial"
+    let root = native_root()
+    let text = if std.os.target() is .MacOs { login_plist_text(name, program, root) } else { native_unit_text(name, program, root) }
+    if (std.sys.Fs.read_text(login_file(name)) ?? "") == text { return Reply { code: 0 } }
+    native_autostart(name, true)
 }
 
 fn systemd_escape_env(value: str) -> str {
@@ -48,9 +58,7 @@ fn native_unit_text(name: str, self_bin: str, resolved_root: str) -> str {
 }
 
 fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if !(std.os.target() is .Linux) {
-        return Reply { code: 1, err: "Native autostart currently runs on Linux hosts." }
-    }
+    if std.os.target() is .MacOs { return mac_autostart(name, on) }
     let root = native_root()
     let unit = native_unit_name(name, root)
     let path = native_login_unit(name)
@@ -75,7 +83,10 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
 }
 
 fn native_kill_login_job(name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    if !(std.os.target() is .Linux) { return }
+    if std.os.target() is .MacOs {
+        if native_starts_at_login(name) { forget_login_job(name); remove_file_quiet(login_plist(name)) }
+        return
+    }
     let root = native_root()
     for unit in [native_unit_name(name, root), transient_unit_name(name, root)] {
         let _ = run(["systemctl", "--user", "disable", unit.clone()], false)
