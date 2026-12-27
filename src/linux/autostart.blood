@@ -32,7 +32,7 @@ fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 fn renew_login_job(name: str) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     let program = std.sys.Process.self_path() ?? "vial"
     let root = native_root()
-    let text = if std.os.target() is .MacOs { login_plist_text(name, program, root) } else { native_unit_text(name, program, root) }
+    let text = if std.os.target() is .MacOs { job_text(name, program, root, true) } else { native_unit_text(name, program, root) }
     if (std.sys.Fs.read_text(login_file(name)) ?? "") == text { return Reply { code: 0 } }
     native_autostart(name, true)
 }
@@ -84,7 +84,8 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
 
 fn native_kill_login_job(name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
     if std.os.target() is .MacOs {
-        if native_starts_at_login(name) { forget_login_job(name); remove_file_quiet(login_plist(name)) }
+        forget_job(name)
+        remove_file_quiet(login_plist(name))
         return
     }
     let root = native_root()

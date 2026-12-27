@@ -1,0 +1,145 @@
+/// Runs each machine as a job of launchd. The job belongs to no other program, so a machine outlives the terminal or the
+/// coding agent that started it.
+namespace vial
+
+fn job_label(name: str, root: str) -> str { "dev.mattmartinez.vial.$name-${root_tag(root)}" }
+
+/// launchd also starts the jobs of this folder each time you log in.
+fn login_plist(name: str) -> str needs { std.sys.Env, std.sys.Fs } {
+    std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/LaunchAgents/${job_label(name, native_root())}.plist")
+}
+
+fn xml_text(value: str) -> str { value.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;") }
+
+// launchd holds back every job that is not interactive. After a login, a machine that failed starts again, and one that shut down stays off.
+fn job_text(name: str, program: str, root: str, at_login: bool) -> str {
+    let home = xml_text(root)
+    let text = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+"#
+    text.push("\t<key>Label</key>\n\t<string>${job_label(name, root)}</string>\n")
+    text.push("\t<key>ProgramArguments</key>\n\t<array>\n\t\t<string>${xml_text(program)}</string>\n\t\t<string>_daemon</string>\n\t\t<string>$name</string>\n\t</array>\n")
+    text.push("\t<key>EnvironmentVariables</key>\n\t<dict>\n\t\t<key>VIAL_ENGINE</key>\n\t\t<string>native</string>\n\t\t<key>VIAL_NATIVE_HOME</key>\n\t\t<string>$home</string>\n\t</dict>\n")
+    text.push("\t<key>StandardErrorPath</key>\n\t<string>$home/$name/daemon.log</string>\n")
+    text.push("\t<key>ProcessType</key>\n\t<string>Interactive</string>\n\t<key>RunAtLoad</key>\n\t<true/>\n")
+    if at_login { text.push("\t<key>KeepAlive</key>\n\t<dict>\n\t\t<key>SuccessfulExit</key>\n\t\t<false/>\n\t</dict>\n") }
+    text.push("\t<key>ExitTimeOut</key>\n\t<integer>60</integer>\n</dict>\n</plist>\n")
+    text
+}
+
+fn job_domain() -> str needs { std.sys.Process } { "gui/${run(["id", "-u"], false).out}" }
+
+fn forget_job(name: str) needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let _ = run(["launchctl", "bootout", "${job_domain()}/${job_label(name, native_root())}"], false)
+}
+
+/// Adds a line to the log of the background process.
+fn note(dir: str, text: str) needs { std.sys.Fs } {
+    let .Ok(fd) = try std.sys.Fs.open(std.path.join(dir, "daemon.log"), .Append) else { return }
+    defer std.sys.close_quiet(move fd)
+    let _ = (try std.sys.Fs.write_all(fd, std.bytes.of_str("vial: $text\n"))).is_ok()
+}
+
+/// One command at a time loads the job of a machine. Otherwise another one could remove the job that has just been loaded.
+fn lock_job(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
+    let fd = match try std.sys.Fs.open(std.path.join(dir, "job.lock"), .ReadWriteCreate) {
+        .Ok(f) => f,
+        .Err(_) => return .None,
+    }
+    if (try std.sys.Fs.lock(fd, .Exclusive)).is_ok() { return .Some(fd) }
+    std.sys.close_quiet(move fd)
+    .None
+}
+
+fn write_job(name: str, file: str, at_login: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let text = job_text(name, std.sys.Process.self_path() ?? "vial", native_root(), at_login)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
+        std.sys.Fs.write_atomic(file, std.bytes.of_str(text).view_of())?
+        Reply { code: 0 }
+    } catch {
+        std.sys.IoError { path, .. } => Reply { code: 1, err: "Could not write $path" },
+    }
+}
+
+fn lower_case(text: str) -> str {
+    let out = std.bytes.Bytes.new()
+    for b in std.bytes.of_str(text) { out.push_byte(if b >= 65 && b <= 90 { b + 32 } else { b }) }
+    out.into_str_lossy()
+}
+
+fn is_in(path: str, dir: str) -> bool { path == dir || dir == "/" || path.starts_with("$dir/") }
+
+/// Places that macOS opens only to a program that you have allowed, and to everything that this program starts. A shared
+/// directory above one of them counts too. The disk of a Mac does not tell upper case from lower case.
+fn is_guarded(path: str, home: str) -> bool {
+    let wanted = lower_case(path)
+    for place in ["$home/Desktop", "$home/Documents", "$home/Downloads", "$home/Library/CloudStorage", "$home/Library/Mobile Documents", "/Volumes"] {
+        let guarded = lower_case(place)
+        if is_in(wanted, guarded) || is_in(guarded, wanted) { return true }
+    }
+    false
+}
+
+fn real_path(path: str) -> str needs { std.sys.Fs } { (try std.path.resolve(path)).ok() ?? path }
+
+/// A path of this machine for which macOS would ask you before launchd may run it. The terminal mostly has that permission already.
+fn guarded_path(dir: str) -> Option<str> needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let paths: Vec<str> = if read_native_config(dir) is .Some(cfg) { cfg.mounts } else { [] }
+    paths.push(dir.clone())
+    paths.push(std.sys.Process.self_path() ?? "/")
+    let home = real_path(std.sys.Env.var("HOME") ?? "/")
+    for path in paths { if is_guarded(real_path(path), home) { return .Some(path.clone()) } }
+    .None
+}
+
+/// Starts the background process of a machine, and waits until it holds the machine's lock. launchd runs no jobs for a user
+/// who has only an SSH session.
+fn start_job(name: str, dir: str, at_login: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    let file = login_plist(name)
+    if !at_login {
+        if guarded_path(dir) is .Some(path) { return Reply { code: 1, err: "macOS guards $path" } }
+        file = std.path.join(dir, "daemon.plist")
+        let written = write_job(name, file, false)
+        if written.code != 0 { return written }
+    }
+    let domain = job_domain()
+    let job = "$domain/${job_label(name, native_root())}"
+    note(dir, "asks launchd to run $job")
+    let .Some(held) = lock_job(dir) else { return Reply { code: 1, err: "Could not lock $dir/job.lock" } }
+    defer std.sys.close_quiet(move held)
+    let failure = ""
+    let tries: u64 = 0
+    for _ in 0..50 {
+        if is_daemon_locked(dir) { note(dir, "the background process runs"); return Reply { code: 0 } }
+        let last = run(["launchctl", "print", job.clone()], false)
+        // A process without the lock is about to take it, or it has just stopped the machine and is about to end.
+        if !last.out.contains("\tpid = ") {
+            if tries == 3 { break }
+            tries += 1
+            if last.code == 0 {
+                forget_job(name)
+                // launchd may have started the old job again a moment ago. That process first shuts its machine down.
+                let _ = wait_vm_stopped(dir, 70)
+            }
+            let loaded = run(["launchctl", "bootstrap", domain.clone(), file.clone()], false)
+            failure = if loaded.code == 0 { "the background process did not start" } else { "launchctl ended with code ${loaded.code}: ${loaded.err}" }
+        }
+        std.sys.Clock.sleep(std.time.millis(100))
+    }
+    forget_job(name)
+    Reply { code: 1, err: failure }
+}
+
+fn mac_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    let path = login_plist(name)
+    let dir = native_dir(name)
+    let .Some(held) = lock_job(dir) else { return Reply { code: 1, err: "Could not lock $dir/job.lock" } }
+    defer std.sys.close_quiet(move held)
+    // launchd reads the file only when it loads the job. Unloading the job of a running machine would shut that down.
+    if !is_native_running(dir) { forget_job(name) }
+    if !on { remove_file_quiet(path); return Reply { code: 0 } }
+    write_job(name, path, true)
+}

@@ -80,7 +80,7 @@ Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on
 	./vial status
 	./vial ui
 
-The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk.
+The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk. A machine keeps running after you close the terminal, and it shuts down when you log out.
 
 On macOS, some things differ:
 
@@ -88,6 +88,7 @@ On macOS, some things differ:
 - Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
 - On Apple silicon, containers run images for `arm64` only.
 - A container can see an old or cut-off version of a shared file for a few seconds after you change it.
+- macOS guards Desktop, Documents, Downloads, iCloud Drive, and other disks. If `vial`, its profiles, or a shared directory is in one of these places, or you share your whole home directory, the machine stays a part of the program that started it, because it needs that program's permission. T3 Code, for example, ends such a machine after the turn of the Claude agent that started it. This does not apply to a machine that starts at login.
 
 ## Work with profiles
 

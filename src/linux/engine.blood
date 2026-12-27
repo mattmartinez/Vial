@@ -199,7 +199,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
     Reply { code: 0 }
 }
 
-fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let root = native_root()
     let dlog = std.path.join(dir, "daemon.log")
     let at_login = native_starts_at_login(name)
@@ -207,7 +207,11 @@ fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env
         let renewed = renew_login_job(name)
         if renewed.code != 0 { return (renewed, dlog) }
     }
-    if std.os.target() is .MacOs && at_login && start_login_job(name) { return (Reply { code: 0 }, dlog) }
+    if std.os.target() is .MacOs {
+        let job = start_job(name, dir, at_login)
+        if job.code == 0 { return (job, dlog) }
+        note(dir, "starts it without launchd: ${job.err}")
+    }
     let self_bin = std.sys.Process.self_path() ?? "vial"
     if std.os.target() is .Linux {
         if at_login {
