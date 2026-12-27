@@ -352,11 +352,15 @@ fn request_daemon_stop(dir: str) -> bool needs { std.sys.Unix, std.sys.Net, std.
     vm.read_line_timeout(fd, 64, 3_000_000_000).is_some()
 }
 
-fn stop_systemd_units(name: str, root: str) -> bool needs { std.sys.Process } {
-    if !(std.os.target() is .Linux) { return false }
+/// Tells systemd or launchd about a stop, also for a machine that has just failed, because they would start that one again.
+/// Returns whether systemd now ends the background process.
+fn stop_service(name: str, root: str) -> bool needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
+    // The machine may also run without a job, so its background process still has to hear about the stop.
+    if std.os.target() is .MacOs { forget_job(name); return false }
     let stopped = false
     for unit in [native_unit_name(name, root), transient_unit_name(name, root)] {
-        if run(["systemctl", "--user", "is-active", "--quiet", unit.clone()], false).code == 0 {
+        let state = run(["systemctl", "--user", "is-active", unit.clone()], false).out
+        if state == "active" || state == "activating" {
             let _ = run(["systemctl", "--user", "stop", "--no-block", unit.clone()], false)
             stopped = true
         }
@@ -376,12 +380,8 @@ fn wait_vm_stopped(dir: str, max_seconds: u64) -> bool needs { std.sys.Fs, std.s
 fn native_halt_mode(name: str, hard: bool) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Process } {
     let root = native_root()
     let dir = std.path.join(root, name)
-    if !is_native_running(dir) { return Reply { code: 0 } }
-    if !is_daemon_locked(dir) && live_proc_pid(dir, "qemu.meta").is_some() {
-        recover_orphan_qemu(dir, hard)
-        if !is_native_running(dir) { return Reply { code: 0 } }
-    }
-    let via_unit = stop_systemd_units(name, root)
+    let via_unit = stop_service(name, root)
+    if !is_daemon_locked(dir) && live_proc_pid(dir, "qemu.meta").is_some() { recover_orphan_qemu(dir, hard) }
     if !via_unit && is_daemon_locked(dir) { let _ = request_daemon_stop(dir) }
     let wait_s: u64 = if hard { 12 } else { 70 }
     if wait_vm_stopped(dir, wait_s) { return Reply { code: 0 } }

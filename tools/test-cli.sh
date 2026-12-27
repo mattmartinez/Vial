@@ -395,7 +395,11 @@ if [ "$1" = context ]; then
 fi
 exit 0
 NDOCK
-printf '#!/bin/sh\nexit 0\n' > "$nstub/bin/systemctl"
+cat > "$nstub/bin/systemctl" <<'UNIT'
+#!/bin/sh
+echo "$*" >> "$nstub/service"
+case "$*" in *is-active*) echo activating; exit 3;; esac
+UNIT
 printf '#!/bin/sh\necho "$*" >> "$nstub/service"\nexit 1\n' > "$nstub/bin/launchctl"
 chmod +x "$nstub/bin/"*
 echo default > "$nstub/ctx"
@@ -471,6 +475,13 @@ if [ "$real" = Darwin ]; then
 	done
 fi
 nrun autostart web >/dev/null
+: > "$nstub/service"
+nrun stop web
+if [ "$real" = Darwin ]; then
+	grep -xF "bootout $label" "$nstub/service" >/dev/null
+else
+	grep -xF -- "--user stop --no-block ${nunit##*/}" "$nstub/service" >/dev/null
+fi
 sed -i.old "s|$PWD/vial|/old/vial|" "$nunit"
 if grep -F "$PWD/vial" "$nunit" || nrun start web 2>"$nstub/err"; then exit 1; fi
 grep 'Cannot access /dev/' "$nstub/err" >/dev/null || grep -F "$PWD/vial" "$nunit" >/dev/null
