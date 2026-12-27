@@ -493,6 +493,8 @@ if [ "$real" = Darwin ]; then
 fi
 test ! -d "$nstub/vms/web"
 test ! -e "$nunit"
+nrun _daemon web 2>"$nstub/err"
+grep 'missing config' "$nstub/err" >/dev/null
 test "$(cat "$nstub/ctx")" = default
 test "$(nrun list --json)" = '[]'
 echo "ok: CLI and panel commands"

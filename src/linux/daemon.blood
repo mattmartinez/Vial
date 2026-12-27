@@ -717,8 +717,9 @@ fn spawn_qemu_with_cid(
 fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     let dir = native_dir(name)
     let .Some(cfg) = read_native_config(dir) else {
+        // After an error, launchd and systemd would try again every few seconds, although someone has deleted the machine by hand.
         daemon_log("missing config in $dir")
-        return 1
+        return 0
     }
     if cfg.token.is_empty() {
         cfg.token = generate_token()
