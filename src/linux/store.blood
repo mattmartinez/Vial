@@ -26,12 +26,7 @@ struct ProcMeta {
     start: u64
 }
 
-fn use_native() -> bool needs { std.sys.Env } {
-    let mode = std.sys.Env.var("VIAL_ENGINE") ?? ""
-    if mode == "native" { return true }
-    if mode == "lima" { return false }
-    std.os.target() is .Linux
-}
+fn use_native() -> bool needs { std.sys.Env } { (std.sys.Env.var("VIAL_ENGINE") ?? "") != "lima" }
 
 fn can_open_rw(path: str) -> bool needs { std.sys.Fs } {
     match try std.sys.Fs.open(path, .ReadWrite) {

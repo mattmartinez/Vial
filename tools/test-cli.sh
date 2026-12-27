@@ -367,8 +367,6 @@ mkdir -p "$nstub/bin" "$nstub/vms" "$nstub/cfg" "$nstub/home"
 real=$(/usr/bin/uname -s)
 arch=$(/usr/bin/uname -m)
 if [ "$arch" = arm64 ]; then arch=aarch64; fi
-engine=(-u VIAL_ENGINE)
-if [ "$real" = Darwin ]; then engine=(VIAL_ENGINE=native); fi
 printf '#!/bin/sh\necho "QEMU emulator version 9.0.0"\n' > "$nstub/bin/qemu-system-$arch"
 printf '#!/bin/sh\necho "curl 8.10.0"\n' > "$nstub/bin/curl"
 printf '#!/bin/sh\n/usr/bin/uname "$@"\n' > "$nstub/bin/uname"
@@ -402,7 +400,7 @@ chmod +x "$nstub/bin/"*
 echo default > "$nstub/ctx"
 export nstub
 nrun() {
-	env "${engine[@]}" HOME="$nstub/home" PATH="$nstub/bin" XDG_CONFIG_HOME="$nstub/cfg" VIAL_NATIVE_HOME="$nstub/vms" ./vial "$@"
+	env -u VIAL_ENGINE HOME="$nstub/home" PATH="$nstub/bin" XDG_CONFIG_HOME="$nstub/cfg" VIAL_NATIVE_HOME="$nstub/vms" ./vial "$@"
 }
 test "$(nrun list --json)" = '[]'
 test "$(nrun _panel snapshot)" = '[]'

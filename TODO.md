@@ -64,4 +64,4 @@ The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurfac
 
 ## Next
 
-- [ ] Make the engine without Lima the default on macOS, and remove `src/lima/engine.blood`.
+- [ ] Remove `src/lima/engine.blood` in a release or two, when nobody needs an older machine from Lima any more.
