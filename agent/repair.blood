@@ -1,0 +1,118 @@
+namespace agent
+
+// If the power goes out while packages are being installed or removed, some of them stay half done. Ubuntu's daily update then ends without a
+// message, on that day and on every later one, and the guest gets no more security updates.
+const REPAIR_DIR: str = "/etc/systemd/system/apt-daily-upgrade.service.d"
+const REPAIR_BODY: str = "[Service]\nEnvironment=DEBIAN_FRONTEND=noninteractive\nExecStartPre=-$PROGRAM repair\n"
+// apt and dpkg keep this file locked for as long as they run.
+const PACKAGE_LOCK: str = "/var/lib/dpkg/lock-frontend"
+
+fn is_locked(locks: str, inode: u64) -> bool { locks.contains(":$inode ") }
+
+/// Finds the packages that have to be unpacked again, in lines such as "install reinstreq half-installed libc6:amd64". dpkg takes "reinstreq" away
+/// if it fails to unpack them a second time, for example because the disk is full.
+fn half_unpacked(states: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for line in states.lines() {
+        let words = line.split(" ")
+        if words.len() == 4 && words[0] == "install" && (words[1] == "reinstreq" || words[2] == "half-installed") { found.push(words[3].clone()) }
+    }
+    found
+}
+
+fn unlisted_kernels(files: [str], grub: str) -> Vec<str> {
+    let kernels: Vec<str> = [file["vmlinuz-".len()..file.len()].clone() for file in files if file.starts_with("vmlinuz-")]
+    [kernel.clone() for kernel in kernels if !grub.contains("/initrd.img-$kernel\n")]
+}
+
+/// Compares a file from /boot with the checksums that its package brought along.
+fn is_complete(data: [u8], sums: str, file: str) -> bool {
+    let sum = std.enc.hex_str(std.crypto.md5(data))
+    sums.contains("$sum  boot/$file\n")
+}
+
+fn ask_dpkg(question: [str]) -> str needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = ["dpkg-query"]
+    for word in question { argv.push(word.clone()) }
+    let query = std.sys.argv_command(argv)
+    query.stdout = .Capture
+    match try std.sys.Process.run_status(query) {
+        .Ok(r) => r.stdout.clone(),
+        .Err(_) => { log("cannot ask dpkg about its packages"); "" },
+    }
+}
+
+/// The package that brought a file of /boot, or nothing.
+fn owner_of(file: str) -> str needs { std.sys.Process, std.sys.Stdio } { ask_dpkg(["--search", "/boot/$file"]).split(": ")[0].clone() }
+
+fn repair_step(move argv: Vec<str>) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let step = std.text.join(argv, " ")
+    let cmd = std.sys.argv_command(argv)
+    cmd.stdout = .Inherit
+    cmd.stderr = .Inherit
+    let ok = match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => r.status is .Code { code: 0 },
+        .Err(_) => false,
+    }
+    if !ok { log("this failed: $step") }
+    ok
+}
+
+/// Asks nothing, keeps settings that someone has changed, and takes no package away. The default solver of apt 3 gives up on some packages that belong
+/// together and are at different versions now, such as those of Perl.
+fn apt_install(again: [str]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let argv: Vec<str> = ["apt-get", "-qq", "-y", "--solver", "internal", "--no-remove", "-o", "Dpkg::Options::=--force-confold", "--fix-broken", "install"]
+    if !again.is_empty() { argv.push("--reinstall") }
+    for name in again { argv.push(name.clone()) }
+    repair_step(argv)
+}
+
+/// GRUB reads /boot without the journal of its file system. For about half a minute after a kernel or GRUB's own list was replaced, it still finds the
+/// place of the old one, where another file can already be. A power cut in that time would leave a machine that does not start.
+fn show_grub_the_changes() needs { std.sys.Process, std.sys.Stdio } { let _ = repair_step(["sync", "--file-system", "/boot"]) }
+
+/// /boot has a file system of its own, and after a power cut it can be some seconds behind dpkg's list. The files of a new kernel can still have the
+/// names there that dpkg gives them while it unpacks, and other packages of Ubuntu take each of those for one more kernel.
+fn settle_boot_files() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    for name in names("/boot") {
+        let file = std.text.strip_suffix(name, ".dpkg-new") ?? ""
+        if file == "" && !name.ends_with(".dpkg-tmp") { continue }
+        let owner = if file == "" { "" } else { owner_of(file) }
+        let complete = owner != "" && is_complete((std.sys.Fs.read("/boot/$name") ?? []).view_of(), read("/var/lib/dpkg/info/$owner.md5sums"), file)
+        let done = if complete { try std.sys.Fs.rename("/boot/$name", "/boot/$file") } else { try std.sys.Fs.remove("/boot/$name") }
+        let what = if complete { "give $file its name back" } else { "remove $name" }
+        log(if done.is_ok() { what } else { "cannot $what" })
+    }
+}
+
+/// Finishes what a power cut has interrupted, right before Ubuntu's daily update. With nothing to finish, this takes 1 to 2 s.
+///
+/// A new kernel gets its initrd and its place in GRUB's list at the very end of an update. What is left to do for it stands in a small file, and after a
+/// power cut that file can be empty. dpkg then calls the kernel installed, although no machine would ever start it. So each kernel that is not in GRUB's
+/// list at first is set up once more by its own package.
+fn repair() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let busy = match try std.sys.Fs.stat(PACKAGE_LOCK) {
+        .Ok(file) => is_locked(read("/proc/locks"), file.inode),
+        .Err(_) => false,
+    }
+    // Then the temporary files in /boot are still in use.
+    if busy { log("apt or dpkg is running, so nothing is repaired now"); return 1 }
+    settle_boot_files()
+    let unlisted = unlisted_kernels(names("/boot").view_of(), read("/boot/grub/grub.cfg"))
+    show_grub_the_changes()
+    let _ = repair_step(["dpkg", "--force-confold", "--configure", "-a"])
+    let _ = repair_step(["dpkg", "--remove", "--pending"])
+    let ok = apt_install([])
+    // The version of these is right, but not all of their files are there. The call above leaves them alone.
+    let again = half_unpacked(ask_dpkg(["--show", "--showformat", "$${db:Status-Want} $${db:Status-Eflag} $${db:Status-Status} $${binary:Package}\n"]))
+    if !again.is_empty() { ok = apt_install(again.view_of()) }
+    for kernel in unlisted {
+        let owner = owner_of("vmlinuz-$kernel")
+        if owner == "" { continue }
+        ok = repair_step(["dpkg-reconfigure", "--frontend=noninteractive", owner]) && ok
+        // The step above does not fail if its dpkg is killed, for example because the memory runs out.
+        if !unlisted_kernels(["vmlinuz-$kernel"], read("/boot/grub/grub.cfg")).is_empty() { log("GRUB does not start Linux $kernel yet"); ok = false }
+    }
+    show_grub_the_changes()
+    if ok { log("the packages are in order"); 0 } else { 1 }
+}

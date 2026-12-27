@@ -14,7 +14,8 @@
 
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
-- [ ] Forward UDP ports on Linux.
+- [ ] Show containers a changed shared file at once on macOS. Today they can see an old or cut-off version for a few seconds.
+- [ ] Run `amd64` images on Apple silicon through Rosetta.
 
 ## Speed
 
@@ -31,7 +32,7 @@ The numbers are first readings from one Linux computer on December 26, 2026. Oth
 | First start, with a new base disk | 86 s | Time each step, then run the downloads at the same time |
 | Start of a new machine | 14 to 18 s | Remove unused devices and services from the boot |
 | Start of a stopped machine | 11 to 15 s | Skip the initial RAM disk, which took 4 s of one boot |
-| Stop of a machine | Not measured | Time each service that stops |
+| Stop of a machine | 2 to 4 s | Remove the snap service from the guest, which took 2 s of one stop |
 | `docker run --rm` of a small image | Not measured | Try `crun` in place of `runc` |
 | Published port answers after `docker run` | About 1 s | Hold Docker's reply until the port is open, instead of looking once a second |
 | Data into and out of a published port | 62 MB/s in, 643 MB/s out | Find out why the way in is 10 times slower |
@@ -40,6 +41,7 @@ The numbers are first readings from one Linux computer on December 26, 2026. Oth
 | Shared folder, `npm install` and `git status` | Not measured | Replace 9p with virtiofs |
 | Container disk, with and without `fsync` | Not measured | Give the disk its own thread and `io_uring` |
 | Image pull and image build | Not measured | Measure after the disk and network changes |
+| Output of `docker exec`, `docker logs`, and `docker save` | Not measured | Raise the send buffer of the Docker socket, which is 8 KiB on macOS |
 | Memory held by an idle machine | All that Linux ever used | Turn on QEMU's free page reporting |
 | Processor use of an idle machine | Not measured | Lengthen the timers of the agent and the background process |
 | `vial start` on a running machine | About 30 ms | Keep it there |
@@ -50,15 +52,16 @@ The numbers are first readings from one Linux computer on December 26, 2026. Oth
 
 ## Calls to other libraries
 
-All three programs are in Blood. On Linux they link only libc, and the macOS panel also links Apple's frameworks. Blood's own library calls libc too, so a program without libc needs a change in Blood first.
+All four programs are in Blood. On Linux they link only libc. On macOS, the panel and `vial-machine` also link Apple's frameworks. Blood's own library calls libc too, so a program without libc needs a change in Blood first.
 
 Vial makes these calls itself:
 
-- [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel. Blood's library cannot pass an open file to another program yet.
+- [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel, and in `vial` and `vial-machine` on macOS. Blood's library cannot pass an open file to another program yet.
+- [ ] Replace the calls for `AF_VSOCK`, for terminals in the guest, and for the limit on open files. Blood's library covers none of them yet.
 - [ ] Replace `statvfs` and `fallocate` in the recorder. Blood's library covers neither yet.
 
-The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurface, QuartzCore, and the Objective-C runtime, and it copies its picture with `memcpy`. These calls stay, because macOS shows windows only through its own frameworks.
+The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurface, QuartzCore, and the Objective-C runtime, and it copies its picture with `memcpy`. These calls stay, because macOS shows windows only through its own frameworks. `vial-machine` calls Virtualization, Foundation, and Grand Central Dispatch for the same reason, because macOS runs machines only that way.
 
 ## Next
 
-- [ ] Run machines without Lima on Apple silicon and Intel macOS. Linux now runs the native Blood engine by default, and `src/lima/engine.blood` holds the remaining macOS Lima calls.
+- [ ] Remove `src/lima/engine.blood` in a release or two, when nobody needs an older machine from Lima any more.

@@ -178,7 +178,15 @@ fn open_exec_poller(fd: std.os.Fd) -> Option<std.sys.Poller> needs { std.sys.Net
     .None
 }
 
-fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Tty } {
+/// Watches the terminal's input. macOS cannot watch `/dev/tty`, so there the output, which is the same terminal, takes its place.
+fn watch_terminal(mut poller: std.sys.Poller) needs { std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
+    let input = std.sys.Token { raw: TTY_TOK_STDIN }
+    if (try std.sys.Poll.register(mut poller, 0, input, std.sys.Interest.of(.Readable))).is_ok() { return }
+    let _ = VsockConnectSys.dup2(1, 0)
+    std.sys.Poll.register(mut poller, 0, input, std.sys.Interest.of(.Readable))?
+}
+
+fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Signals, std.sys.Stdio, std.sys.Tty, VsockConnectSys } {
     let (cols, rows) = current_winsize()
     let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: true, cols: cols, rows: rows }
     if !send_exec_req(fd, req, "Could not send interactive exec request.") { return 1 }
@@ -193,13 +201,13 @@ fn native_exec_tty(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.
     let .Some(poller) = open_exec_poller(fd) else { return 1 }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
     let ready = try {
-        std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))?
+        watch_terminal(mut poller)?
         if std.sys.Signals.poll_fd(watch) is .Some(sfd) {
             std.sys.Poll.register_fd(mut poller, sfd, std.sys.Token { raw: TTY_TOK_SIGNAL }, std.sys.Interest.of(.Readable))?
         }
         true
     } catch { std.sys.IoError { .. } => false }
-    if !ready { return 1 }
+    if !ready { return error("Vial cannot read from this terminal.") }
     tty_relay_loop(fd, watch, mut poller, cols, rows)
 }
 
@@ -228,7 +236,10 @@ fn pipe_relay_loop(fd: std.os.Fd, mut poller: std.sys.Poller, mut st: HostStream
     }
 }
 
-fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+/// Whether the input is a file. There is no need to wait for one, and macOS would never tell that it has ended.
+fn reads_file() -> bool needs { std.sys.Fs } { std.sys.Stdio.stdin_stat() is .Some(input) && input.kind is .File }
+
+fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio, std.sys.Fs } {
     let req = vm.ExecRequest { token: token.clone(), argv: argv.clone(), cwd: "/", tty: false }
     if !send_exec_req(fd, req, "Could not send exec request.") { return 1 }
     let .Some(poller) = open_exec_poller(fd) else { return 1 }
@@ -241,7 +252,7 @@ fn native_exec_piped(fd: std.os.Fd, token: str, argv: Vec<str>) -> u8 needs { st
     if !st.stdin_open {
         vm.push_frame(mut st.out_q, vm.FRAME_STDIN_EOF, [])
         let _ = vm.flush_nonblocking(fd, mut st.out_q)
-    } else if (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))).is_ok() {
+    } else if !reads_file() && (try std.sys.Poll.register(mut poller, 0, std.sys.Token { raw: TTY_TOK_STDIN }, std.sys.Interest.of(.Readable))).is_ok() {
         st.stdin_polled = true
         st.stdin_armed = true
     }

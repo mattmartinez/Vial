@@ -1,0 +1,43 @@
+/// How a program on macOS reaches a port of the guest. Apple opens such connections only for the process that runs the
+/// machine. That process listens on this socket in the machine's directory, takes a port number, and passes back the
+/// descriptor of a connection. The client then closes the socket, which tells that the descriptor has arrived.
+namespace vm
+
+pub const DOOR: str = "vm.sock"
+pub const PORT_BYTES: u64 = 4
+pub const MESSAGE_BYTES: u64 = 40
+
+const SOL_SOCKET_DARWIN: u64 = 0xffff
+const SCM_RIGHTS: u64 = 1
+const CONTROL_BYTES: u32 = 16
+
+/// Darwin's `struct msghdr`.
+@repr(C)
+@derive(Copy)
+pub struct DarwinMessage {
+    pub name: u64 = 0
+    pub name_len: u32 = 0
+    pub pad0: u32 = 0
+    pub parts: u64
+    pub part_count: i32 = 1
+    pub pad1: i32 = 0
+    pub control: u64
+    pub control_len: u32
+    pub flags: i32 = 0
+}
+
+/// What a message with one descriptor points to, for memory at the address `at`: its only part, the header of the
+/// descriptor, the descriptor itself in the upper half of the fourth word, and the byte that makes up the part.
+pub fn descriptor_words(at: u64, fd: u64) -> Vec<u64> {
+    [at + 32, 1, CONTROL_BYTES.to_u64() | (SOL_SOCKET_DARWIN << 32), SCM_RIGHTS | (fd << 32), 0]
+}
+
+pub fn descriptor_message(at: u64) -> DarwinMessage {
+    DarwinMessage { parts: at, control: at + 16, control_len: CONTROL_BYTES }
+}
+
+/// The descriptor in a message that arrived, or none if the message brought nothing.
+pub fn passed_descriptor(message: DarwinMessage, words: [u64]) -> Option<i32> {
+    if message.control_len < CONTROL_BYTES || words.len < 4 || (words[3] & 0xffffffff) != SCM_RIGHTS { return .None }
+    .Some((words[3] >> 32).to_i32())
+}

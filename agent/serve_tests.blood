@@ -1,18 +1,18 @@
 namespace agent
 
 test "control replies answer ping, ports, latest, and status" {
-    assert control_reply("ping", .None, []) == "ok\n"
-    assert control_reply("ports", .None, [8080, 18089]) == "[8080,18089]\n"
-    assert control_reply("latest", .None, []).starts_with("err ")
+    assert control_reply("ping", .None, [], []) == "ok\n"
+    assert control_reply("ports", .None, [8080, 18089], []) == "[8080,18089]\n"
+    assert control_reply("latest", .None, [], []).starts_with("err ")
     let sample = Reading {
         boot: "b1", at: 1700000000, uptime: 42, cpu: 15, memory: 2048,
         used: 512, storage: 1200, moved: 4, stalled: 0, kills: 0,
         containers: [Load { id: "aabb11223344", name: "api", cpu: 9, used: 64 }]
     }
-    assert control_reply("latest", .Some(sample.clone()), []) == "15\n512\n1200\n42\naabb11223344 9 64\n"
-    let status_json = control_reply("status", .Some(sample), [18089])
+    assert control_reply("latest", .Some(sample.clone()), [], []) == "15\n512\n1200\n42\naabb11223344 9 64\n"
+    let status_json = control_reply("status", .Some(sample), [18089], [])
     let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
-    assert parsed.sampled && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089]
+    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089]
     assert parsed.containers.len() == 1 && parsed.containers[0].name == "api"
 }
 
@@ -62,5 +62,218 @@ test "mount spec parser handles spaces and ignores invalid lines" {
     assert strip_auth_prefix("abc123 ping", "abc123") == .Some("ping")
     assert strip_auth_prefix("wrong ping", "abc123") is .None
     assert strip_auth_prefix("ping", "") is .None
+    assert history_command("history 60 json") == .Ok([PROGRAM, "history", "60", "json"])
+    assert history_command("history 1441 json") is .Err(_) && history_command("history 60") is .Err(_)
     assert processor("") == (0, 0)
+}
+
+test "Docker's name for the computer points there unless the file has its own" {
+    let ours = "{\n  \"dns\": [\"172.17.0.1\"],\n  \"log-driver\": \"json-file\"\n}\n"
+    let next = with_host_gateway(ours)
+    assert next == "{\n  \"dns\": [\"172.17.0.1\"],\n  \"host-gateway-ips\": [\"10.0.2.2\"],\n  \"log-driver\": \"json-file\"\n}\n"
+    assert with_host_gateway(next) == next && with_host_gateway("{}") == "{}"
+}
+
+test "the guest gets Vial's settings only once" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("vial-conf") { dir =>
+            assert set_conf("$dir/a.d", LOGIND_BODY) && read("$dir/a.d/vial.conf") == LOGIND_BODY
+            assert !set_conf("$dir/a.d", LOGIND_BODY) && set_conf("$dir/a.d", RESOLVED_BODY)
+        }?
+    }
+}
+
+/// Answers each datagram with its size and the port that it came from.
+fn answer_sizes(server: std.os.Fd) needs { std.sys.Net } {
+    let data = std.bytes.Bytes.new()
+    while (try std.sys.Net.recv_from(server, mut data, 100)).ok() is .Some(info) {
+        let from = match info.addr { .V4 { port, .. } => port, .V6 { .. } => 0 }
+        let _ = (try std.sys.Net.send_to(server, info.addr, std.bytes.of_str("${data.len()} $from").view_of())).is_ok()
+        data.clear()
+    }
+}
+
+/// The answer to one datagram that a client of the computer sends to a port of the guest.
+fn ask_over(mut computer: vm.DatagramLine, mut daemon: vm.Relay, mut st: ServeState, mut poller: std.sys.Poller, server: std.os.Fd, d: vm.Datagram) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let events: Vec<std.sys.PollEvent> = []
+    assert computer.put(d.port, d.client, d.fresh, d.data.view_of()) && computer.flush(mut poller)
+    for _ in 0..100 {
+        let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000))).ok() ?? 0
+        for i in 0..n { let _ = daemon.handle(mut poller, events[i]) || st.port_relay.handle(mut poller, events[i]) || udp_event(mut st.udp, mut poller, events[i], 5) }
+        answer_sizes(server)
+        assert computer.fill()
+        for got in computer.take() { if got.port == d.port && got.client == d.client { return std.text.from_utf8_lossy(got.data.view_of()) } }
+    }
+    "no answer"
+}
+
+test "UDP servers in the guest answer each client of the computer over one framed line" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Linux) { return }
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let web = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.close_quiet(move web)
+        let names = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.close_quiet(move names)
+        std.sys.Net.set_nonblocking(web, true)?
+        std.sys.Net.set_nonblocking(names, true)?
+        let (web_port, names_port) = (std.sys.Net.local_port(web)?, std.sys.Net.local_port(names)?)
+        let st = ServeState {}
+        let daemon = vm.Relay.with_limits(DOCKER_RELAY_BASE, 1)
+        st.port_relay.use_frames()
+        daemon.use_frames()
+        let (line, asked) = std.sys.Unix.pair()?
+        dispatch_port(mut st, mut poller, std.os.into_raw(move asked), "udp", [], 0)
+        let greeting = std.bytes.Bytes.new()
+        assert (try std.sys.Net.recv_upto(line, mut greeting, 3)).ok() == .Some(3) && greeting.view_of() == b"ok\n"
+        let line_raw = std.os.into_raw(move line)
+        let (outside, ours) = std.sys.Unix.pair()?
+        daemon.join(mut poller, std.os.from_raw(line_raw), move outside, [])
+        let computer = vm.DatagramLine.open(mut poller, move ours, 1)
+
+        let five = std.bytes.of_str("three").view_of().to_vec()
+        let first = ask_over(mut computer, mut daemon, mut st, mut poller, web, vm.Datagram { port: web_port, client: 3, fresh: true, data: five.clone() })
+        assert first.starts_with("5 ")
+        assert ask_over(mut computer, mut daemon, mut st, mut poller, web, vm.Datagram { port: web_port, client: 3, fresh: false, data: five.clone() }) == first
+        let other = ask_over(mut computer, mut daemon, mut st, mut poller, web, vm.Datagram { port: web_port, client: 900, fresh: false, data: five.clone() })
+        assert other.starts_with("5 ") && other != first
+        assert ask_over(mut computer, mut daemon, mut st, mut poller, names, vm.Datagram { port: names_port, client: 3, fresh: false, data: [] }).starts_with("0 ")
+        let later = ask_over(mut computer, mut daemon, mut st, mut poller, web, vm.Datagram { port: web_port, client: 3, fresh: true, data: five })
+        assert later.starts_with("5 ") && later != first
+
+        assert st.udp.ports.len() == 2
+        sweep_udp(mut st.udp, mut poller, 5 + UDP_IDLE_NS)
+        assert st.udp.ports[0].port == 0 && st.udp.ports[1].peers.is_empty() && st.udp.line.is_open()
+        computer.close(mut poller)
+        daemon.close_all(mut poller)
+        shutdown_serve(mut st, mut poller)
+        assert !st.udp.line.is_open()
+    }
+}
+
+test "the output of a command reaches the connection whole at any size" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.close_quiet(move ours)
+        let raw = std.os.into_raw(move theirs)
+        let got = std.bytes.Bytes.new()
+        scope {
+            let agent = fork {
+                let fd = std.os.from_raw(raw)
+                let much = (try send_output(fd, ["head", "-c", "5000000", "/dev/zero"])).ok() ?? 255
+                let none = (try send_output(fd, ["false"])).ok() ?? 255
+                std.sys.close_quiet(move fd)
+                much == 0 && none == 1
+            }
+            while ((try std.sys.Net.recv_upto(ours, mut got, 65_536)).ok() ?? 0) > 0 {}
+            assert std.tasks.Task.join_ok(move agent)
+        }
+        assert got.len() == 5_000_000
+    }
+}
+
+fn hex(bytes: std.bytes.Bytes) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bytes.len() { out.push_hex(bytes.byte(i).to_u64(), 2, .Lower) }
+    out.into_str_lossy()
+}
+
+const ACCEPT_7: str = "20000000010301000000000000000000000016120c0002000000000100000007"
+const REFUSE_258: str = "28000000010301000000000000000000000016120c00020000000001000001020800030000001612"
+
+test "the kernel's queue gets the right bytes, and its packets name the client and the port" {
+    let setup = queue_setup()
+    assert hex(setup[0]) == "1c000000020301000000000000000000000016120800010001000002"
+    assert hex(setup[1]) == "2000000002030100000000000000000000001612090002000000008002000000"
+    assert hex(verdict_message(7, NF_ACCEPT, 0)) == ACCEPT_7
+    assert hex(verdict_message(258, NF_ACCEPT, CLOSED_MARK)) == REFUSE_258
+    let packet = "70000000000301000000000000000000000016120c000100000001020800000008000500000000031000090000000000000000000000000030000a004600003c1c4640004006b1e6ac1100020a000202010101019c400bb80000000000000000000000000000000008000c0000000001"
+    let error = "24000000020000000000000000000000ffffffff00000000000000000000000000000000"
+    let data = std.bytes.Bytes.new()
+    let _ = data.push_hex_decoded("$packet$error$packet")?
+    let (knocks, code) = read_knocks(data.view_of())
+    assert knocks.len() == 2 && code == 1
+    assert knocks[1].id == 258 && knocks[1].who == 0x20011ac0bb89c40 && knocks[1].port == 3000
+    for len in 0..data.len() { assert read_knocks(data.view_range(0, len)).0.len() <= 1 }
+}
+
+fn heard(raw: i32) -> std.bytes.Bytes needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let data = std.bytes.Bytes.new()
+    let _ = (try std.sys.Net.recv_upto(fd, mut data, 4096)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    data
+}
+
+fn tell(raw: i32, byte: u8) needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let _ = (try std.sys.Net.send(fd, [byte])).is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+test "the computer decides whether a client's port is open" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let near: Vec<i32> = []
+        let far: Vec<i32> = []
+        for _ in 0..4 {
+            let (a, b) = std.sys.Unix.pair()?
+            near.push(std.os.into_raw(move a))
+            far.push(std.os.into_raw(move b))
+        }
+        let h = HostSide { queue: near[0], spares: [near[1], near[2], near[3]] }
+        h.callers = [Caller { knock: Knock { id: 7, who: 70, port: 3000 }, deadline: 100 }, Caller { knock: Knock { id: 258, who: 80, port: 81 }, deadline: 100 }]
+        ask_computer(mut h, mut poller)
+        assert h.spares == [near[1]] && h.callers[0].asked == near[3] && h.callers[1].asked == near[2]
+        assert heard(far[3]).into_str_lossy() == "3000\n" && heard(far[2]).into_str_lossy() == "81\n"
+
+        // The first client's connection ends without an answer, so the last spare one takes its place.
+        std.sys.close_quiet(std.os.from_raw(far[3]))
+        hear_computer(mut h, mut poller, near[3], 1)
+        assert h.spares.is_empty() && h.callers[0].asked == near[1] && h.welcome.is_empty()
+        assert heard(far[1]).into_str_lossy() == "3000\n"
+        tell(far[1], vm.HOST_OPEN)
+        hear_computer(mut h, mut poller, near[1], 1)
+        assert h.callers.len() == 1 && h.welcome.len() == 1 && h.welcome[0].who == 70
+        tell(far[2], vm.HOST_CLOSED)
+        hear_computer(mut h, mut poller, near[2], 1)
+        assert h.callers.is_empty() && h.welcome.len() == 1
+        assert hex(heard(far[0])) == "$ACCEPT_7$REFUSE_258"
+
+        // Nobody comes in for the first client, and nothing answers for a third one.
+        h.callers.push(Caller { knock: Knock { id: 258, who: 90, port: 82 }, deadline: 50 })
+        sweep_host_side(mut h, mut poller, 60)
+        assert h.callers.is_empty() && h.welcome.len() == 1 && hex(heard(far[0])) == REFUSE_258
+        sweep_host_side(mut h, mut poller, 2 + CALLER_TIMEOUT_NS)
+        assert h.welcome.is_empty()
+        close_host_side(mut h, mut poller)
+        for raw in far[0..3] { std.sys.close_quiet(std.os.from_raw(raw)) }
+    }
+}
+
+test "a client gets the computer's side for its own address and port, also when it uses one port for two" {
+    let address: u64 = 0x20011ac
+    let first = Welcome { who: address << 32 | 3000 << 16 | 40000, raw: 10, deadline: 100 }
+    let second = Welcome { who: address << 32 | 81 << 16 | 40000, raw: 11, deadline: 100 }
+    let h = HostSide { welcome: [first, second] }
+    assert take_welcome(mut h, address << 16 | 82) == -1 && take_welcome(mut h, 0x30011ac << 16 | 81) == -1
+    assert take_welcome(mut h, address << 16 | 81) == 11 && take_welcome(mut h, address << 16 | 81) == -1
+    assert take_welcome(mut h, address << 16 | 3000) == 10 && h.welcome.is_empty()
+}
+
+test "the kernel knows which port a client wanted, if it keeps track of connections" {
+    provide { std.sys.Host, VsockListenSys } {
+        let any = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }
+        let door = std.sys.Net.listen(any, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+        defer std.sys.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        let caller = std.sys.Net.connect(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: port }, .None)?
+        defer std.sys.close_quiet(move caller)
+        let client = std.sys.Net.accept(door)?
+        defer std.sys.close_quiet(move client)
+        let wants = wanted_by(client)
+        assert wants == 0 || wants == 0x0100007f << 16 | port.to_u64()
+    }
 }

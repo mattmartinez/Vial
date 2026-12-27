@@ -1,0 +1,293 @@
+/// The parts of Apple's Virtualization framework that a machine needs.
+namespace machine
+
+/// An Objective-C object or a dispatch queue.
+@derive(Copy)
+@repr(transparent) struct Apple { priv raw: u64 }
+
+shareable extern service Vz {
+    @objc_class("NSString") fn string_class() -> Apple;
+    @objc_class("NSURL") fn url_class() -> Apple;
+    @objc_class("NSMutableArray") fn array_class() -> Apple;
+    @objc_class("VZVirtualMachineConfiguration") fn plan_class() -> Apple;
+    @objc_class("VZGenericPlatformConfiguration") fn platform_class() -> Apple;
+    @objc_class("VZEFIBootLoader") fn loader_class() -> Apple;
+    @objc_class("VZEFIVariableStore") fn variables_class() -> Apple;
+    @objc_class("VZDiskImageStorageDeviceAttachment") fn image_class() -> Apple;
+    @objc_class("VZVirtioBlockDeviceConfiguration") fn disk_class() -> Apple;
+    @objc_class("VZNATNetworkDeviceAttachment") fn nat_class() -> Apple;
+    @objc_class("VZVirtioNetworkDeviceConfiguration") fn network_class() -> Apple;
+    @objc_class("VZMACAddress") fn address_class() -> Apple;
+    @objc_class("VZVirtioEntropyDeviceConfiguration") fn entropy_class() -> Apple;
+    @objc_class("VZFileSerialPortAttachment") fn log_class() -> Apple;
+    @objc_class("VZVirtioConsoleDeviceSerialPortConfiguration") fn console_class() -> Apple;
+    @objc_class("VZVirtioSocketDeviceConfiguration") fn socket_class() -> Apple;
+    @objc_class("VZVirtioFileSystemDeviceConfiguration") fn share_class() -> Apple;
+    @objc_class("VZSingleDirectoryShare") fn single_class() -> Apple;
+    @objc_class("VZSharedDirectory") fn directory_class() -> Apple;
+    @objc_class("VZVirtualMachine") fn machine_class() -> Apple;
+
+    @objc("new") fn new_obj(cls: Apple) -> Apple;
+    @objc("alloc") fn alloc(cls: Apple) -> Apple;
+    @objc("retain") fn retain(o: Apple) -> Apple;
+    @objc("stringWithUTF8String:") fn string(cls: Apple, text: std.ffi.CStr) -> Apple;
+    @objc("UTF8String") fn utf8(text: Apple) -> Option<std.ffi.CStr>;
+    @objc("localizedDescription") fn description(error: Apple) -> Apple;
+    @objc("fileURLWithPath:") fn file_url(cls: Apple, path: Apple) -> Apple;
+    @objc("array") fn array(cls: Apple) -> Apple;
+    @objc("addObject:") fn add(array: Apple, o: Apple);
+    @objc("firstObject") fn first(array: Apple) -> Option<Apple>;
+
+    @objc("setPlatform:") fn set_platform(plan: Apple, platform: Apple);
+    @objc("setBootLoader:") fn set_loader(plan: Apple, loader: Apple);
+    @objc("setCPUCount:") fn set_cpus(plan: Apple, count: u64);
+    @objc("setMemorySize:") fn set_memory(plan: Apple, bytes: u64);
+    @objc("setStorageDevices:") fn set_disks(plan: Apple, all: Apple);
+    @objc("setNetworkDevices:") fn set_networks(plan: Apple, all: Apple);
+    @objc("setEntropyDevices:") fn set_entropy(plan: Apple, all: Apple);
+    @objc("setSerialPorts:") fn set_consoles(plan: Apple, all: Apple);
+    @objc("setSocketDevices:") fn set_sockets(plan: Apple, all: Apple);
+    @objc("setDirectorySharingDevices:") fn set_shares(plan: Apple, all: Apple);
+    @objc("validateWithError:") fn validate(plan: Apple, mut error: Option<Apple>) -> bool;
+
+    @objc("initCreatingVariableStoreAtURL:options:error:") fn make_variables(o: Apple, url: Apple, options: u64, mut error: Option<Apple>) -> Option<Apple>;
+    @objc("setVariableStore:") fn set_variables(loader: Apple, store: Apple);
+    @objc("initWithURL:readOnly:cachingMode:synchronizationMode:error:")
+    fn open_image(o: Apple, url: Apple, read_only: bool, caching: i64, sync: i64, mut error: Option<Apple>) -> Option<Apple>;
+    @objc("initWithAttachment:") fn with_attachment(o: Apple, attachment: Apple) -> Apple;
+    @objc("setAttachment:") fn set_attachment(device: Apple, attachment: Apple);
+    @objc("initWithString:") fn parse_address(o: Apple, text: Apple) -> Option<Apple>;
+    @objc("setMACAddress:") fn set_address(device: Apple, address: Apple);
+    @objc("initWithURL:append:error:") fn open_log(o: Apple, url: Apple, append: bool, mut error: Option<Apple>) -> Option<Apple>;
+    @objc("initWithTag:") fn with_tag(o: Apple, tag: Apple) -> Apple;
+    @objc("initWithURL:readOnly:") fn directory(o: Apple, url: Apple, read_only: bool) -> Apple;
+    @objc("initWithDirectory:") fn single(o: Apple, directory: Apple) -> Apple;
+    @objc("setShare:") fn set_share(device: Apple, share: Apple);
+
+    @objc("initWithConfiguration:queue:") fn machine(o: Apple, plan: Apple, queue: Apple) -> Apple;
+    @objc("socketDevices") fn sockets(machine: Apple) -> Apple;
+    @objc("state") fn state(machine: Apple) -> i64;
+    @objc("startWithCompletionHandler:") fn start(machine: Apple, done: objc.OnceBlock<fn(Option<Apple>) -> ()>);
+    @objc("canRequestStop") fn can_ask(machine: Apple) -> bool;
+    @objc("requestStopWithError:") fn ask_to_stop(machine: Apple, mut error: Option<Apple>) -> bool;
+    @objc("connectToPort:completionHandler:") fn connect(device: Apple, port: u32, done: objc.OnceBlock<fn(Option<Apple>, Option<Apple>) -> ()>);
+    @objc("fileDescriptor") fn descriptor(connection: Apple) -> i32;
+
+    @objc_block("once") fn work(f: () -> ()) -> objc.OnceBlock<fn() -> ()>;
+    @objc_block("once") fn on_done(f: (Option<Apple>) -> ()) -> objc.OnceBlock<fn(Option<Apple>) -> ()>;
+    @objc_block("once") fn on_connected(f: (Option<Apple>, Option<Apple>) -> ()) -> objc.OnceBlock<fn(Option<Apple>, Option<Apple>) -> ()>;
+}
+
+shareable extern service Darwin {
+    fn make_queue(label: std.ffi.CStr, kind: u64) -> Apple = "dispatch_queue_create";
+    fn run(queue: Apple, work: objc.OnceBlock<fn() -> ()>) = "dispatch_async";
+    fn push_pool() -> u64 = "objc_autoreleasePoolPush";
+    fn pop_pool(pool: u64) = "objc_autoreleasePoolPop";
+    fn write(fd: i32, @ptr data: [u64], len: u64) -> i64 = "write";
+    fn dup(fd: i32) -> i32 = "dup";
+    fn malloc(size: u64) -> u64 = "malloc";
+    fn free(at: u64) = "free";
+    fn fill(at: u64, @ptr words: [u64], len: u64) -> u64 = "memcpy";
+    fn sendmsg(fd: i32, message: vm.DarwinMessage, flags: i32) -> i64 = "sendmsg";
+    fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
+    fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
+}
+
+const VZ_CACHED: i64 = 2
+const VZ_FSYNC: i64 = 2
+const VZ_OVERWRITE: u64 = 1
+
+const VZ_STOPPED: u64 = 0
+const VZ_RUNNING: u64 = 1
+const VZ_ERROR: u64 = 3
+
+/// What a callback writes for the main loop: this, then a number.
+const SAY_STATE: u64 = 1
+const SAY_START_FAILED: u64 = 2
+const SAY_PASSED: u64 = 3
+const ANSWER_BYTES: u64 = 16
+
+/// A machine and the way its callbacks answer. Apple wants every call for a machine on the machine's own queue.
+@derive(Copy)
+struct AppleMachine {
+    machine: Apple
+    sockets: Apple
+    queue: Apple
+    answers: i32
+}
+
+struct ApplePlan {
+    cpus: u64
+    memory_gb: u64
+    address: str
+    disk: str
+    seed: str
+    variables: str
+    log: str
+    shares: Vec<str> = []
+}
+
+fn ns(text: str) -> Apple needs { Vz } {
+    provide { std.mem.Arena } { Vz.string(Vz.string_class(), std.ffi.CStr.from_str(text) ?? c"") }
+}
+
+fn ns_file(path: str) -> Apple needs { Vz } { Vz.file_url(Vz.url_class(), ns(path)) }
+
+fn ns_list(o: Apple) -> Apple needs { Vz } {
+    let all = Vz.array(Vz.array_class())
+    Vz.add(all, o)
+    all
+}
+
+fn reason(error: Option<Apple>) -> str needs { Vz } {
+    let .Some(e) = error else { return "no reason given" }
+    let .Some(text) = Vz.utf8(Vz.description(e)) else { return "no reason given" }
+    text.to_str() ?? "no reason given"
+}
+
+struct AppleRefused { why: str }
+
+fn apple_disk(path: str, read_only: bool) -> Apple needs { Vz } fails { AppleRefused } {
+    let error: Option<Apple> = .None
+    // The framework's own choice of caching has corrupted Linux file systems on Apple silicon.
+    let .Some(image) = Vz.open_image(Vz.alloc(Vz.image_class()), ns_file(path), read_only, VZ_CACHED, VZ_FSYNC, mut error) else {
+        fail AppleRefused { why: "Could not open $path. ${reason(error)}" }
+    }
+    Vz.with_attachment(Vz.alloc(Vz.disk_class()), image)
+}
+
+/// A full disk or a power failure can leave an empty file here, and that crashes Apple's framework.
+/// Ubuntu needs none of the old settings, so each start writes new ones.
+fn apple_variables(path: str) -> Apple needs { Vz } fails { AppleRefused } {
+    let error: Option<Apple> = .None
+    let .Some(store) = Vz.make_variables(Vz.alloc(Vz.variables_class()), ns_file(path), VZ_OVERWRITE, mut error) else {
+        fail AppleRefused { why: "Could not write $path. ${reason(error)}" }
+    }
+    store
+}
+
+fn apple_shares(paths: [str]) -> Apple needs { Vz } {
+    let all = Vz.array(Vz.array_class())
+    for i in 0..paths.len {
+        let device = Vz.with_tag(Vz.alloc(Vz.share_class()), ns("vial$i"))
+        let folder = Vz.directory(Vz.alloc(Vz.directory_class()), ns_file(paths[i]), false)
+        Vz.set_share(device, Vz.single(Vz.alloc(Vz.single_class()), folder))
+        Vz.add(all, device)
+    }
+    all
+}
+
+fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz } fails { AppleRefused } {
+    let disks = ns_list(apple_disk(p.disk, false)?)
+    Vz.add(disks, apple_disk(p.seed, true)?)
+    Vz.set_disks(plan, disks)
+
+    let network = Vz.new_obj(Vz.network_class())
+    Vz.set_attachment(network, Vz.new_obj(Vz.nat_class()))
+    let .Some(address) = Vz.parse_address(Vz.alloc(Vz.address_class()), ns(p.address)) else {
+        fail AppleRefused { why: "${p.address} is no network address." }
+    }
+    Vz.set_address(network, address)
+    Vz.set_networks(plan, ns_list(network))
+
+    let error: Option<Apple> = .None
+    let .Some(log) = Vz.open_log(Vz.alloc(Vz.log_class()), ns_file(p.log), false, mut error) else {
+        fail AppleRefused { why: "Could not open ${p.log}. ${reason(error)}" }
+    }
+    let console = Vz.new_obj(Vz.console_class())
+    Vz.set_attachment(console, log)
+    Vz.set_consoles(plan, ns_list(console))
+
+    Vz.set_entropy(plan, ns_list(Vz.new_obj(Vz.entropy_class())))
+    Vz.set_sockets(plan, ns_list(Vz.new_obj(Vz.socket_class())))
+    Vz.set_shares(plan, apple_shares(p.shares.view_of()))
+}
+
+/// Puts a machine together. `answers` is the socket on which its callbacks report to the main loop.
+fn apple_machine(p: ApplePlan, answers: i32) -> AppleMachine needs { Vz, Darwin } fails { AppleRefused } {
+    let pool = Darwin.push_pool()
+    defer Darwin.pop_pool(pool)
+    let plan = Vz.new_obj(Vz.plan_class())
+    let loader = Vz.new_obj(Vz.loader_class())
+    Vz.set_variables(loader, apple_variables(p.variables)?)
+    Vz.set_loader(plan, loader)
+    Vz.set_platform(plan, Vz.new_obj(Vz.platform_class()))
+    Vz.set_cpus(plan, p.cpus)
+    Vz.set_memory(plan, p.memory_gb << 30)
+    apple_devices(plan, p)?
+    let error: Option<Apple> = .None
+    if !Vz.validate(plan, mut error) { fail AppleRefused { why: reason(error) } }
+    let queue = Darwin.make_queue(c"vial.machine", 0)
+    let machine = Vz.machine(Vz.alloc(Vz.machine_class()), plan, queue)
+    let .Some(sockets) = Vz.first(Vz.sockets(machine)) else { fail AppleRefused { why: "The machine has no socket device." } }
+    AppleMachine { machine: machine, sockets: Vz.retain(sockets), queue: queue, answers: answers }
+}
+
+fn tell(answers: i32, what: u64, number: u64) needs { Darwin } {
+    let _ = Darwin.write(answers, [what, number], ANSWER_BYTES)
+}
+
+fn apple_start(m: AppleMachine) needs { Vz, Darwin, objc.BlockSys, std.sys.Stdio } {
+    let work = Vz.work() {
+        let done = Vz.on_done() { error =>
+            if error is .Some(_) {
+                std.sys.Stdio.eprintln("vial-machine: macOS could not start the machine. ${reason(error)}")
+                tell(m.answers, SAY_START_FAILED, 0)
+            } else { tell(m.answers, SAY_STATE, VZ_RUNNING) }
+        }
+        Vz.start(m.machine, done)
+        objc.once_block_release(move done)
+    }
+    Darwin.run(m.queue, work)
+    objc.once_block_release(move work)
+}
+
+/// Answers with `SAY_STATE` if the machine is no longer in the state that the main loop knows.
+fn apple_check(m: AppleMachine, known: u64) needs { Vz, Darwin, objc.BlockSys } {
+    let work = Vz.work() {
+        let now = Vz.state(m.machine).to_u64()
+        if now != known { tell(m.answers, SAY_STATE, now) }
+    }
+    Darwin.run(m.queue, work)
+    objc.once_block_release(move work)
+}
+
+fn pass_descriptor(client: i32, fd: i32) needs { Darwin } {
+    let at = Darwin.malloc(vm.MESSAGE_BYTES)
+    if at == 0 { return }
+    let _ = Darwin.fill(at, vm.descriptor_words(at, fd.to_u64()).view_of(), vm.MESSAGE_BYTES)
+    let _ = Darwin.sendmsg(client, vm.descriptor_message(at), 0)
+    Darwin.free(at)
+}
+
+/// Opens a port of the guest and gives the client the descriptor of that connection. If nothing listens there, the
+/// client's connection closes without one.
+fn apple_connect(m: AppleMachine, port: u32, client: i32) needs { Vz, Darwin, objc.BlockSys, std.sys.Fs } {
+    let work = Vz.work() {
+        let done = Vz.on_connected() { connection, error =>
+            let _ = error
+            let copy = if connection is .Some(c) { Darwin.dup(Vz.descriptor(c)) } else { -1 }
+            if copy < 0 { std.sys.close_quiet(std.os.from_raw(client)) }
+            else {
+                pass_descriptor(client, copy)
+                tell(m.answers, SAY_PASSED, (client.to_u64() << 32) | copy.to_u64())
+            }
+        }
+        Vz.connect(m.sockets, port, done)
+        objc.once_block_release(move done)
+    }
+    Darwin.run(m.queue, work)
+    objc.once_block_release(move work)
+}
+
+fn apple_ask_to_stop(m: AppleMachine) needs { Vz, Darwin, objc.BlockSys, std.sys.Stdio } {
+    let work = Vz.work() {
+        let error: Option<Apple> = .None
+        // A machine that is starting or already going off takes no request. The daemon asks again.
+        if Vz.can_ask(m.machine) && !Vz.ask_to_stop(m.machine, mut error) {
+            std.sys.Stdio.eprintln("vial-machine: the machine did not take the request to shut down. ${reason(error)}")
+        }
+    }
+    Darwin.run(m.queue, work)
+    objc.once_block_release(move work)
+}

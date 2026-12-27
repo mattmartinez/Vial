@@ -1,0 +1,111 @@
+namespace vial
+
+const QCOW2_MAGIC: u64 = 0x514649fb
+const QCOW2_OFFSET: u64 = 0x00ff_ffff_ffff_fe00
+const QCOW2_COMPRESSED: u64 = 0x4000_0000_0000_0000
+const QCOW2_ZERO: u64 = 1
+
+@derive(Copy)
+struct Qcow2 {
+    size: u64
+    cluster_bits: u64
+    tables: u64
+    tables_at: u64
+}
+
+fn be(b: [u8], at: u64, len: u64) -> u64 {
+    let n: u64 = 0
+    for i in at..at + len { n = (n << 8) | b[i].to_u64() }
+    n
+}
+
+// Ubuntu's images have no backing file, no encryption, and no snapshots, and they compress with zlib.
+fn parse_qcow2(head: [u8]) -> Option<Qcow2> {
+    if head.len < 72 || be(head, 0, 4) != QCOW2_MAGIC { return .None }
+    let version = be(head, 4, 4)
+    let q = Qcow2 { size: be(head, 24, 8), cluster_bits: be(head, 20, 4), tables: be(head, 36, 4), tables_at: be(head, 40, 8) }
+    if version < 2 || version > 3 || be(head, 8, 8) != 0 || be(head, 32, 4) != 0 { return .None }
+    if version == 3 && (head.len < 80 || be(head, 72, 8) != 0) { return .None }
+    if q.cluster_bits < 9 || q.cluster_bits > 21 || q.size > 1 << 46 { return .None }
+    let covers = 1 << (2 * q.cluster_bits - 3)
+    if q.tables * covers < q.size { return .None }
+    .Some(q)
+}
+
+fn bad_image(what: str) -> std.sys.IoError { std.sys.io(.Invalid, "the disk image ($what)") }
+
+fn read_cluster(fd: std.os.Fd, entry: u64, q: Qcow2, mut packed: std.bytes.Bytes, mut scratch: std.compress.deflate.InflateScratch, mut out: Vec<u8>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let cluster: u64 = 1 << q.cluster_bits
+    out.clear()
+    packed.clear()
+    if entry & QCOW2_COMPRESSED == 0 {
+        if std.sys.Fs.read_at(fd, entry & QCOW2_OFFSET, cluster, mut packed)? != cluster { fail bad_image("a short cluster") }
+        out = packed.view_of().to_vec()
+        return
+    }
+    let split = 70 - q.cluster_bits
+    let at = entry & ((1 << split) - 1)
+    let sectors = ((entry & (QCOW2_COMPRESSED - 1)) >> split) + 1
+    let _ = std.sys.Fs.read_at(fd, at, sectors * 512 - at % 512, mut packed)?
+    let options = std.compress.deflate.Options { max_out: cluster, size_hint: cluster }
+    let done = (try std.compress.deflate.inflate_consumed_with_scratch_into(packed.view_of(), options, std.compress.deflate.WINDOW, mut scratch, mut out)).ok()
+    let made = if done is .Some(d) { d.written } else { 0 }
+    if made != cluster { fail bad_image("a broken cluster") }
+}
+
+fn is_zero(b: [u8]) -> bool {
+    for x in b { if x != 0 { return false } }
+    true
+}
+
+// One table covers 512 MiB of the disk, so the tables can go to separate threads.
+fn unpack_table(from: str, to: str, q: Qcow2, index: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let src = std.sys.Fs.open(from, .Read)?
+    defer std.sys.close_quiet(move src)
+    let dst = std.sys.Fs.open(to, .ReadWrite)?
+    defer std.sys.close_quiet(move dst)
+    let cluster: u64 = 1 << q.cluster_bits
+    let place = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(src, q.tables_at + index * 8, 8, mut place)? != 8 { fail bad_image("no table $index") }
+    let at = be(place.view_of(), 0, 8) & QCOW2_OFFSET
+    if at == 0 { return }
+    let table = std.bytes.Bytes.new()
+    if std.sys.Fs.read_at(src, at, cluster, mut table)? != cluster { fail bad_image("a short table $index") }
+    let packed = std.bytes.Bytes.new()
+    let scratch = std.compress.deflate.InflateScratch.new()
+    let out: Vec<u8> = Vec.with_capacity(cluster)
+    for i in 0..cluster / 8 {
+        let entry = be(table.view_of(), i * 8, 8)
+        let is_compressed = entry & QCOW2_COMPRESSED != 0
+        if !is_compressed && (entry & QCOW2_OFFSET == 0 || entry & QCOW2_ZERO != 0) { continue }
+        let target = (index * (cluster / 8) + i) << q.cluster_bits
+        if target >= q.size { break }
+        read_cluster(src, entry, q, mut packed, mut scratch, mut out)?
+        if is_zero(out.view_of()) { continue }
+        let len = std.num.min(cluster, q.size - target)
+        let sent: u64 = 0
+        while sent < len { sent += std.sys.Fs.write_at(dst, target + sent, out.view_of()[sent..len])? }
+    }
+}
+
+/// Writes a qcow2 image as a raw disk with holes. macOS has no qemu-img.
+fn unpack_qcow2(from: str, to: str) -> Reply needs { std.sys.Fs, std.tasks.Tasks } {
+    let made: Result<u64, std.sys.IoError> = try {
+        let src = std.sys.Fs.open(from, .Read)?
+        defer std.sys.close_quiet(move src)
+        let head = std.bytes.Bytes.new()
+        let _ = std.sys.Fs.read_at(src, 0, 512, mut head)?
+        let .Some(q) = parse_qcow2(head.view_of()) else { fail bad_image("an unknown kind of qcow2") }
+        let dst = std.sys.Fs.open(to, .ReadWriteCreateTrunc)?
+        defer std.sys.close_quiet(move dst)
+        std.sys.Fs.truncate(dst, q.size)?
+        let work: Vec<u64> = [i for i in 0..q.tables]
+        let errors = std.tasks.par_map(work, |i| (try unpack_table(from, to, q, i)).err())
+        for e in errors { if e is .Some(found) { fail std.sys.IoError { kind: found.kind, path: found.path.clone() } } }
+        q.size
+    }
+    match made {
+        .Ok(_) => Reply { code: 0 },
+        .Err(e) => Reply { code: 1, err: "Could not unpack $from: ${std.sys.IoKind.message(e.kind)} at ${e.path}" },
+    }
+}

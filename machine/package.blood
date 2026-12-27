@@ -1,0 +1,25 @@
+Package {
+    name: "machine"
+    version: "0.2.0"
+    entry: "machine.main"
+    caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock]
+    ffi: Ffi {
+        symbols: [
+            "NSString", "NSURL", "NSMutableArray", "VZ*", "new", "alloc", "retain", "stringWithUTF8String:", "UTF8String",
+            "localizedDescription", "fileURLWithPath:", "array", "addObject:", "firstObject", "setPlatform:", "setBootLoader:",
+            "setCPUCount:", "setMemorySize:", "setStorageDevices:", "setNetworkDevices:", "setEntropyDevices:", "setSerialPorts:",
+            "setSocketDevices:", "setDirectorySharingDevices:", "validateWithError:", "initCreatingVariableStoreAtURL:options:error:",
+            "setVariableStore:", "initWithURL:readOnly:cachingMode:synchronizationMode:error:", "initWithAttachment:", "setAttachment:",
+            "initWithString:", "setMACAddress:", "initWithURL:append:error:", "initWithTag:", "initWithURL:readOnly:", "initWithDirectory:",
+            "setShare:", "initWithConfiguration:queue:", "socketDevices", "state", "startWithCompletionHandler:", "canRequestStop",
+            "requestStopWithError:", "connectToPort:completionHandler:", "fileDescriptor", "_Block_copy", "dispatch_queue_create",
+            "dispatch_async", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "write", "dup", "malloc", "free", "memcpy", "sendmsg",
+            "getrlimit", "setrlimit",
+        ]
+        macos: Link { frameworks: ["Foundation", "Virtualization"] }
+    }
+    deps: [
+        Dep { name: "vm", caps: [.Fs, .Net, .Clock] },
+        Dep { name: "objc", caps: [] },
+    ]
+}

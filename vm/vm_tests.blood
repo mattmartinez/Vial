@@ -45,8 +45,8 @@ test "ports parser keeps listening TCP ports and skips system stubs" {
 -A KUBE-NODEPORTS -p tcp -m comment --comment "default/web-np" -m tcp --dport 31080 -j KUBE-EXT-1
 -A KUBE-NODEPORTS -p udp -m udp --dport 31081 -j KUBE-EXT-2
 "#
-    assert parse_nat_ports(nat) == [28080, 28081, 31080]
-    assert merge_ports(ports.view_of(), parse_nat_ports(nat).view_of()) == [6443, 8080, 18089, 28080, 28081, 31080]
+    assert parse_nat_ports(nat, "tcp") == [28080, 28081, 31080]
+    assert merge_ports(ports.view_of(), parse_nat_ports(nat, "tcp").view_of()) == [6443, 8080, 18089, 28080, 28081, 31080]
 }
 
 test "ISO builder writes valid cidata volume with Rock Ridge files" {
@@ -97,12 +97,55 @@ test "relay preserves half-close in both directions" {
         assert read_all_blocking(server_ext) == std.bytes.of_str("ping-stdin")
         // Pair must still stay open for server's reply.
         assert relay.active_count() == 1
+        assert relay.slots[0].a.out.cap() == 0 && relay.slots[0].b.out.cap() == 0 && relay.buffers.len() == 1
 
         let _ = try std.sys.Net.send(server_ext, std.bytes.of_str("pong-stdout").view_of())
         let _ = try std.sys.Net.shutdown_write(server_ext)
         pump_relay(mut relay, mut poller, 8)
         assert read_all_blocking(client_ext) == std.bytes.of_str("pong-stdout")
         assert relay.active_count() == 0
+    }
+}
+
+test "relay ends its older pairs once their clients have everything" {
+    provide { std.sys.Host } {
+        let room = socket_room()?
+        // More than the client's socket takes at once, and as much as the relay reads at once.
+        for (framed, more) in [(false, true), (true, true), (false, false), (true, false)] {
+            let head: u64 = if framed { 4 } else { 0 }
+            let size = if more { room + 30_000 } else { std.num.min(room, BUF_CAP) - head }
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let relay = Relay { framed: framed }
+            let (guest, line) = quick_pair()?
+            let (outside, client) = quick_pair()?
+            let (new_guest, new_line) = quick_pair()?
+            let (new_outside, new_client) = quick_pair()?
+            let _ = relay.tick(mut poller, 3)
+            relay.add(mut poller, std.os.from_raw(line), std.os.from_raw(outside))?
+            let _ = relay.tick(mut poller, 5)
+            relay.add(mut poller, std.os.from_raw(new_line), std.os.from_raw(new_outside))?
+            let bytes = std.bytes.Bytes.new()
+            if framed { bytes.push_u32_be(size.to_u32()) }
+            bytes.push_bytes(pattern(0, size).view_of())
+            let sent: u64 = 0
+            for _ in 0..20 {
+                if sent < bytes.len() { sent += side_send(guest, bytes, sent).ok() ?? 0 }
+                if more { pump_relay(mut relay, mut poller, 1) }
+            }
+            relay.close_older(mut poller, 5)
+            assert sent == bytes.len() && relay.active_count() == if more { 2 } else { 1 }
+            let got: u64 = 0
+            for _ in 0..100 {
+                let (at, ended) = read_pattern(client, got, 30_000)
+                got = at
+                if ended { break }
+                pump_relay(mut relay, mut poller, 1)
+            }
+            assert got == size && !relay.slots[0].active && relay.slots[1].active
+            relay.close_all(mut poller)
+            for raw in [guest, client, new_guest, new_client] { hang_up(raw) }
+        }
     }
 }
 
@@ -193,7 +236,8 @@ test "relay moves multi-buffer payload under backpressure across concurrent pair
         let _ = try std.sys.Net.shutdown_write(s1)
         let _ = try std.sys.Net.shutdown_write(s2)
         pump_relay(mut relay, mut poller, 16)
-        assert relay.active_count() == 0
+        assert relay.active_count() == 0 && relay.buffers.len() <= 3
+        for b in relay.buffers { assert b.cap() <= 2 * BUF_CAP }
     }
 }
 
@@ -243,4 +287,109 @@ test "exec frames round-trip with line header and empty payload" {
         assert decode_resize(rz.view_of()) == .Some((120, 40))
         assert decode_resize([0, 0, 0, 10]) is .None
     }
+}
+
+test "a passed descriptor is found in the message that brings it" {
+    let words = descriptor_words(4096, 7)
+    let message = descriptor_message(4096)
+    assert message.parts == 4096 && message.control == 4112 && words[0] == 4128
+    assert passed_descriptor(message, words.view_of()) == .Some(7)
+    message.control_len = 0
+    assert passed_descriptor(message, words.view_of()) is .None
+}
+
+test "a connection that owes a line is handed over with what follows the line" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let pool = LinePool.new(100, 1, 8)
+        for (first, second, line) in [("80", "80\nGE", "8080"), ("too long for a line", "", "")] {
+            let (ours, theirs) = std.sys.Unix.pair()?
+            defer std.sys.close_quiet(move ours)
+            pool.add(mut poller, move theirs, 5)
+            assert !pool.has_room() && pool.owns(100) && !pool.owns(101)
+            std.sys.Net.send(ours, std.bytes.of_str(first).view_of())?
+            assert pool.step(mut poller, 100) is .None
+            if line.is_empty() { assert pool.active_count() == 0; continue }
+            std.sys.Net.send(ours, std.bytes.of_str(second).view_of())?
+            let got = pool.step(mut poller, 100)
+            assert pool.active_count() == 0
+            if got is .Some(ready) {
+                assert ready.line == line && ready.tail == [71u8, 69]
+                std.sys.close_quiet(std.os.from_raw(ready.raw))
+            } else { assert false }
+        }
+    }
+}
+
+fn dial_now(mut d: Dialer, mut poller: std.sys.Poller, port: u16) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let events: Vec<std.sys.PollEvent> = []
+    let done = d.start(mut poller, 0, port, [7], std.sys.Clock.now())
+    while done is .None {
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(1_000_000_000))?
+        if n == 0 { return false }
+        done = d.step(mut poller, events[0].token.raw)
+    }
+    let .Some(end) = done else { return false }
+    if end.target >= 0 { std.sys.close_quiet(std.os.from_raw(end.target)) }
+    end.target >= 0 && end.tail == [7u8] && d.active_count() == 0
+}
+
+test "a dialer reaches ports of both loopback addresses and reports a closed one" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let dialer = Dialer.new(100, 4)
+        let options = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 }
+        for address in [std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: 0 }, std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: 0 }] {
+            let door = std.sys.Net.listen(address, options)?
+            let port = std.sys.Net.local_port(door) ?? 0
+            let reached = dial_now(mut dialer, mut poller, port) ?? false
+            std.sys.close_quiet(move door)
+            assert port != 0 && reached
+            assert !dial_now(mut dialer, mut poller, port)?
+        }
+    }
+}
+
+test "datagrams keep their port, client, and size on one connection, and a full line drops them" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        let (a, b) = std.sys.Unix.pair()?
+        let near = DatagramLine.open(mut poller, move a, 1)
+        let far = DatagramLine.open(mut poller, move b, 2)
+        assert near.is_open() && far.is_open()
+        let large: Vec<u8> = []
+        for i in 0..MAX_DATAGRAM { large.push((i % 251).to_u8()) }
+        assert near.put(53, 7, true, large.view_of()) && near.put(65535, 1023, false, []) && near.put(443, 7, false, std.bytes.of_str("last").view_of())
+        let found: Vec<Datagram> = []
+        for _ in 0..50 {
+            assert near.flush(mut poller) && far.fill()
+            for d in far.take() { found.push(d.clone()) }
+        }
+        assert found.len() == 3 && found[0].port == 53 && found[1].port == 65535 && found[2].port == 443
+        assert found[0].client == 7 && found[0].fresh && found[0].data == large
+        assert found[1].client == 1023 && !found[1].fresh && found[1].data.is_empty() && found[2].data == std.bytes.of_str("last").view_of().to_vec()
+        let kept: u64 = 0
+        for _ in 0..40 { if near.put(53, 1, false, large.view_of()) { kept += 1 } }
+        assert kept == 16
+        far.close(mut poller)
+        assert !near.flush(mut poller)
+        near.close(mut poller)
+        assert !near.is_open() && !near.put(53, 1, false, [])
+    }
+}
+
+fn udp_row(at: str, st: str, inode: u64) -> str { " 1: $at 00000000:0000 $st 00000000:00000000 00:00000000 00000000     0        0 $inode 2 0 0\n" }
+
+test "UDP servers are told apart from clients and from the guest's own services" {
+    let head = "   sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode ref pointer drops\n"
+    let udp4 = "$head${udp_row("00000000:14E9", "07", 1)}${udp_row("00000000:8000", "07", 2)}${udp_row("010011AC:0035", "07", 3)}${udp_row("3500007F:0035", "07", 4)}${udp_row("0100007F:0143", "07", 5)}${udp_row("0100007F:9000", "01", 6)}${udp_row("0F02000A:0044", "07", 7)}"
+    let udp6 = "$head${udp_row("00000000000000000000000000000000:14E9", "07", 8)}${udp_row("00000000000000000000000000000000:2118", "07", 9)}"
+    let now = udp_sockets(udp4, udp6)
+    assert now.len() == 3
+    assert udp_ports(now.view_of(), []) == [5353]
+    assert udp_ports(now.view_of(), now.view_of()) == [5353, 32768]
+    assert parse_nat_ports("-A KUBE-NODEPORTS -p udp -m udp --dport 31081 -j KUBE-EXT-2\n", "udp") == [31081]
 }

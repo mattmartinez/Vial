@@ -159,3 +159,51 @@ test "flushes reach the disk when trouble starts" {
     assert urgent(at(0), busy, 7) && urgent(at(0), full, 7) && !urgent(at(0), at(1), 7)
     assert urgent(at(0), at(1), 1) && urgent(at(0), at(1), 10)
 }
+
+test "connections to the computer go around the way in from outside" {
+    let head = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+    let local = "enp0s1\t0040A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+    assert default_route("$head$local") is .None
+    let .Some((device, gateway)) = default_route("$head${local}enp0s1\t00000000\t0140A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\n") else { assert false; return }
+    assert device == "enp0s1" && gateway == "192.168.64.1"
+    let rules = host_rules(device, gateway)
+    assert rules[2] == "mangle PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp --syn -j NFQUEUE --queue-num 5650 --queue-bypass"
+    assert rules[4] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 ! -p tcp -j DNAT --to-destination 192.168.64.1"
+    assert rules[6] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp -j REDIRECT --to-ports 1"
+}
+
+test "a command in the guest does not see what systemd tells the agent alone" {
+    let own: Vec<(str, str)> = [("PATH", "/usr/bin"), ("STATE_DIRECTORY", "/var/lib/vial"), ("GLIBC_TUNABLES", "glibc.malloc.hugetlb=0"), ("LANG", "C.UTF-8")]
+    assert command_env(own.view_of(), false) == ["PATH=/usr/bin", "LANG=C.UTF-8", "HOME=/root"]
+    assert command_env(own.view_of(), true) == ["PATH=/usr/bin", "LANG=C.UTF-8", "TERM=xterm-256color", "HOME=/root"]
+}
+
+test "a package that has to be unpacked again is found" {
+    let half = "install reinstreq half-installed linux-modules-7.0.0-56-generic\ninstall ok half-installed linux-image-7.0.0-56-generic\n"
+    let rest = "install ok installed adduser\ninstall ok unpacked bpftool\ndeinstall ok half-installed vim\nhold ok half-installed curl\n"
+    assert half_unpacked("$rest${half}install reinstreq unpacked libc6:amd64\n") == ["linux-modules-7.0.0-56-generic", "linux-image-7.0.0-56-generic", "libc6:amd64"]
+    assert half_unpacked(rest).is_empty() && half_unpacked("").is_empty()
+}
+
+test "a power cut can leave an old list of kernels" {
+    let files: Vec<str> = ["config-7.0.0-56-generic", "grub", "vmlinuz", "vmlinuz-7.0.0-48-generic", "vmlinuz-7.0.0-56-generic", "vmlinuz.old"]
+    let old = "\tlinux\t/vmlinuz-7.0.0-48-generic root=LABEL=cloudimg-rootfs ro\n\tinitrd\t/initrd.img-7.0.0-48-generic\n"
+    assert unlisted_kernels(files.view_of(), old) == ["7.0.0-56-generic"]
+    // Without an initrd it does not count, and neither does the initrd of another one with a longer name.
+    assert unlisted_kernels(files.view_of(), "$old\tlinux\t/vmlinuz-7.0.0-56-generic ro\n\tinitrd\t/initrd.img-7.0.0-56-generic-64k\n") == ["7.0.0-56-generic"]
+    assert unlisted_kernels(files.view_of(), "$old\tinitrd\t/initrd.img-7.0.0-56-generic\n").is_empty()
+}
+
+test "a file of a new kernel is complete if its checksum is right" {
+    let sums = "5d41402abc4b2a76b9719d911017c592  boot/vmlinuz-7.0.0-56-generic\n"
+    assert is_complete(std.bytes.of_str("hello").view_of(), sums, "vmlinuz-7.0.0-56-generic")
+    assert !is_complete(std.bytes.of_str("hell").view_of(), sums, "vmlinuz-7.0.0-56-generic")
+    assert !is_complete(std.bytes.of_str("hello").view_of(), sums, "vmlinuz-7.0.0-56")
+    assert !is_complete([], "", "vmlinuz-7.0.0-56-generic")
+}
+
+test "the repair sees that apt or dpkg is running" {
+    let locks = "6: POSIX  ADVISORY  WRITE 690 00:1c:1100 0 EOF\n7: POSIX  ADVISORY  WRITE 9736 fd:01:100885 0 EOF\n"
+    assert is_locked(locks, 100885)
+    assert !is_locked(locks, 885) && !is_locked(locks, 10088) && !is_locked("", 100885)
+}

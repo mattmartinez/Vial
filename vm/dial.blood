@@ -1,0 +1,117 @@
+/// Connects to ports of this system's loopback address while the main loop goes on.
+namespace vm
+
+const DIAL_TIMEOUT_NS: u64 = 2_000_000_000
+
+struct Dialing {
+    active: bool = false
+    asker: i32 = -1
+    target: i32 = -1
+    port: u16 = 0
+    over_v6: bool = false
+    deadline: u64 = 0
+    tail: Vec<u8> = []
+}
+
+/// The connection for `asker`, or a negative `target` if nothing answers on the port. `tail` is what `asker` has sent so
+/// far. The caller now owns both descriptors.
+pub struct Dialed {
+    pub asker: i32
+    pub target: i32
+    pub tail: Vec<u8>
+}
+
+pub struct Dialer {
+    priv tok_base: u64
+    priv cap: u64
+    priv active: u64 = 0
+    priv slots: Vec<Dialing> = []
+}
+
+pub fn Dialer.new(tok_base: u64, cap: u64) -> Dialer { Dialer { tok_base: tok_base, cap: cap } }
+
+pub fn Dialer.active_count(d: Dialer) -> u64 { d.active }
+
+pub fn Dialer.has_room(d: Dialer) -> bool { d.active < d.cap }
+
+pub fn Dialer.owns(d: Dialer, tok: u64) -> bool { tok >= d.tok_base && tok < d.tok_base + d.cap }
+
+fn outcome(ask: Dialing, target: i32) -> Option<Dialed> {
+    .Some(Dialed { asker: ask.asker, target: target, tail: ask.tail.clone() })
+}
+
+/// Waits for a connection that is in progress. Returns false if there is no room for it.
+fn wait_for_dial(mut d: Dialer, mut poller: std.sys.Poller, ask: Dialing, raw: i32) -> bool needs { std.sys.Poll } {
+    if !d.has_room() { return false }
+    let slot = d.slots.len()
+    for i in 0..d.slots.len() {
+        if !d.slots[i].active { slot = i; break }
+    }
+    if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: d.tok_base + slot }, std.sys.Interest.of(.Writable))).is_err() { return false }
+    if slot == d.slots.len() { d.slots.push(Dialing {}) }
+    d.slots[slot] = Dialing {
+        active: true, asker: ask.asker, target: raw, port: ask.port, over_v6: ask.over_v6, deadline: ask.deadline, tail: ask.tail.clone()
+    }
+    d.active += 1
+    true
+}
+
+fn dial(mut d: Dialer, mut poller: std.sys.Poller, ask: Dialing) -> Option<Dialed> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let v4 = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: ask.port }
+    let v6 = std.sys.SocketAddr.V6 { ip: std.sys.Ipv6Addr.LOCALHOST, port: ask.port }
+    match try std.sys.Net.connect_start(if ask.over_v6 { v6 } else { v4 }) {
+        .Ok(.Connected { fd: target }) => outcome(ask, std.os.into_raw(move target)),
+        .Ok(.InProgress { fd: target }) => {
+            let raw = std.os.into_raw(move target)
+            if wait_for_dial(mut d, mut poller, ask, raw) { return .None }
+            std.sys.close_quiet(std.os.from_raw(raw))
+            outcome(ask, -1)
+        },
+        .Err(_) => dial_again(mut d, mut poller, ask),
+    }
+}
+
+fn dial_again(mut d: Dialer, mut poller: std.sys.Poller, ask: Dialing) -> Option<Dialed> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if ask.over_v6 { return outcome(ask, -1) }
+    dial(mut d, mut poller, Dialing { asker: ask.asker, port: ask.port, over_v6: true, deadline: ask.deadline, tail: ask.tail.clone() })
+}
+
+/// Tries IPv4 and then IPv6. Answers now if the outcome is clear already, and otherwise from `step`.
+pub fn Dialer.start(mut d: Dialer, mut poller: std.sys.Poller, asker: i32, port: u16, tail: Vec<u8>, now: u64) -> Option<Dialed> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    dial(mut d, mut poller, Dialing { asker: asker, port: port, deadline: now + DIAL_TIMEOUT_NS, tail: tail.clone() })
+}
+
+/// Takes a connection out that is in progress, without its socket's place in the main loop.
+fn take_dialing(mut d: Dialer, mut poller: std.sys.Poller, slot: u64) -> Dialing needs { std.sys.Poll } {
+    let ask = d.slots[slot].clone()
+    d.slots[slot] = Dialing {}
+    d.active -= 1
+    let _ = (try std.sys.Poll.deregister(mut poller, ask.target)).is_ok()
+    ask
+}
+
+pub fn Dialer.step(mut d: Dialer, mut poller: std.sys.Poller, tok: u64) -> Option<Dialed> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let slot = tok - d.tok_base
+    if slot >= d.slots.len() || !d.slots[slot].active { return .None }
+    let ask = take_dialing(mut d, mut poller, slot)
+    let target = std.os.from_raw(ask.target)
+    if (try std.sys.Net.connect_finish(target)).is_ok() { return outcome(ask, std.os.into_raw(move target)) }
+    std.sys.close_quiet(move target)
+    dial_again(mut d, mut poller, ask)
+}
+
+/// Gives up on connections that take too long. Answers with those who asked for them.
+pub fn Dialer.sweep(mut d: Dialer, mut poller: std.sys.Poller, now: u64) -> Vec<i32> needs { std.sys.Poll, std.sys.Fs } {
+    let askers: Vec<i32> = []
+    for i in 0..d.slots.len() {
+        if !d.slots[i].active || now < d.slots[i].deadline { continue }
+        let ask = take_dialing(mut d, mut poller, i)
+        std.sys.close_quiet(std.os.from_raw(ask.target))
+        askers.push(ask.asker)
+    }
+    askers
+}
+
+pub fn Dialer.close_all(mut d: Dialer, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for raw in d.sweep(mut poller, std.u64.MAX) { std.sys.close_quiet(std.os.from_raw(raw)) }
+}

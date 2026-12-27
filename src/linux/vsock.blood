@@ -6,17 +6,48 @@ const SO_ERROR_LINUX: i32 = 4
 shareable extern service VsockConnectSys {
     fn socket(domain: i32, kind: i32, proto: i32) -> i32 fails { std.os.Errno } = "socket"
     fn connect(fd: i32, addr: vm.SockAddrVm, len: u32) -> i32 fails { std.os.Errno } = "connect"
+    fn connect_path(fd: i32, @ptr address: [u8], len: u32) -> i32 fails { std.os.Errno } = "connect"
     fn getsockopt(fd: i32, level: i32, optname: i32, @ptr mut optval: [i32], @ptr mut optlen: [u32]) -> i32 fails { std.os.Errno } = "getsockopt"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 = "setsockopt"
+    fn getpeername(fd: i32, @ptr mut address: [u32], @ptr mut len: [u32]) -> i32 = "getpeername"
+    fn fcntl(fd: i32, cmd: i32, ...flags: i32) -> i32 = "fcntl"
+    fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit"
+    fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit"
+    fn recvmsg(fd: i32, mut message: vm.DarwinMessage, flags: i32) -> i64 = "recvmsg"
+    fn malloc(size: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn fill(at: u64, @ptr words: [u64], len: u64) -> u64 = "memcpy"
+    fn read(@ptr mut words: [u64], at: u64, len: u64) -> u64 = "memcpy"
 }
 
-fn vsock_connect_finish(fd: std.os.Fd) -> bool needs { VsockConnectSys } {
+/// What a call needs to reach the guest of a machine: a vsock address on Linux, and on macOS the machine's directory.
+struct Machine {
+    dir: str
+    cid: u32
+    token: str
+}
+
+fn find_machine(dir: str) -> Option<Machine> needs { std.sys.Fs } {
+    let .Some(cfg) = read_native_config(dir) else { return .None }
+    .Some(Machine { dir: dir.clone(), cid: cfg.cid, token: cfg.token.clone() })
+}
+
+/// Ends a connection that was in progress. Answers with the way to the guest, or none if nothing listens there.
+fn vsock_connect_finish(move fd: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
+    if std.os.target() is .MacOs {
+        defer std.sys.close_quiet(move fd)
+        return take_descriptor(fd)
+    }
     let err: [i32; 1] = [0]
     let len: [u32; 1] = [4]
     let ok = try {
         let _ = VsockConnectSys.getsockopt(fd.borrow().raw_fd(), SOL_SOCKET_LINUX, SO_ERROR_LINUX, mut err, mut len)?
         true
     } catch { std.os.Errno { .. } => false }
-    ok && err[0] == 0
+    if ok && err[0] == 0 { return .Some(fd) }
+    std.sys.close_quiet(move fd)
+    .None
 }
 
 enum VsockStart {
@@ -24,15 +55,15 @@ enum VsockStart {
     InProgress { fd: std.os.Fd }
 }
 
-fn vsock_connect_start(cid: u32, port: u32) -> VsockStart needs { VsockConnectSys, std.sys.Fs } fails { std.sys.IoError } {
-    let label = "vsock:$cid:$port"
-    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
+fn vsock_connect_start(m: Machine, port: u32) -> VsockStart needs { VsockConnectSys, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs { return .InProgress { fd: knock(m.dir, port)? } }
+    let label = "vsock:${m.cid}:$port"
     let raw = try { VsockConnectSys.socket(vm.AF_VSOCK, vm.SOCK_STREAM | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, 0)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, label),
     }
     let fd = std.os.from_raw(raw)
     errdefer std.sys.close_quiet(move fd)
-    let addr = vm.vm_addr(cid, port)
+    let addr = vm.vm_addr(m.cid, port)
     let connected: bool = try {
         let _ = VsockConnectSys.connect(fd.borrow().raw_fd(), addr, vm.SOCKADDR_VM_LEN)?
         true
@@ -42,15 +73,22 @@ fn vsock_connect_start(cid: u32, port: u32) -> VsockStart needs { VsockConnectSy
     if connected { .Connected { fd: fd } } else { .InProgress { fd: fd } }
 }
 
-fn vsock_connect(cid: u32, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Fs } fails { std.sys.IoError } {
-    let label = "vsock:$cid:$port"
-    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, label) }
+/// Opens a connection whose reader may stop for as long as it likes, as with `less`. On macOS every other connection of
+/// the machine would wait with it, unless it goes through the daemon.
+fn vsock_session(m: Machine, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs { return mac_session(m.dir, if port == vm.PORT_EXEC { "exec" } else { "control" })? }
+    vsock_connect(m, port)?
+}
+
+fn vsock_connect(m: Machine, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    if std.os.target() is .MacOs { return mac_connect(m.dir, port)? }
+    let label = "vsock:${m.cid}:$port"
     let raw = try { VsockConnectSys.socket(vm.AF_VSOCK, vm.SOCK_STREAM | vm.SOCK_CLOEXEC, 0)? } catch {
         std.os.Errno { code } => fail std.sys.io_of(code, label),
     }
     let fd = std.os.from_raw(raw)
     errdefer std.sys.close_quiet(move fd)
-    let addr = vm.vm_addr(cid, port)
+    let addr = vm.vm_addr(m.cid, port)
     loop {
         let rc: i32 = try {
             let _ = VsockConnectSys.connect(fd.borrow().raw_fd(), addr, vm.SOCKADDR_VM_LEN)?

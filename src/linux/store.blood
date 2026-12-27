@@ -26,12 +26,7 @@ struct ProcMeta {
     start: u64
 }
 
-fn use_native() -> bool needs { std.sys.Env } {
-    let mode = std.sys.Env.var("VIAL_ENGINE") ?? ""
-    if mode == "native" { return true }
-    if mode == "lima" { return false }
-    std.os.target() is .Linux
-}
+fn use_native() -> bool needs { std.sys.Env } { (std.sys.Env.var("VIAL_ENGINE") ?? "") != "lima" }
 
 fn can_open_rw(path: str) -> bool needs { std.sys.Fs } {
     match try std.sys.Fs.open(path, .ReadWrite) {
@@ -40,8 +35,11 @@ fn can_open_rw(path: str) -> bool needs { std.sys.Fs } {
     }
 }
 
-fn check_linux_devices() -> Option<str> needs { std.sys.Fs } {
-    if !(std.os.target() is .Linux) { return .None }
+fn check_host() -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs {
+        if std.sys.Fs.exists(beside(MAC_MACHINE)) ?? false { return .None }
+        return .Some("Missing $MAC_MACHINE beside vial. Run tools/build.sh first.")
+    }
     if !can_open_rw("/dev/kvm") {
         return .Some("Cannot access /dev/kvm. Enable KVM and grant read and write access to your user.")
     }
@@ -51,10 +49,19 @@ fn check_linux_devices() -> Option<str> needs { std.sys.Fs } {
     .None
 }
 
+/// Why this computer cannot run machines, or none if it can.
+fn native_problem(arch: str) -> Option<str> needs { std.sys.Fs, std.sys.Process } {
+    if check_host() is .Some(msg) { return .Some(msg) }
+    if std.os.target() is .MacOs { return check_mac(arch) }
+    if arch == "aarch64" && find_aarch64_firmware() is .None { return .Some("Missing ARM64 UEFI firmware (QEMU_EFI.fd or AAVMF_CODE.fd). Install edk2-aarch64 or qemu-efi-aarch64 first.") }
+    .None
+}
+
 fn check_socket_path(dir: str) -> Option<str> {
     let sock = std.path.join(dir, "sock/docker.sock")
-    if sock.len() > 107 {
-        return .Some("Profile socket path $sock exceeds the 107-byte Unix socket limit. Use a shorter VIAL_NATIVE_HOME.")
+    let most: u64 = if std.os.target() is .MacOs { 103 } else { 107 }
+    if sock.len() > most {
+        return .Some("Profile socket path $sock exceeds the $most-byte Unix socket limit. Use a shorter VIAL_NATIVE_HOME.")
     }
     .None
 }
@@ -179,7 +186,8 @@ fn proc_start_ticks(pid: u32) -> Option<u64> needs { std.sys.Fs } {
 }
 
 fn write_proc_meta(dir: str, file: str, pid: u32) needs { std.sys.Fs } {
-    let .Some(start) = proc_start_ticks(pid) else { return }
+    let start = proc_start_ticks(pid) ?? 0
+    if start == 0 && std.os.target() is .Linux { return }
     let meta = ProcMeta { pid: pid, start: start }
     let _ = write_private_file(std.path.join(dir, file), std.bytes.of_str("${std.json.encode(meta)}\n"))
 }
@@ -188,6 +196,11 @@ fn live_proc_pid(dir: str, file: str) -> Option<u32> needs { std.sys.Fs } {
     let text = std.sys.Fs.read_text(std.path.join(dir, file)) ?? ""
     if text.is_empty() { return .None }
     let .Some(meta) = (try std.json.decode<ProcMeta>(text)).ok() else { return .None }
+    if std.os.target() is .MacOs {
+        // macOS has no /proc. There, each of the two processes holds a lock for as long as it lives.
+        let lock = if file == "daemon.meta" { "daemon.lock" } else { "machine.lock" }
+        return if is_locked(std.path.join(dir, lock)) { .Some(meta.pid) } else { .None }
+    }
     if proc_start_ticks(meta.pid) == .Some(meta.start) { .Some(meta.pid) } else { .None }
 }
 
@@ -195,8 +208,9 @@ fn kill_proc_hard(pid: u32) needs { std.sys.Process } {
     let _ = run(["kill", "-KILL", "$pid"], false)
 }
 
-fn is_daemon_locked(dir: str) -> bool needs { std.sys.Fs } {
-    let lock_path = std.path.join(dir, "daemon.lock")
+fn is_daemon_locked(dir: str) -> bool needs { std.sys.Fs } { is_locked(std.path.join(dir, "daemon.lock")) }
+
+fn is_locked(lock_path: str) -> bool needs { std.sys.Fs } {
     if !(std.sys.Fs.exists(lock_path) ?? false) { return false }
     let fd = match try std.sys.Fs.open(lock_path, .ReadWrite) {
         .Ok(f) => f,
@@ -340,6 +354,8 @@ StartLimitIntervalSec=0
 [Service]
 ExecStartPre=-/usr/local/bin/vial-sync-agent
 ExecStart=/usr/local/bin/vial-agent serve
+# On ARM, glibc gives each thread of a program at least 2 MB of memory unless this is off.
+Environment=GLIBC_TUNABLES=glibc.malloc.hugetlb=0
 Restart=always
 RestartSec=1
 LimitNOFILE=1048576
@@ -353,17 +369,29 @@ WantedBy=multi-user.target
 }
 
 fn sync_agent_script() -> str {
-    r#"#!/bin/bash
+    let script = r#"#!/bin/bash
 set -eu
 mkdir -p /mnt/cidata
 if mount -o ro LABEL=cidata /mnt/cidata 2>/dev/null; then
   trap 'umount /mnt/cidata || true' EXIT
-  if [ -f /mnt/cidata/vial-agent ] && ! cmp -s /mnt/cidata/vial-agent /usr/local/bin/vial-agent; then
-    install -m 755 /mnt/cidata/vial-agent /usr/local/bin/vial-agent.new
-    mv /usr/local/bin/vial-agent.new /usr/local/bin/vial-agent
+  agent=/usr/local/bin/vial-agent new=/usr/local/bin/vial-agent.new
+  if [ -f /mnt/cidata/vial-agent ] && ! cmp -s /mnt/cidata/vial-agent "$agent"; then
+    install -m 755 /mnt/cidata/vial-agent "$new"
+    mv "$new" "$agent"
+  fi
+  objects=/mnt/cidata/vial-agent.tar known=/var/lib/vial/agent.sum
+  if [ -f "$objects" ] && ! sha256sum --check --status "$known" 2>/dev/null; then
+    (
+LINK
+    ) < "$objects"
+    chmod 755 "$new"
+    mv "$new" "$agent"
+    mkdir -p /var/lib/vial
+    sha256sum "$objects" > "$known"
   fi
 fi
 "#
+    script.replace("LINK", link_script())
 }
 
 fn base_user_data() -> str {
@@ -371,16 +399,19 @@ fn base_user_data() -> str {
 set -eu -o pipefail
 CON=/dev/ttyS0
 [ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
+apple=
+if grep -q Apple /sys/class/dmi/id/sys_vendor; then apple=yes CON=/dev/hvc0; fi
 [ -w "$CON" ] || CON=/dev/console
 trap 'echo VIAL_BASE_FAIL > "$CON" 2>/dev/null || true; sync || true; systemctl poweroff' ERR
 export DEBIAN_FRONTEND=noninteractive
 mkdir -p /mnt/cidata /var/lib/vial
 mount -o ro LABEL=cidata /mnt/cidata
-install -m 755 /mnt/cidata/vial-agent /usr/local/bin/vial-agent
 install -m 755 /mnt/cidata/vial-sync-agent /usr/local/bin/vial-sync-agent
 install -m 644 /mnt/cidata/vial-mounts.service /etc/systemd/system/vial-mounts.service
 install -m 644 /mnt/cidata/vial-agent.service /etc/systemd/system/vial-agent.service
 umount /mnt/cidata
+/usr/local/bin/vial-sync-agent
+test -x /usr/local/bin/vial-agent
 case $(findmnt -n -o OPTIONS /) in *resuid=65535*) ;; *)
   tune2fs -r 32768 -u 65535 "$(findmnt -n -o SOURCE /)" >/dev/null
   mount -o remount,resuid=65535 /
@@ -412,6 +443,11 @@ systemctl stop docker.socket docker.service containerd.service
 rm -f /var/lib/docker/engine-id /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
 truncate -s 0 /etc/machine-id
 apt-get clean
+if [ -n "$apple" ]; then
+  # The image also names a serial port. A login prompt on one that is missing fails and starts again every 10 seconds.
+  echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=hvc0"' > /etc/default/grub.d/90-vial.cfg
+  update-grub
+fi
 cloud-init clean --logs
 fstrim / || true
 sync
@@ -426,6 +462,9 @@ set -eu
 systemctl start vial-mounts.service vial-agent.service docker.service || true
 "#
 }
+
+/// macOS cannot link a Linux program, so a build there packs the objects, and the guest links them.
+fn agent_file() -> str { if std.os.target() is .MacOs { "vial-agent.tar" } else { "vial-agent" } }
 
 struct SeedIso {
     path: str
@@ -456,7 +495,7 @@ fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { st
         vm.IsoFile { name: "vial-token", mode: 0o100600, data: std.bytes.of_str(if seed.token.is_empty() { "" } else { "${seed.token}\n" }) },
     ]
     if !agent_bytes.is_empty() {
-        files.push(vm.IsoFile { name: "vial-agent", mode: 0o100755, data: agent_bytes })
+        files.push(vm.IsoFile { name: agent_file(), mode: 0o100755, data: agent_bytes })
     }
     let iso = vm.build_iso("cidata", files.view_of())
     write_private_file(seed.path, move iso)
@@ -472,6 +511,35 @@ fn write_profile_seed(dir: str, name: str, cfg: NativeConfig, move agent_bytes: 
         token: cfg.token.clone()
     }
     write_cidata_iso(seed, move agent_bytes)
+}
+
+/// The name of the program that runs a machine on macOS, and of the file with what it logs.
+const MAC_MACHINE: str = "vial-machine"
+
+fn machine_log(dir: str) -> str { std.path.join(dir, if std.os.target() is .MacOs { "machine.log" } else { "qemu.log" }) }
+
+/// The hardware address on the network that all of a Mac's machines share. It must differ between them, and it stays the
+/// same, so that macOS gives a machine the same IP address again.
+fn network_address(dir: str) -> str {
+    let hash = fnv1a_root(dir)
+    let text = std.bytes.Bytes.new()
+    text.push_bytes(std.bytes.of_str("02:76"))
+    for shift in [24u32, 16, 8, 0] {
+        text.push_byte(58)
+        text.push_hex(((hash >> shift) & 255).to_u64(), 2, .Lower)
+    }
+    text.into_str_lossy()
+}
+
+fn mac_machine_argv(program: str, dir: str, cfg: NativeConfig) -> Vec<str> {
+    let argv: Vec<str> = [program.clone(), dir.clone(), "${cfg.cpu}", "${cfg.memory}", network_address(dir)]
+    for path in cfg.mounts { argv.push(path.clone()) }
+    argv
+}
+
+priv fn machine_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> needs { std.sys.Process } {
+    if std.os.target() is .MacOs { return mac_machine_argv(beside(MAC_MACHINE), dir, cfg) }
+    qemu_argv(dir, cfg, with_vsock, no_reboot, firmware)
 }
 
 priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {

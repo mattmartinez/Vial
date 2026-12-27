@@ -145,18 +145,140 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert native_mounts_service().contains("Before=docker.service")
 }
 
-test "native engine is default on Linux and respects VIAL_ENGINE" {
+test "native engine is the default and respects VIAL_ENGINE" {
     provide { std.sys.Env.Test } {
-        if std.os.target() is .Linux {
-            assert use_native()
-            std.sys.Env.Test.set("VIAL_ENGINE", "lima")
-            assert !use_native()
-            std.sys.Env.Test.set("VIAL_ENGINE", "native")
-            assert use_native()
-        } else {
-            assert !use_native()
-            std.sys.Env.Test.set("VIAL_ENGINE", "native")
-            assert use_native()
+        assert use_native()
+        std.sys.Env.Test.set("VIAL_ENGINE", "lima")
+        assert !use_native()
+        std.sys.Env.Test.set("VIAL_ENGINE", "native")
+        assert use_native()
+    }
+}
+
+test "a machine on macOS gets its own address and the folders it shares" {
+    let cfg = NativeConfig { name: "web", cid: 12, arch: "aarch64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b"] }
+    let address = network_address("/v/web")
+    assert address.len() == 17 && address.starts_with("02:76:") && address != network_address("/v/api")
+    assert mac_machine_argv("/bin/vial-machine", "/v/web", cfg) == ["/bin/vial-machine", "/v/web", "4", "8", address, "/work/a b"]
+    let path = unix_address("/v/web/vm.sock")
+    assert path[0] == 17 && path[1] == 1 && path[16] == 0 && path.len() == 17
+}
+
+fn local_port(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + n).to_u16()) }
+
+test "a new UDP client gets the number that nobody has used for the longest time" {
+    let clients: Vec<UdpClient> = []
+    for n in 0..vm.MAX_CLIENTS { assert udp_client(mut clients, local_port(n), n) == n }
+    clients[1].known = true
+    assert udp_client(mut clients, local_port(0), 5_000) == 0
+    assert udp_client(mut clients, local_port(9_000), 5_001) == 1
+    assert !clients[1].known && clients.len() == vm.MAX_CLIENTS
+}
+
+test "a guest that starts again gets new connections" {
+    provide { std.sys.Host } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let st = DaemonState {}
+        defer st.port_relay.close_all(mut poller)
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer std.sys.close_quiet(move ours)
+        st.host.spares.add(mut poller, move theirs, std.u64.MAX)
+        for second in [100u64, 107] {
+            let _ = st.port_relay.tick(mut poller, second * 1_000_000_000)
+            let (guest, client) = std.sys.Unix.pair()?
+            st.port_relay.add(mut poller, move guest, move client)?
         }
+        // At 110 seconds, a guest that has run for 5 seconds started after the first connection and before the second.
+        let steps: Vec<(str, u64, u64)> = [("", 1, 2), ("first", 1, 2), ("first", 1, 2), ("", 1, 2), ("second", 0, 1)]
+        for (boot, spares, pairs) in steps {
+            notice_boot(mut st, mut poller, vm.AgentStatus { boot: boot.clone(), uptime: 5 }, 110_000_000_000)
+            assert st.host.spares.active_count() == spares && st.port_relay.active_count() == pairs
+        }
+    }
+}
+
+test "versions of macOS compare as numbers" {
+    let sorted = ["13", "15", "15.0.1", "15.4.1", "15.5", "15.10", "26.7.4"]
+    for i in 1..sorted.len { assert mac_release(sorted[i - 1]) <= mac_release(sorted[i]) }
+    assert mac_release("15.4.1") < mac_release("15.5") && mac_release("15.5") < mac_release("15.10") && mac_release("") == 0
+}
+
+test "launchd restarts a failed machine and gets the paths escaped" {
+    let text = login_plist_text("web", "/opt/a&b/vial", "/Users/me/<vms>")
+    assert text.contains("<string>/opt/a&amp;b/vial</string>\n\t\t<string>_daemon</string>\n\t\t<string>web</string>")
+    assert text.contains("<string>/Users/me/&lt;vms&gt;/web/daemon.log</string>")
+    assert text.contains("<key>SuccessfulExit</key>\n\t\t<false/>")
+    assert text.contains("<key>ExitTimeOut</key>\n\t<integer>60</integer>")
+    assert login_label("web", "/a") != login_label("web", "/b")
+}
+
+test "the guest links an agent that arrives as objects" {
+    let script = sync_agent_script()
+    assert script.contains("ld -pie") && script.contains("vial-agent.tar") && !script.contains("LINK")
+}
+
+fn put_number(mut b: Vec<u8>, at: u64, value: u64, len: u64) {
+    for i in 0..len { b[at + i] = ((value >> ((len - 1 - i) * 8)) & 255).to_u8() }
+}
+
+/// An image with clusters of 512 bytes: one as it is, a hole, one compressed, and one marked as zero.
+fn small_qcow2() -> Vec<u8> {
+    let b: Vec<u8> = [0u8 for _ in 0..3072]
+    for (at, value, len) in [(0u64, 0x514649fbu64, 4u64), (4, 3, 4), (20, 9, 4), (24, 2000, 8), (36, 1, 4), (40, 512, 8), (100, 104, 4)] { put_number(mut b, at, value, len) }
+    put_number(mut b, 512, 1024 | (1 << 63), 8)
+    put_number(mut b, 1024, 1536 | (1 << 63), 8)
+    put_number(mut b, 1040, 2060 | (1 << 61) | (1 << 62), 8)
+    put_number(mut b, 1048, 1, 8)
+    for i in 0..512 { b[1536 + i] = 65; b[2065 + i] = 66 }
+    for (i, value) in [(0u64, 1u8), (1, 0), (2, 2), (3, 255), (4, 253)] { b[2060 + i] = value }
+    b
+}
+
+test "a disk image unpacks to the same bytes with holes for zeros" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("vial-qcow2") { dir =>
+            std.sys.Fs.write("$dir/a.img", small_qcow2())?
+            assert unpack_qcow2("$dir/a.img", "$dir/a.raw").code == 0
+            let raw = std.sys.Fs.read("$dir/a.raw")?
+            assert raw.len() == 2000
+            for i in 0..2000 { assert raw[i] == (if i < 512 { 65u8 } else if i >= 1024 && i < 1536 { 66 } else { 0 }) }
+            assert grow_disk("$dir/a.raw", 1).code == 0
+            assert std.sys.Fs.stat("$dir/a.raw")?.len == 1 << 30
+            std.sys.Fs.write("$dir/b.img", std.bytes.of_str("no image"))?
+            assert unpack_qcow2("$dir/b.img", "$dir/b.raw").err.contains("unknown kind")
+        }?
+    }
+}
+
+fn answer_and_close(raw: i32, text: str) needs { std.sys.Net, std.sys.Fs } {
+    let fd = std.os.from_raw(raw)
+    let _ = (try std.sys.Net.send(fd, std.bytes.of_str(text).view_of())).is_ok()
+    std.sys.close_quiet(move fd)
+}
+
+/// What the terminal gets when the guest agent says this and then ends the connection.
+fn printed(text: str) -> (u8, str, str) needs { std.sys.Host, std.tasks.Tasks } fails { std.sys.IoError, std.Malformed } {
+    let (ours, theirs) = std.sys.Unix.pair()?
+    defer std.sys.close_quiet(move ours)
+    let raw = std.os.into_raw(move theirs)
+    provide { std.sys.Stdio.Capture } {
+        let code = scope {
+            let agent = fork { answer_and_close(raw, text) }
+            let code = print_answer("web", ours)
+            std.tasks.Task.join_ok(move agent)
+            code
+        }
+        (code, std.sys.Stdio.CaptureControl.stdout_text()?, std.sys.Stdio.CaptureControl.stderr_text()?)
+    }
+}
+
+test "an answer of the guest agent arrives whole at any size, or counts as an error" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let long = "${std.text.repeat("a reading, ", 500_000)}\n"
+        let (code, out, _) = printed(long)?
+        assert code == 0 && out == long
+        assert printed("err nothing is recorded yet\n")? == (1, "", "vial: nothing is recorded yet\n")
+        assert printed("[1, 2")? == (1, "[1, 2", "vial: The guest agent in web stopped before its answer was complete.\n")
     }
 }

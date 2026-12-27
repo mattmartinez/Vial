@@ -1,0 +1,164 @@
+/// Runs one virtual machine on macOS, as QEMU does on Linux. A daemon starts it with the machine's directory, watches
+/// it, and ends it with SIGTERM, which presses the machine's power button.
+namespace machine
+
+const TOK_SIGNAL: u64 = 1
+const TOK_ANSWER: u64 = 2
+const TOK_DOOR: u64 = 3
+const TOK_CLIENT_BASE: u64 = 1000
+const TOK_PASSED_BASE: u64 = 1 << 60
+
+const TICK_NS: u64 = 1_000_000_000
+const STOP_TICK_NS: u64 = 100_000_000
+
+const RLIMIT_NOFILE: i32 = 8
+const MOST_FILES: u64 = 10_240
+
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vial-machine: $text") }
+
+fn number(text: str) -> u64 { std.num.parse_u64(text) ?? 0 }
+
+fn word(bytes: std.bytes.Bytes, at: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..8 { n = n | (bytes.byte(at + i).to_u64() << (i * 8)) }
+    n
+}
+
+fn raise_file_limit() needs { Darwin } {
+    let limit: [u64; 2] = [0, 0]
+    if Darwin.getrlimit(RLIMIT_NOFILE, mut limit) != 0 { return }
+    limit[0] = std.num.min(limit[1], MOST_FILES)
+    let _ = Darwin.setrlimit(RLIMIT_NOFILE, limit)
+}
+
+fn accept_clients(mut poller: std.sys.Poller, door: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    loop {
+        let client = match try std.sys.Net.accept_nonblocking(door) { .Ok(fd) => fd, .Err(_) => return }
+        let raw = std.os.into_raw(move client)
+        if (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOK_CLIENT_BASE + raw.to_u64() }, std.sys.Interest.of(.Readable))).is_err() {
+            std.sys.close_quiet(std.os.from_raw(raw))
+        }
+    }
+}
+
+fn serve_client(mut poller: std.sys.Poller, m: AppleMachine, raw: i32) needs { Vz, Darwin, objc.BlockSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+    let client = std.os.from_raw(raw)
+    let asked = std.bytes.Bytes.new()
+    let _ = (try std.sys.Net.recv_upto(client, mut asked, vm.PORT_BYTES)).is_ok()
+    if asked.len() != vm.PORT_BYTES { std.sys.close_quiet(move client); return }
+    let port = asked.byte(0).to_u32() | (asked.byte(1).to_u32() << 8) | (asked.byte(2).to_u32() << 16) | (asked.byte(3).to_u32() << 24)
+    apple_connect(m, port, std.os.into_raw(move client))
+}
+
+/// Keeps a copy of a passed connection until the client has it and closes its socket. macOS cuts off a socket on its
+/// way to another program if nobody has it open. `passed` holds both descriptors.
+fn await_receipt(mut poller: std.sys.Poller, passed: u64) needs { std.sys.Poll, std.sys.Fs } {
+    let token = std.sys.Token { raw: TOK_PASSED_BASE + passed }
+    if (try std.sys.Poll.register(mut poller, (passed >> 32).to_i32(), token, std.sys.Interest.of(.Readable))).is_err() { end_receipt(mut poller, passed) }
+}
+
+fn end_receipt(mut poller: std.sys.Poller, passed: u64) needs { std.sys.Poll, std.sys.Fs } {
+    vm.deregister_and_close(mut poller, (passed >> 32).to_i32())
+    std.sys.close_quiet(std.os.from_raw((passed & 0xffffffff).to_i32()))
+}
+
+struct Known {
+    state: u64 = VZ_STOPPED
+    since: u64
+    answer: std.bytes.Bytes = std.bytes.Bytes.new()
+    stopping: bool = false
+}
+
+/// Reads what a callback said. Answers with an exit code once the machine is gone.
+fn hear(mut k: Known, mut poller: std.sys.Poller, inbox: std.os.Fd) -> Option<u8> needs { std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Stdio } fails { std.sys.IoError } {
+    let _ = std.sys.Net.recv_upto(inbox, mut k.answer, ANSWER_BYTES - k.answer.len())?
+    if k.answer.len() < ANSWER_BYTES { return .None }
+    let what = word(k.answer, 0)
+    let said = word(k.answer, 8)
+    k.answer.clear()
+    if what == SAY_PASSED { await_receipt(mut poller, said); return .None }
+    if what == SAY_STATE && said == k.state { return .None }
+    k.state = said
+    let after = "after ${(std.sys.Clock.now() - k.since) / 1_000_000} ms"
+    if what == SAY_START_FAILED { return .Some(1) }
+    if k.state == VZ_STOPPED { log("the machine is off $after"); return .Some(0) }
+    if k.state == VZ_ERROR { log("the machine failed $after"); return .Some(1) }
+    if k.state == VZ_RUNNING { log("the machine runs $after") }
+    .None
+}
+
+/// Serves the machine until it is off. Answers with the exit code.
+fn keep(m: AppleMachine, mut poller: std.sys.Poller, watch: std.sys.SignalWatcher, inbox: std.os.Fd, door: std.os.Fd) -> u8
+    needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
+{
+    let events: Vec<std.sys.PollEvent> = []
+    let k = Known { since: std.sys.Clock.now() }
+    apple_start(m)
+    loop {
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(if k.stopping { STOP_TICK_NS } else { TICK_NS }))?
+        for i in 0..n {
+            let tok = events[i].token.raw
+            if tok == TOK_ANSWER {
+                if hear(mut k, mut poller, inbox)? is .Some(code) { return code }
+            } else if tok == TOK_DOOR {
+                accept_clients(mut poller, door)
+            } else if tok >= TOK_PASSED_BASE {
+                end_receipt(mut poller, tok - TOK_PASSED_BASE)
+            } else if tok >= TOK_CLIENT_BASE {
+                serve_client(mut poller, m, (tok - TOK_CLIENT_BASE).to_i32())
+            } else if std.sys.Signals.try_recv(watch)?.is_some() {
+                if !k.stopping { log("asking the machine to shut down") }
+                k.stopping = true
+                apple_ask_to_stop(m)
+            }
+        }
+        // A machine that fails to start is off too. Its start tells why, so nothing asks for the state before that.
+        if k.state != VZ_STOPPED { apple_check(m, k.state) }
+    }
+}
+
+fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+    if args.len() < 4 { log("usage: vial-machine DIRECTORY CPUS MEMORY_GIB ADDRESS [SHARE ...]"); return 2 }
+    let dir = args[0]
+    // No two processes may write to one disk.
+    let .Some(lock) = vm.take_lock("$dir/machine.lock") else { log("another process runs the machine in $dir"); return 1 }
+    defer std.sys.close_quiet(move lock)
+    std.sys.Process.ignore_sigpipe()
+    raise_file_limit()
+    let plan = ApplePlan {
+        cpus: number(args[1]), memory_gb: number(args[2]), address: args[3].clone(), disk: "$dir/disk.img", seed: "$dir/cidata.iso",
+        variables: "$dir/efi.vars", log: "$dir/serial.log", shares: args.slice(4, args.len())
+    }
+    log("starting ${args[1]} CPUs and ${args[2]} GiB in $dir")
+    try {
+        let (inbox, outbox) = std.sys.Unix.pair()?
+        defer std.sys.close_quiet(move inbox)
+        let m = apple_machine(plan, std.os.into_raw(move outbox))?
+        let watch = std.sys.Signals.open([.Term, .Int])?
+        defer watch.close()?
+        let poller = std.sys.Poll.open()?
+        defer std.sys.Poll.close(mut poller)?
+        if std.sys.Signals.poll_fd(watch) is .Some(fd) {
+            std.sys.Poll.register_fd(mut poller, fd, std.sys.Token { raw: TOK_SIGNAL }, std.sys.Interest.of(.Readable))?
+        }
+        std.sys.Poll.register_fd(mut poller, inbox.borrow(), std.sys.Token { raw: TOK_ANSWER }, std.sys.Interest.of(.Readable))?
+        let path = "$dir/${vm.DOOR}"
+        if std.sys.Fs.exists(path)? { std.sys.Fs.remove(path)? }
+        let door = std.sys.Unix.listen_with_mode(path, 512, 0o600)?
+        defer std.sys.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        std.sys.Poll.register_fd(mut poller, door.borrow(), std.sys.Token { raw: TOK_DOOR }, std.sys.Interest.of(.Readable))?
+        keep(m, mut poller, watch, inbox, door)?
+    } catch {
+        AppleRefused { why } => { log(why); 1 },
+        std.sys.IoError { kind, path } => { log("${std.sys.IoKind.message(kind)} at $path"); 1 },
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.SystemFs, std.sys.Clock.Live, std.sys.SystemProcess, std.sys.Net.Live, std.sys.Unix.Live, std.sys.Poll.Live,
+        std.sys.Signals.Live, std.sys.SystemStdio, std.sys.SystemEnv, Vz, Darwin, objc.BlockSys,
+    } { run(std.os.args()) }
+}

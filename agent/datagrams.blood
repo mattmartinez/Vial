@@ -1,0 +1,114 @@
+/// Takes datagrams for the guest's UDP ports from the computer, and sends the answers back.
+namespace agent
+
+const TOK_UDP_LINE: u64 = 7000
+const TOK_UDP_PEER_BASE: u64 = 100_000
+const UDP_IDLE_NS: u64 = 90 * SECOND
+const UDP_AT_ONCE: u64 = 64
+
+/// The guest's side of one client.
+@derive(Copy)
+struct UdpPeer {
+    raw: i32 = -1
+    seen: u64 = 0
+}
+
+struct UdpPort {
+    port: u16 = 0
+    peers: Vec<UdpPeer> = []
+}
+
+struct UdpSide {
+    line: vm.DatagramLine = vm.DatagramLine.none()
+    ports: Vec<UdpPort> = []
+}
+
+fn close_peer(mut p: UdpPeer, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    vm.deregister_and_close(mut poller, p.raw)
+    p.raw = -1
+}
+
+fn close_udp(mut s: UdpSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut s.ports { for peer in mut p.peers { close_peer(mut peer, mut poller) } }
+    s.ports.clear()
+    s.line.close(mut poller)
+}
+
+/// Closes the sockets of clients that have been silent for a while, and forgets a port that has none left.
+fn sweep_udp(mut s: UdpSide, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for p in mut s.ports {
+        let used = false
+        for peer in mut p.peers { if now >= peer.seen + UDP_IDLE_NS { close_peer(mut peer, mut poller) } else if peer.raw >= 0 { used = true } }
+        if !used { p = UdpPort {} }
+    }
+}
+
+fn port_slot(mut s: UdpSide, port: u16) -> Option<u64> {
+    let slot = s.ports.len()
+    for i in 0..s.ports.len() {
+        if s.ports[i].port == port { return .Some(i) }
+        if s.ports[i].port == 0 { slot = std.num.min(slot, i) }
+    }
+    if slot == vm.MAX_UDP_PORTS { return .None }
+    if slot == s.ports.len() { s.ports.push(UdpPort {}) }
+    s.ports[slot] = UdpPort { port: port, peers: std.Vec.filled(vm.MAX_CLIENTS, UdpPeer {}) }
+    .Some(slot)
+}
+
+fn open_peer(port: u16, mut poller: std.sys.Poller, tok: u64) -> i32 needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    match try std.sys.dial_udp(std.sys.SocketAddr.localhost(port)) { .Ok(fd) => vm.watch_socket(mut poller, move fd, tok), .Err(_) => -1 }
+}
+
+/// Sends what the computer's clients said to its ports. Each client gets a socket of its own, so the server can tell them apart.
+fn deliver(mut s: UdpSide, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    for d in s.line.take() {
+        if d.port == 0 || d.client >= vm.MAX_CLIENTS { continue }
+        let .Some(slot) = port_slot(mut s, d.port) else { continue }
+        let peer = s.ports[slot].peers[d.client]
+        if d.fresh { close_peer(mut peer, mut poller) }
+        if peer.raw < 0 { peer.raw = open_peer(d.port, mut poller, TOK_UDP_PEER_BASE + slot * vm.MAX_CLIENTS + d.client) }
+        peer.seen = now
+        s.ports[slot].peers[d.client] = peer
+        if peer.raw < 0 { continue }
+        let fd = std.os.from_raw(peer.raw)
+        let _ = (try std.sys.Net.send_to(fd, std.sys.SocketAddr.localhost(d.port), d.data.view_of())).is_ok()
+        let _ = std.os.into_raw(move fd)
+    }
+}
+
+/// Passes on what a server answered to a client.
+fn collect(mut s: UdpSide, slot: u64, client: u64, now: u64) needs { std.sys.Net } {
+    if slot >= s.ports.len() || client >= s.ports[slot].peers.len() || s.ports[slot].peers[client].raw < 0 { return }
+    s.ports[slot].peers[client].seen = now
+    let fd = std.os.from_raw(s.ports[slot].peers[client].raw)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..UDP_AT_ONCE {
+        data.clear()
+        if (try std.sys.Net.recv_from(fd, mut data, vm.MAX_DATAGRAM)).is_err() { break }
+        let _ = s.line.put(s.ports[slot].port, client, false, data.view_of())
+    }
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Serves the connection for datagrams. It takes the place of an earlier one.
+fn open_udp(mut s: UdpSide, mut poller: std.sys.Poller, move fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    close_udp(mut s, mut poller)
+    s.line = vm.DatagramLine.open(mut poller, move fd, TOK_UDP_LINE)
+}
+
+/// Answers with false if the event belongs to something else.
+fn udp_event(mut s: UdpSide, mut poller: std.sys.Poller, ev: std.sys.PollEvent, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let tok = ev.token.raw
+    let peer = tok >= TOK_UDP_PEER_BASE && tok < TOK_UDP_PEER_BASE + vm.MAX_UDP_PORTS * vm.MAX_CLIENTS
+    if !peer && tok != TOK_UDP_LINE { return false }
+    if !s.line.is_open() { return true }
+    let alive = true
+    if peer {
+        collect(mut s, (tok - TOK_UDP_PEER_BASE) / vm.MAX_CLIENTS, (tok - TOK_UDP_PEER_BASE) % vm.MAX_CLIENTS, now)
+    } else if ev.readable || ev.hangup || ev.error {
+        alive = s.line.fill()
+        deliver(mut s, mut poller, now)
+    }
+    if !alive || !s.line.flush(mut poller) { close_udp(mut s, mut poller) }
+    true
+}
