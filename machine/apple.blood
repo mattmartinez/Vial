@@ -125,6 +125,7 @@ struct ApplePlan {
     variables: str
     log: str
     shares: Vec<str> = []
+    empty: str
 }
 
 fn ns(text: str) -> Apple needs { Vz } {
@@ -166,14 +167,20 @@ fn apple_variables(path: str) -> Apple needs { Vz } fails { AppleRefused } {
     store
 }
 
-fn apple_shares(paths: [str]) -> Apple needs { Vz } {
+fn apple_share(tag: str, path: str, read_only: bool) -> Apple needs { Vz } {
+    let device = Vz.with_tag(Vz.alloc(Vz.share_class()), ns(tag))
+    let folder = Vz.directory(Vz.alloc(Vz.directory_class()), ns_file(path), read_only)
+    Vz.set_share(device, Vz.single(Vz.alloc(Vz.single_class()), folder))
+    device
+}
+
+/// Apple's process has a file open for each connection to the guest, and the machine dies when it needs more than 256. It
+/// raises that limit only for a machine that shares a folder. So a machine without one shares an empty folder, which the
+/// guest does not mount.
+fn apple_shares(paths: [str], empty: str) -> Apple needs { Vz } {
     let all = Vz.array(Vz.array_class())
-    for i in 0..paths.len {
-        let device = Vz.with_tag(Vz.alloc(Vz.share_class()), ns("vial$i"))
-        let folder = Vz.directory(Vz.alloc(Vz.directory_class()), ns_file(paths[i]), false)
-        Vz.set_share(device, Vz.single(Vz.alloc(Vz.single_class()), folder))
-        Vz.add(all, device)
-    }
+    if paths.len == 0 { Vz.add(all, apple_share("empty", empty, true)) }
+    for i in 0..paths.len { Vz.add(all, apple_share("vial$i", paths[i], false)) }
     all
 }
 
@@ -200,7 +207,7 @@ fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz } fails { AppleRefused } 
 
     Vz.set_entropy(plan, ns_list(Vz.new_obj(Vz.entropy_class())))
     Vz.set_sockets(plan, ns_list(Vz.new_obj(Vz.socket_class())))
-    Vz.set_shares(plan, apple_shares(p.shares.view_of()))
+    Vz.set_shares(plan, apple_shares(p.shares.view_of(), p.empty))
 }
 
 /// Puts a machine together. `answers` is the socket on which its callbacks report to the main loop.
