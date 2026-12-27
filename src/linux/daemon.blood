@@ -328,6 +328,7 @@ fn send_vsock_handshake(
     }
 }
 
+/// Answers with false if the machine takes no connection. The client is closed then.
 fn start_out_connection(
     mut st: DaemonState,
     mut poller: std.sys.Poller,
@@ -336,7 +337,7 @@ fn start_out_connection(
     want: str,
     move client: std.os.Fd,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
+) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
     match try vsock_connect_start(m, vport) {
         .Ok(.Connected { fd: guest }) => send_vsock_handshake(mut st, mut poller, want, m.token, move client, move guest, now),
         .Ok(.InProgress { fd: guest }) => {
@@ -346,17 +347,20 @@ fn start_out_connection(
                 register_out_pending(mut poller, mut st.fwd_pool, want, true, move client, move guest, now)
             }
         },
-        .Err(_) => std.sys.close_quiet(move client),
+        .Err(_) => { std.sys.close_quiet(move client); return false },
     }
+    true
 }
 
+/// Leaves the other clients waiting once the machine does not take one. On macOS each of them can take 50 ms to fail, and
+/// the main loop has to notice first that the machine is gone.
 fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, m: Machine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
     while st.docker_relay.has_room(st.dock_pool.active) && st.dock_pool.active < st.dock_pool.cap {
         let client = match try std.sys.Net.accept_nonblocking(ln) {
             .Ok(fd) => fd,
             .Err(_) => break,
         }
-        start_out_connection(mut st, mut poller, m, vm.PORT_DOCKER, "", move client, now)
+        if !start_out_connection(mut st, mut poller, m, vm.PORT_DOCKER, "", move client, now) { break }
     }
 }
 
@@ -373,7 +377,7 @@ fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: 
             .Err(_) => break,
         }
         if port < 1024 && !from_loopback(client) { std.sys.close_quiet(move client); continue }
-        start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "$port", move client, now)
+        if !start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "$port", move client, now) { break }
     }
 }
 
@@ -539,7 +543,7 @@ priv fn dispatch_daemon_event(
     } else if tok >= DAEMON_TOK_CTRL_BASE && tok < DAEMON_TOK_CTRL_BASE + MAX_CTRL_PENDING {
         let .Some((cmd, client)) = step_ctrl_pending(mut st, mut poller, tok - DAEMON_TOK_CTRL_BASE) else { return .Continue }
         if cmd == "open exec" || cmd == "open control" {
-            start_out_connection(mut st, mut poller, m, vm.PORT_TCP, cmd[5..cmd.len()].clone(), move client, now)
+            let _ = start_out_connection(mut st, mut poller, m, vm.PORT_TCP, cmd[5..cmd.len()].clone(), move client, now)
             return .Continue
         }
         let _ = (try std.sys.Net.send(client, std.bytes.of_str(if cmd == "stop" { "stopping\n" } else { "ok\n" }).view_of())).is_ok()
