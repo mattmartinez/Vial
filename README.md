@@ -44,31 +44,31 @@ Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
 
 To build only the command line, run `blood pkg fetch` and `blood build vial.main --release -o ./vial`. On Linux, also run `blood build agent.main --release -o ./vial-agent`.
 
-## Install release v0.2.0
+## Install release v0.3.0
 
-On Omarchy or Arch Linux, build the package from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0).
+On Omarchy or Arch Linux, build the package from the [v0.3.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.3.0).
 
 	sudo pacman -S --needed base-devel
 	mkdir vial-pkg && cd vial-pkg
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/PKGBUILD
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.3.0/PKGBUILD
 	makepkg -si
 	vial doctor
 
 `makepkg` installs QEMU and the Docker command line interface, and it verifies the archive hash before installing. The package puts `vial` on your path, so drop `./` from the commands below.
 
-On macOS, v0.2.0 still runs machines through Lima. Install Lima and Docker, then download the archive with `curl`. Replace `arm64` with `x86_64` on an Intel Mac.
+On macOS, install the Docker command line interface, then download the archive with `curl`. Replace `arm64` with `x86_64` on an Intel Mac.
 
-	brew install lima docker
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/vial-v0.2.0-macos-arm64.tar.gz
-	tar -xzf vial-v0.2.0-macos-arm64.tar.gz
-	cd vial-v0.2.0-macos-arm64
+	brew install docker
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.3.0/vial-v0.3.0-macos-arm64.tar.gz
+	tar -xzf vial-v0.3.0-macos-arm64.tar.gz
+	cd vial-v0.3.0-macos-arm64
 	./vial doctor
 
 Apple has not notarized Vial, so macOS blocks archives downloaded with a browser.
 
-On other Linux distributions, install QEMU, `curl`, and the Docker command line interface. Extract `vial-v0.2.0-linux-x86_64.tar.gz` from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
+On other Linux distributions, install QEMU, `curl`, and the Docker command line interface. Extract `vial-v0.3.0-linux-x86_64.tar.gz` from the [v0.3.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.3.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
 
-Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on macOS. Newer versions do not list them. To reach an older machine, set `VIAL_ENGINE=lima`.
+Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on macOS. Newer versions do not list them. To reach an older machine, keep Lima installed and set `VIAL_ENGINE=lima`.
 
 	VIAL_ENGINE=lima vial list
 

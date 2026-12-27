@@ -1,6 +1,6 @@
 Package {
     name: "vial"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "vial.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler, .Tty, .Random]
     ffi: .Some { value: Ffi { symbols: [
