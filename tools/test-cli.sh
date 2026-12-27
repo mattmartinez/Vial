@@ -473,6 +473,12 @@ if [ "$real" = Darwin ]; then
 		if nrun start web --mount "$share" 2>/dev/null || grep bootstrap "$nstub/service"; then exit 1; fi
 		grep -xF "vial: starts it without launchd: macOS guards $share" "$log" >/dev/null
 	done
+	mv "$nstub/bin/launchctl" "$nstub/launchctl"
+	printf '#!/bin/sh\nprintf "job = {\\n\\tpid = 1\\n}\\n"\n' > "$nstub/bin/launchctl"
+	chmod +x "$nstub/bin/launchctl"
+	if nrun start web --mount "$nstub/link" 2>/dev/null; then exit 1; fi
+	grep -xF 'vial: starts it without launchd: the background process did not take the machine in time' "$log" >/dev/null
+	mv "$nstub/launchctl" "$nstub/bin/launchctl"
 fi
 nrun autostart web >/dev/null
 : > "$nstub/service"

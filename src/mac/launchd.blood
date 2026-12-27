@@ -110,7 +110,7 @@ fn start_job(name: str, dir: str, at_login: bool) -> Reply needs { std.sys.Proce
     note(dir, "asks launchd to run $job")
     let .Some(held) = lock_job(dir) else { return Reply { code: 1, err: "Could not lock $dir/job.lock" } }
     defer std.sys.close_quiet(move held)
-    let failure = ""
+    let failure = "the background process did not take the machine in time"
     let tries: u64 = 0
     for _ in 0..50 {
         if is_daemon_locked(dir) { note(dir, "the background process runs"); return Reply { code: 0 } }
