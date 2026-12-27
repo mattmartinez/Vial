@@ -198,24 +198,29 @@ test "a guest that starts again gets new connections" {
     }
 }
 
-fn takes_client(door: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs } {
-    match try std.sys.Net.accept_nonblocking(door) { .Ok(client) => { std.sys.close_quiet(move client); true }, .Err(_) => false }
-}
-
-test "clients keep waiting once the machine takes no connection" {
+test "all clients of a port get in, and wait once the machine takes no connection" {
     provide { std.sys.Host, VsockConnectSys } {
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let st = DaemonState {}
         sync_daemon_budgets(mut st)
+        defer close_out_pool(mut poller, mut st.fwd_pool)
         let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
         defer std.sys.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
-        let clients: [i32; 3] = [-1; 3]
-        for i in 0..3 { clients[i] = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(std.sys.Net.local_port(door)?), .None)?) }
+        let port = std.sys.Net.local_port(door)?
+        st.forwards.push(ForwardSlot { active: true, port: port, raw: door.borrow().raw_fd() })
+        let clients: [i32; 300] = [-1; 300]
+        for i in 0..300 {
+            clients[i] = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+            if i % 100 == 99 { take_port_clients(mut st, 0) }
+        }
         defer { for raw in clients { std.sys.close_quiet(std.os.from_raw(raw)) } }
-        accept_docker_clients(mut st, mut poller, door, Machine { dir: "/nowhere", cid: 4_000_000_000, token: "" }, 0)
-        assert takes_client(door) && takes_client(door) && !takes_client(door)
+        assert st.fwd_pool.waiting.len() == 300 && has_turn(st.fwd_pool) && takes_more(st.port_relay, st.fwd_pool)
+        start_waiting(mut st, mut poller, Machine { dir: "/nowhere", cid: 4_000_000_000, token: "" }, 0)
+        assert st.fwd_pool.waiting.len() == 299 && st.fwd_pool.active == 0
+        st.fwd_pool.active = st.fwd_pool.cap - FREE_PLACES
+        assert !has_turn(st.fwd_pool)
     }
 }
 

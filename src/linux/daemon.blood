@@ -9,6 +9,9 @@ const DAEMON_TOK_DOCK_BASE: u64 = 300
 const MAX_DOCK_PENDING: u64 = 128
 const DAEMON_TOK_FWD_BASE: u64 = 600
 const MAX_FWD_PENDING: u64 = 256
+// How many clients get their turn in one round of the main loop, and how many places they leave free for `vial ssh` and UDP.
+const STARTS_PER_ROUND: u64 = 64
+const FREE_PLACES: u64 = 16
 const DAEMON_TOK_PORT_BASE: u64 = 2000
 const MAX_FORWARD_PORTS: u64 = 1000
 
@@ -45,17 +48,27 @@ struct OutPending {
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
 }
 
+/// A client that waits for its turn. The port is 0 for Docker.
+@derive(Copy)
+struct Waiting {
+    raw: i32
+    port: u16
+}
+
 struct OutPool {
     tok_base: u64
     cap: u64
     active: u64 = 0
     slots: Vec<OutPending> = []
+    waiting: Vec<Waiting> = []
 }
 
 struct DaemonState {
     docker_relay: vm.Relay = vm.Relay.with_limits(DOCKER_RELAY_BASE, 128)
     port_relay: vm.Relay = vm.Relay.with_limits(PORT_RELAY_BASE, 512)
     forwards: Vec<ForwardSlot> = []
+    // The port whose clients came last, as a number in `forwards`.
+    busy_port: u64 = 0
     ctrl_pending: Vec<CtrlPending> = []
     dock_pool: OutPool = OutPool { tok_base: DAEMON_TOK_DOCK_BASE, cap: MAX_DOCK_PENDING }
     fwd_pool: OutPool = OutPool { tok_base: DAEMON_TOK_FWD_BASE, cap: MAX_FWD_PENDING }
@@ -82,6 +95,8 @@ fn sync_daemon_budgets(mut st: DaemonState) needs { std.sys.Fs, VsockConnectSys 
     let (dmax, pmax) = vm.relay_budgets(files)
     st.docker_relay.set_max_slots(dmax)
     st.port_relay.set_max_slots(pmax)
+    // macOS lets only 128 connections wait for the machine's process, and each refused one holds the main loop up for 1 ms.
+    if std.os.target() is .MacOs { st.fwd_pool.cap = 128 }
 }
 
 fn close_forward(mut poller: std.sys.Poller, mut slot: ForwardSlot) needs { std.sys.Poll, std.sys.Fs } {
@@ -119,7 +134,12 @@ fn close_out_pending(mut poller: std.sys.Poller, mut pool: OutPool, slot: u64) n
 
 fn close_out_pool(mut poller: std.sys.Poller, mut pool: OutPool) needs { std.sys.Poll, std.sys.Fs } {
     for i in 0..pool.slots.len() { close_out_pending(mut poller, mut pool, i) }
+    while pool.waiting.try_pop() is .Some(client) { std.sys.close_quiet(std.os.from_raw(client.raw)) }
 }
+
+fn takes_more(relay: vm.Relay, pool: OutPool) -> bool { relay.has_room(pool.active + pool.waiting.len()) }
+
+fn has_turn(pool: OutPool) -> bool { !pool.waiting.is_empty() && pool.active + FREE_PLACES < pool.cap }
 
 fn close_daemon_state(mut st: DaemonState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
     for p in mut st.ctrl_pending { close_ctrl_pending(mut poller, mut p) }
@@ -138,7 +158,7 @@ priv fn set_listener_armed(mut poller: std.sys.Poller, raw: i32, tok: u64, want:
 }
 
 fn sync_daemon_listeners(mut st: DaemonState, mut poller: std.sys.Poller, docker_ln: std.os.Fd) needs { std.sys.Poll, std.sys.Stdio } {
-    let want_dock = st.docker_relay.has_room(st.dock_pool.active) && st.dock_pool.active < st.dock_pool.cap
+    let want_dock = takes_more(st.docker_relay, st.dock_pool)
     set_listener_armed(mut poller, docker_ln.borrow().raw_fd(), DAEMON_TOK_DOCKER, want_dock, mut st.docker_armed)
     if !want_dock && !st.docker_paused_logged {
         daemon_log("docker relay limit reached; pausing accepts")
@@ -147,7 +167,7 @@ fn sync_daemon_listeners(mut st: DaemonState, mut poller: std.sys.Poller, docker
         st.docker_paused_logged = false
     }
 
-    let want_port = st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap
+    let want_port = takes_more(st.port_relay, st.fwd_pool)
     for i in 0..st.forwards.len() {
         if !st.forwards[i].active { continue }
         set_listener_armed(mut poller, st.forwards[i].raw, DAEMON_TOK_PORT_BASE + i, want_port, mut st.forwards[i].armed)
@@ -194,7 +214,7 @@ fn add_forward(mut st: DaemonState, mut poller: std.sys.Poller, port: u16) -> bo
     let addr = std.sys.SocketAddr.V4 { ip: port_address(port), port: port }
     let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 }
     let ln = match try std.sys.Net.listen(addr, opts) { .Ok(fd) => fd, .Err(_) => return false }
-    let want = st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap
+    let want = takes_more(st.port_relay, st.fwd_pool)
     let armed = false
     let ready = try {
         std.sys.Net.set_nonblocking(ln, true)?
@@ -352,32 +372,41 @@ fn start_out_connection(
     true
 }
 
-/// Leaves the other clients waiting once the machine does not take one. On macOS each of them can take 50 ms to fail, and
-/// the main loop has to notice first that the machine is gone.
-fn accept_docker_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, m: Machine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
-    while st.docker_relay.has_room(st.dock_pool.active) && st.dock_pool.active < st.dock_pool.cap {
-        let client = match try std.sys.Net.accept_nonblocking(ln) {
-            .Ok(fd) => fd,
-            .Err(_) => break,
-        }
-        if !start_out_connection(mut st, mut poller, m, vm.PORT_DOCKER, "", move client, now) { break }
+/// Takes every client that the relay has room for. macOS lets only 128 wait at a port, and resets the others.
+fn take_clients(ln: std.os.Fd, relay: vm.Relay, mut pool: OutPool, port: u16) needs { std.sys.Net, std.sys.Fs, VsockConnectSys } {
+    while takes_more(relay, pool) {
+        let .Ok(client) = try std.sys.Net.accept_nonblocking(ln) else { return }
+        if port > 0 && port < 1024 && !from_loopback(client) { std.sys.close_quiet(move client); continue }
+        pool.waiting.push(Waiting { raw: std.os.into_raw(move client), port: port })
     }
 }
 
-fn accept_forward_clients(mut st: DaemonState, mut poller: std.sys.Poller, idx: u64, m: Machine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
+fn take_port_clients(mut st: DaemonState, idx: u64) needs { std.sys.Net, std.sys.Fs, VsockConnectSys } {
     if idx >= st.forwards.len() || !st.forwards[idx].active { return }
-    let port = st.forwards[idx].port
-    let raw_ln = st.forwards[idx].raw
-    while st.port_relay.has_room(st.fwd_pool.active) && st.fwd_pool.active < st.fwd_pool.cap {
-        let ln = std.os.from_raw(raw_ln)
-        let accepted = try std.sys.Net.accept_nonblocking(ln)
-        let _ = std.os.into_raw(move ln)
-        let client = match accepted {
-            .Ok(fd) => fd,
-            .Err(_) => break,
-        }
-        if port < 1024 && !from_loopback(client) { std.sys.close_quiet(move client); continue }
-        if !start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "$port", move client, now) { break }
+    st.busy_port = idx
+    let ln = std.os.from_raw(st.forwards[idx].raw)
+    take_clients(ln, st.port_relay, mut st.fwd_pool, st.forwards[idx].port)
+    let _ = std.os.into_raw(move ln)
+}
+
+/// Looks at the busy port again after each eighth step of a long round. Otherwise macOS resets the clients that come meanwhile.
+fn take_late_clients(mut st: DaemonState, step: u64) needs { std.sys.Net, std.sys.Fs, VsockConnectSys } {
+    if step % 8 == 7 && st.fwd_pool.active > 0 { take_port_clients(mut st, st.busy_port) }
+}
+
+/// Opens the way to the guest for the clients that have waited longest. Leaves the others waiting once the machine does
+/// not take one. On macOS each of them can take 50 ms to fail, and the main loop has to notice first that the machine is gone.
+fn start_waiting(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
+    for _ in 0..STARTS_PER_ROUND {
+        if !has_turn(st.dock_pool) { break }
+        let .Some(next) = st.dock_pool.waiting.try_remove(0) else { break }
+        if !start_out_connection(mut st, mut poller, m, vm.PORT_DOCKER, "", std.os.from_raw(next.raw), now) { break }
+    }
+    for step in 0..STARTS_PER_ROUND {
+        if !has_turn(st.fwd_pool) { break }
+        let .Some(next) = st.fwd_pool.waiting.try_remove(0) else { break }
+        if !start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "${next.port}", std.os.from_raw(next.raw), now) { break }
+        take_late_clients(mut st, step)
     }
 }
 
@@ -539,7 +568,7 @@ priv fn dispatch_daemon_event(
     if tok == DAEMON_TOK_CONTROL {
         accept_ctrl_clients(mut st, mut poller, ctrl_ln, now)
     } else if tok == DAEMON_TOK_DOCKER {
-        accept_docker_clients(mut st, mut poller, docker_ln, m, now)
+        take_clients(docker_ln, st.docker_relay, mut st.dock_pool, 0)
     } else if tok >= DAEMON_TOK_CTRL_BASE && tok < DAEMON_TOK_CTRL_BASE + MAX_CTRL_PENDING {
         let .Some((cmd, client)) = step_ctrl_pending(mut st, mut poller, tok - DAEMON_TOK_CTRL_BASE) else { return .Continue }
         if cmd == "open exec" || cmd == "open control" {
@@ -554,7 +583,7 @@ priv fn dispatch_daemon_event(
     } else if tok >= DAEMON_TOK_FWD_BASE && tok < DAEMON_TOK_FWD_BASE + MAX_FWD_PENDING {
         step_fwd_pending(mut st, mut poller, tok - DAEMON_TOK_FWD_BASE, m.token, now)
     } else if tok >= DAEMON_TOK_PORT_BASE && tok < DAEMON_TOK_PORT_BASE + MAX_FORWARD_PORTS {
-        accept_forward_clients(mut st, mut poller, tok - DAEMON_TOK_PORT_BASE, m, now)
+        take_port_clients(mut st, tok - DAEMON_TOK_PORT_BASE)
     }
     .Continue
 }
@@ -595,7 +624,12 @@ fn daemon_loop(
 ) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
     let st = DaemonState {}
     sync_daemon_budgets(mut st)
-    if std.os.target() is .MacOs { st.docker_relay.use_frames(); st.port_relay.use_frames() }
+    if std.os.target() is .MacOs {
+        st.docker_relay.use_frames()
+        st.port_relay.use_frames()
+        let refused = raise_priority()
+        if refused != 0 { daemon_log("macOS did not raise the priority of this process: error $refused") }
+    }
     defer close_daemon_state(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []
     let next_look: u64 = 0
@@ -617,9 +651,11 @@ fn daemon_loop(
             reconcile_udp(mut st, mut poller, m, wanted.udp.view_of(), now)
         }
         sweep_daemon_pending(mut st, mut poller, now)
+        start_waiting(mut st, mut poller, m, now)
         sync_daemon_listeners(mut st, mut poller, docker_ln)
         if std.os.target() is .MacOs { keep_spares(mut st.host, mut poller, m, now) }
-        let n = std.sys.Poll.wait(mut poller, mut events, .Some(DAEMON_TICK_NS))?
+        let pause = if has_turn(st.dock_pool) || has_turn(st.fwd_pool) { 0 } else { DAEMON_TICK_NS }
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(pause))?
         let ev_now = std.sys.Clock.now()
         for i in 0..n {
             match dispatch_daemon_event(mut st, mut poller, m, watch, ctrl_ln, docker_ln, events[i], ev_now)? {
@@ -627,6 +663,7 @@ fn daemon_loop(
                 .Stop => return .None,
                 .StopReply { fd } => return .Some(fd),
             }
+            take_late_clients(mut st, i)
         }
     }
 }
