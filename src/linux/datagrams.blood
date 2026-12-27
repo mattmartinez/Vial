@@ -51,7 +51,7 @@ fn open_door(mut u: UdpSide, mut poller: std.sys.Poller, port: u16) -> bool need
 /// Asks the guest for its side over the way that TCP ports use.
 fn open_udp_line(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, VsockConnectSys } {
     let (ours, theirs) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => return }
-    start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "udp", move theirs, now)
+    let _ = start_out_connection(mut st, mut poller, m, vm.PORT_TCP, "udp", move theirs, now)
     st.udp.line = vm.DatagramLine.open(mut poller, move ours, DAEMON_TOK_UDP_LINE)
 }
 

@@ -7,6 +7,7 @@ const DARWIN_SETFD: i32 = 2
 const DARWIN_CLOEXEC: i32 = 1
 const DARWIN_AF_UNIX: i32 = 1
 const DARWIN_NOFILE: i32 = 8
+const DARWIN_USER_INITIATED: u32 = 25
 /// As many files as the two relays can use at most. macOS starts a program with 256.
 const DARWIN_MOST_FILES: u64 = 10_240
 const DOOR_TIMEOUT_NS: u64 = 2_000_000_000
@@ -107,6 +108,10 @@ fn raise_file_limit() -> u64 needs { VsockConnectSys } {
     if limit[0] >= want || VsockConnectSys.setrlimit(DARWIN_NOFILE, [want, limit[1]]) != 0 { return limit[0] }
     want
 }
+
+/// At the usual priority, this thread can wait several milliseconds for its turn on a busy Mac. Meanwhile, more clients come
+/// to a port than macOS lets wait there. Answers with the error, or 0.
+fn raise_priority() -> i32 needs { VsockConnectSys } { VsockConnectSys.set_class(DARWIN_USER_INITIATED, 0) }
 
 /// Whether a connection comes from this computer.
 fn from_loopback(client: std.os.Fd) -> bool needs { VsockConnectSys } {

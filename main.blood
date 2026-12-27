@@ -153,7 +153,8 @@ fn list_all(move rows: Vec<Profile>, json: bool) needs { std.sys.Process, std.sy
 fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, VsockConnectSys } {
     let native = use_native()
     if op == "stop" || op == "restart" {
-        if p.state != "Stopped" {
+        // The login service starts a failed machine again, so a native stop also counts for one that does not run right now.
+        if native || p.state != "Stopped" {
             let r = if native { native_halt(p.name) } else { halt(p.name) }
             if r.code != 0 { return finish(r) }
         }
@@ -282,7 +283,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
         if args.len() == 2 && valid_name(args[1]) { return run_daemon(args[1]) }
         return error("Invalid daemon profile")
     }
-    if op == "--version" { say("vial 0.2.0"); return 0 }
+    if op == "--version" { say("vial 0.3.0"); return 0 }
     if op == "doctor" { return doctor() }
     if op == "ui" { return launch_panel() }
     let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart", "kubernetes", "kubectl"]

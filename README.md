@@ -44,31 +44,31 @@ Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22),
 
 To build only the command line, run `blood pkg fetch` and `blood build vial.main --release -o ./vial`. On Linux, also run `blood build agent.main --release -o ./vial-agent`.
 
-## Install release v0.2.0
+## Install release v0.3.0
 
-On Omarchy or Arch Linux, build the package from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0).
+On Omarchy or Arch Linux, build the package from the [v0.3.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.3.0).
 
 	sudo pacman -S --needed base-devel
 	mkdir vial-pkg && cd vial-pkg
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/PKGBUILD
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.3.0/PKGBUILD
 	makepkg -si
 	vial doctor
 
 `makepkg` installs QEMU and the Docker command line interface, and it verifies the archive hash before installing. The package puts `vial` on your path, so drop `./` from the commands below.
 
-On macOS, v0.2.0 still runs machines through Lima. Install Lima and Docker, then download the archive with `curl`. Replace `arm64` with `x86_64` on an Intel Mac.
+On macOS, install the Docker command line interface, then download the archive with `curl`. Replace `arm64` with `x86_64` on an Intel Mac.
 
-	brew install lima docker
-	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.2.0/vial-v0.2.0-macos-arm64.tar.gz
-	tar -xzf vial-v0.2.0-macos-arm64.tar.gz
-	cd vial-v0.2.0-macos-arm64
+	brew install docker
+	curl -LO https://github.com/mattmartinez/Vial/releases/download/v0.3.0/vial-v0.3.0-macos-arm64.tar.gz
+	tar -xzf vial-v0.3.0-macos-arm64.tar.gz
+	cd vial-v0.3.0-macos-arm64
 	./vial doctor
 
 Apple has not notarized Vial, so macOS blocks archives downloaded with a browser.
 
-On other Linux distributions, install QEMU, `curl`, and the Docker command line interface. Extract `vial-v0.2.0-linux-x86_64.tar.gz` from the [v0.2.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.2.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
+On other Linux distributions, install QEMU, `curl`, and the Docker command line interface. Extract `vial-v0.3.0-linux-x86_64.tar.gz` from the [v0.3.0 release](https://github.com/mattmartinez/Vial/releases/tag/v0.3.0), keep its files together, and run `./vial doctor`. You can link `vial` into a directory on your path.
 
-Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on macOS. Newer versions do not list them. To reach an older machine, set `VIAL_ENGINE=lima`.
+Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on macOS. Newer versions do not list them. To reach an older machine, keep Lima installed and set `VIAL_ENGINE=lima`.
 
 	VIAL_ENGINE=lima vial list
 
@@ -80,7 +80,7 @@ Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on
 	./vial status
 	./vial ui
 
-The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk.
+The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk. A machine keeps running after you close the terminal, and it shuts down when you log out.
 
 On macOS, some things differ:
 
@@ -88,6 +88,7 @@ On macOS, some things differ:
 - Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
 - On Apple silicon, containers run images for `arm64` only.
 - A container can see an old or cut-off version of a shared file for a few seconds after you change it.
+- macOS guards Desktop, Documents, Downloads, iCloud Drive, and other disks. If `vial`, its profiles, or a shared directory is in one of these places, or you share your whole home directory, the machine stays a part of the program that started it, because it needs that program's permission. T3 Code, for example, ends such a machine after the turn of the Claude agent that started it. This does not apply to a machine that starts at login.
 
 ## Work with profiles
 

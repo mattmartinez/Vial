@@ -71,7 +71,7 @@ fn use_spare(mut st: DaemonState, mut poller: std.sys.Poller, tok: u64, now: u64
         return
     }
     let port = number(ask.line.trim())
-    if port < 1 || port > 65535 || !st.port_relay.has_room(st.fwd_pool.active + st.host.dialer.active_count()) {
+    if port < 1 || port > 65535 || !st.port_relay.has_room(st.fwd_pool.active + st.fwd_pool.waiting.len() + st.host.dialer.active_count()) {
         refuse_guest(ask.raw)
         return
     }

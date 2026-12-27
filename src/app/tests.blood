@@ -198,19 +198,51 @@ test "a guest that starts again gets new connections" {
     }
 }
 
+test "all clients of a port get in, and wait once the machine takes no connection" {
+    provide { std.sys.Host, VsockConnectSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let st = DaemonState {}
+        sync_daemon_budgets(mut st)
+        defer close_out_pool(mut poller, mut st.fwd_pool)
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions {})?
+        defer std.sys.close_quiet(move door)
+        std.sys.Net.set_nonblocking(door, true)?
+        let port = std.sys.Net.local_port(door)?
+        st.forwards.push(ForwardSlot { active: true, port: port, raw: door.borrow().raw_fd() })
+        let clients: [i32; 300] = [-1; 300]
+        for i in 0..300 {
+            clients[i] = std.os.into_raw(std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?)
+            if i % 100 == 99 { take_port_clients(mut st, 0) }
+        }
+        defer { for raw in clients { std.sys.close_quiet(std.os.from_raw(raw)) } }
+        assert st.fwd_pool.waiting.len() == 300 && has_turn(st.fwd_pool) && takes_more(st.port_relay, st.fwd_pool)
+        start_waiting(mut st, mut poller, Machine { dir: "/nowhere", cid: 4_000_000_000, token: "" }, 0)
+        assert st.fwd_pool.waiting.len() == 299 && st.fwd_pool.active == 0
+        st.fwd_pool.active = st.fwd_pool.cap - FREE_PLACES
+        assert !has_turn(st.fwd_pool)
+    }
+}
+
 test "versions of macOS compare as numbers" {
     let sorted = ["13", "15", "15.0.1", "15.4.1", "15.5", "15.10", "26.7.4"]
     for i in 1..sorted.len { assert mac_release(sorted[i - 1]) <= mac_release(sorted[i]) }
     assert mac_release("15.4.1") < mac_release("15.5") && mac_release("15.5") < mac_release("15.10") && mac_release("") == 0
 }
 
-test "launchd restarts a failed machine and gets the paths escaped" {
-    let text = login_plist_text("web", "/opt/a&b/vial", "/Users/me/<vms>")
+test "launchd gets the paths escaped, and restarts only a failed machine that starts at login" {
+    let text = job_text("web", "/opt/a&b/vial", "/Users/me/<vms>", true)
     assert text.contains("<string>/opt/a&amp;b/vial</string>\n\t\t<string>_daemon</string>\n\t\t<string>web</string>")
     assert text.contains("<string>/Users/me/&lt;vms&gt;/web/daemon.log</string>")
     assert text.contains("<key>SuccessfulExit</key>\n\t\t<false/>")
     assert text.contains("<key>ExitTimeOut</key>\n\t<integer>60</integer>")
-    assert login_label("web", "/a") != login_label("web", "/b")
+    assert !job_text("web", "/opt/vial", "/v", false).contains("KeepAlive")
+    assert job_label("web", "/a") != job_label("web", "/b")
+}
+
+test "macOS guards some folders and every other disk" {
+    for path in ["/Users/me/Documents", "/users/me/desktop/shop", "/Users/me/Library/Mobile Documents/shop", "/Volumes/disk/vial", "/Users/me", "/Users", "/"] { assert is_guarded(path, "/Users/me") }
+    for path in ["/Users/me/Work/Documents", "/Users/me/Documents2", "/Users/me/.local/share/vial/vms", "/opt/vial"] { assert !is_guarded(path, "/Users/me") }
 }
 
 test "the guest links an agent that arrives as objects" {

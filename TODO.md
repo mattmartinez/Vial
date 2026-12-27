@@ -4,13 +4,13 @@
 
 - [ ] Make the panel work with screen readers, starting with VoiceOver on macOS.
 - [ ] Support paste in the panel's text fields.
-- [ ] Test the **SSH** button and a second display on macOS. The automatic tests cover neither.
+- [ ] Test a second display on macOS. The automatic tests do not cover it.
 - [ ] Notarize the macOS app, so that a copy from a browser opens.
 - [ ] Submit `vial-vm-bin` to the Arch User Repository, and add a Homebrew formula.
 - [ ] Build an archive for Linux on ARM.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
-## After v0.2.0
+## After v0.3.0
 
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.

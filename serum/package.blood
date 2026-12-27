@@ -1,6 +1,6 @@
 Package {
     name: "serum"
-    version: "0.2.0"
+    version: "0.3.0"
     entry: "serum.main"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Scheduler, .Stdio]
     test_caps: [.Random, .Tty]

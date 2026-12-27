@@ -370,6 +370,7 @@ if [ "$arch" = arm64 ]; then arch=aarch64; fi
 printf '#!/bin/sh\necho "QEMU emulator version 9.0.0"\n' > "$nstub/bin/qemu-system-$arch"
 printf '#!/bin/sh\necho "curl 8.10.0"\n' > "$nstub/bin/curl"
 printf '#!/bin/sh\n/usr/bin/uname "$@"\n' > "$nstub/bin/uname"
+printf '#!/bin/sh\n/usr/bin/id "$@"\n' > "$nstub/bin/id"
 printf '#!/bin/sh\necho 15.5\n' > "$nstub/bin/sw_vers"
 printf '#!/bin/sh\necho 1\n' > "$nstub/bin/sysctl"
 cat > "$nstub/bin/docker" <<'NDOCK'
@@ -394,8 +395,12 @@ if [ "$1" = context ]; then
 fi
 exit 0
 NDOCK
-printf '#!/bin/sh\nexit 0\n' > "$nstub/bin/systemctl"
-cp "$nstub/bin/systemctl" "$nstub/bin/launchctl"
+cat > "$nstub/bin/systemctl" <<'UNIT'
+#!/bin/sh
+echo "$*" >> "$nstub/service"
+case "$*" in *is-active*) echo activating; exit 3;; esac
+UNIT
+printf '#!/bin/sh\necho "$*" >> "$nstub/service"\nexit 1\n' > "$nstub/bin/launchctl"
 chmod +x "$nstub/bin/"*
 echo default > "$nstub/ctx"
 export nstub
@@ -453,14 +458,49 @@ rm "$nstub/vms/web/disk.img"
 if nrun start web --mount "$nstub/link" 2>"$nstub/err"; then exit 1; fi
 grep -E 'exited during boot|Cannot access /dev/' "$nstub/err" >/dev/null
 jq -e --arg link "$nstub/link" '.mounts == [$link]' "$nstub/vms/web/config.json" >/dev/null
+if [ "$real" = Darwin ]; then
+	job="$nstub/vms/web/daemon.plist"
+	/usr/bin/plutil -lint "$job" >/dev/null
+	if grep KeepAlive "$job"; then exit 1; fi
+	label=gui/$(id -u)/$(/usr/bin/plutil -extract Label raw "$job")
+	grep -xF "bootstrap ${label%/*} $job" "$nstub/service" >/dev/null
+	log="$nstub/vms/web/daemon.log"
+	grep -xF 'vial: starts it without launchd: launchctl ended with code 1: ' "$log" >/dev/null
+	mkdir "$nstub/home/Documents"
+	ln -s home/Documents "$nstub/guarded"
+	for share in "$nstub/guarded" "$nstub/home/documents" "$nstub/home"; do
+		: > "$nstub/service"
+		if nrun start web --mount "$share" 2>/dev/null || grep bootstrap "$nstub/service"; then exit 1; fi
+		grep -xF "vial: starts it without launchd: macOS guards $share" "$log" >/dev/null
+	done
+	mv "$nstub/bin/launchctl" "$nstub/launchctl"
+	printf '#!/bin/sh\nprintf "job = {\\n\\tpid = 1\\n}\\n"\n' > "$nstub/bin/launchctl"
+	chmod +x "$nstub/bin/launchctl"
+	if nrun start web --mount "$nstub/link" 2>/dev/null; then exit 1; fi
+	grep -xF 'vial: starts it without launchd: the background process did not take the machine in time' "$log" >/dev/null
+	mv "$nstub/launchctl" "$nstub/bin/launchctl"
+fi
 nrun autostart web >/dev/null
+: > "$nstub/service"
+nrun stop web
+if [ "$real" = Darwin ]; then
+	grep -xF "bootout $label" "$nstub/service" >/dev/null
+else
+	grep -xF -- "--user stop --no-block ${nunit##*/}" "$nstub/service" >/dev/null
+fi
 sed -i.old "s|$PWD/vial|/old/vial|" "$nunit"
 if grep -F "$PWD/vial" "$nunit" || nrun start web 2>"$nstub/err"; then exit 1; fi
 grep 'Cannot access /dev/' "$nstub/err" >/dev/null || grep -F "$PWD/vial" "$nunit" >/dev/null
 if nrun delete web 2>/dev/null; then exit 1; fi
 nrun delete web --force
+if [ "$real" = Darwin ]; then
+	grep -xF "bootstrap ${label%/*} $nunit" "$nstub/service" >/dev/null
+	test "$(tail -n 1 "$nstub/service")" = "bootout $label"
+fi
 test ! -d "$nstub/vms/web"
 test ! -e "$nunit"
+nrun _daemon web 2>"$nstub/err"
+grep 'missing config' "$nstub/err" >/dev/null
 test "$(cat "$nstub/ctx")" = default
 test "$(nrun list --json)" = '[]'
 echo "ok: CLI and panel commands"

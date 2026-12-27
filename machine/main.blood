@@ -128,10 +128,11 @@ fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, s
     raise_file_limit()
     let plan = ApplePlan {
         cpus: number(args[1]), memory_gb: number(args[2]), address: args[3].clone(), disk: "$dir/disk.img", seed: "$dir/cidata.iso",
-        variables: "$dir/efi.vars", log: "$dir/serial.log", shares: args.slice(4, args.len())
+        variables: "$dir/efi.vars", log: "$dir/serial.log", shares: args.slice(4, args.len()), empty: "$dir/empty"
     }
     log("starting ${args[1]} CPUs and ${args[2]} GiB in $dir")
     try {
+        if !std.sys.Fs.exists(plan.empty)? { std.sys.Fs.create_dir_mode(plan.empty, 0o700)? }
         let (inbox, outbox) = std.sys.Unix.pair()?
         defer std.sys.close_quiet(move inbox)
         let m = apple_machine(plan, std.os.into_raw(move outbox))?
