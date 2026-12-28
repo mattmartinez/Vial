@@ -1,0 +1,226 @@
+/// The connection to QEMU. Over it, QEMU hands over the machine's memory and the queues of its file system device, as its
+/// vhost-user protocol lays down.
+namespace share
+
+const GET_FEATURES: u32 = 1
+const SET_MEM_TABLE: u32 = 5
+const SET_VRING_NUM: u32 = 8
+const SET_VRING_ADDR: u32 = 9
+const SET_VRING_BASE: u32 = 10
+const GET_VRING_BASE: u32 = 11
+const SET_VRING_KICK: u32 = 12
+const SET_VRING_CALL: u32 = 13
+const GET_PROTOCOL_FEATURES: u32 = 15
+const GET_QUEUE_NUM: u32 = 17
+const SET_VRING_ENABLE: u32 = 18
+
+// Version 1 of virtio, lists of parts outside of the queue, and the extra messages of vhost-user.
+const FEATURES: u64 = 1 << 32 | 1 << 30 | 1 << 28
+// Several queues, and an answer to each message that asks for one.
+const PROTOCOL_FEATURES: u64 = 1 | 1 << 3
+const WANTS_ANSWER: u32 = 8
+const IS_ANSWER: u32 = 5
+
+const MSG_CMSG_CLOEXEC: i32 = 0x40000000
+const MSG_WAITALL: i32 = 0x100
+const SOL_SOCKET: u32 = 1
+const SCM_RIGHTS: u32 = 1
+const MESSAGE_HEAD: u64 = 12
+const MOST_CONTROL: u64 = 64
+const MOST_BODY: u64 = 4096
+
+/// One queue for what cannot wait, and four for everything else, so that one slow request does not hold up the others.
+const QUEUES: u64 = 5
+
+struct Message {
+    kind: u32
+    flags: u32
+    body: std.bytes.Bytes
+    files: Vec<i32>
+}
+
+fn Message.word(m: Message, at: u64) -> u64 { std.bytes.load_u64_le(m.body, at) }
+
+/// Answers with none once QEMU has closed the connection.
+fn receive(door: i32) -> Option<Message> needs { Os } fails { std.os.Errno } {
+    let at = Os.malloc(16 + MOST_CONTROL + MESSAGE_HEAD)
+    if at == 0 { fail errno(std.os.ENOMEM) }
+    defer Os.free(at)
+    let part = std.bytes.Bytes.new()
+    part.push_u64_le(at + 16 + MOST_CONTROL)
+    part.push_u64_le(MESSAGE_HEAD)
+    let _ = Os.give(at, part, 16)
+    let header = MsgHdr { iov: at, iovlen: 1, control: at + 16, controllen: MOST_CONTROL }
+    let got = Os.recvmsg(door, mut header, MSG_CMSG_CLOEXEC | MSG_WAITALL)?
+    if got == 0 { return .None }
+    if got.to_u64() != MESSAGE_HEAD { fail errno(std.os.EPROTO) }
+    let head: [u8; 12] = [0; 12]
+    let _ = Os.take(mut head, at + 16 + MOST_CONTROL, MESSAGE_HEAD)
+    let control: [u8; 64] = [0; 64]
+    let _ = Os.take(mut control, at + 16, header.controllen)
+    let m = Message { kind: std.bytes.load_u32_le(head, 0), flags: std.bytes.load_u32_le(head, 4), body: std.bytes.Bytes.new(), files: files_in(control, header.controllen) }
+    let size = std.bytes.load_u32_le(head, 8).to_u64()
+    errdefer close_all(m.files)
+    if size > MOST_BODY { fail errno(std.os.EMSGSIZE) }
+    // The rest stays zero, so that each field can be read.
+    m.body.resize(MOST_BODY, 0)
+    let have: u64 = 0
+    while have < size {
+        let n = Os.read(door, mut m.body.slice_mut(have, size))?
+        if n == 0 { fail errno(std.os.EPROTO) }
+        have += n.to_u64()
+    }
+    .Some(m)
+}
+
+fn files_in(control: [u8], len: u64) -> Vec<i32> {
+    let files: Vec<i32> = []
+    if len < 16 || std.bytes.load_u32_le(control, 8) != SOL_SOCKET || std.bytes.load_u32_le(control, 12) != SCM_RIGHTS { return files }
+    let at: u64 = 16
+    while at + 4 <= std.num.min(std.bytes.load_u64_le(control, 0), len) {
+        files.push(std.bytes.load_i32_le(control, at))
+        at += 4
+    }
+    files
+}
+
+fn send(door: i32, kind: u32, value: u64) needs { Os } fails { std.os.Errno } {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(kind)
+    b.push_u32_le(IS_ANSWER)
+    b.push_u32_le(8)
+    b.push_u64_le(value)
+    let _ = Os.write(door, b)?
+}
+
+/// One queue as QEMU describes it, with QEMU's own addresses of its table, the machine's ring, and this program's ring.
+@derive(Copy)
+struct Queue {
+    size: u32 = 0
+    addresses: [u64; 3] = [0, 0, 0]
+    next: u32 = 0
+    bell: i32 = -1
+    call: i32 = -1
+    enabled: bool = false
+    running: bool = false
+}
+
+struct Control {
+    queues: Vec<Queue>
+    memory: Vec<Region> = []
+}
+
+/// The queues that a message changes. Their workers rest meanwhile.
+fn Message.queues(m: Message) -> Vec<u64> {
+    match m.kind {
+        SET_MEM_TABLE => [i for i in 0..QUEUES],
+        SET_VRING_NUM | SET_VRING_ADDR | SET_VRING_BASE | GET_VRING_BASE | SET_VRING_KICK | SET_VRING_CALL | SET_VRING_ENABLE => [std.num.min(m.word(0) & 0xff, QUEUES - 1)],
+        _ => [],
+    }
+}
+
+fn Control.pause(mut c: Control, i: u64, ends: std.sync.Channel<u32>, stop: Shared<Atomic<u32>>) needs { Os } {
+    if !c.queues[i].running { return }
+    let _ = stop.with { a => a.fetch_or(1 << i.to_u32(), .SeqCst) }
+    ring(c.queues[i].bell)
+    if (try ends.recv()).ok() is .Some(next) { c.queues[i].next = next }
+    let _ = stop.with { a => a.fetch_and(~(1u32 << i.to_u32()), .SeqCst) }
+    c.queues[i].running = false
+}
+
+fn Control.resume(mut c: Control, i: u64, rings: std.sync.Channel<Ring>) needs { std.sys.Stdio } {
+    let q = c.queues[i]
+    if !q.enabled || q.bell < 0 { return }
+    let .Some(ring) = Ring.new(1 << i.to_u32(), q.size, q.addresses, q.next, q.bell, q.call, c.memory) else {
+        log("queue $i does not lie in the machine's memory")
+        return
+    }
+    let _ = rings.send(ring).is_ok()
+    c.queues[i].running = true
+}
+
+fn Control.remap(mut c: Control, m: Message) needs { Os } fails { std.os.Errno } {
+    unmap(c.memory)
+    c.memory = []
+    let n = m.word(0) & 0xffff_ffff
+    if n > MOST_REGIONS || n > m.files.len() { fail errno(std.os.EINVAL) }
+    for i in 0..n {
+        let at = 8 + i * 32
+        c.memory.push(map_region(m.files[i], m.word(at), m.word(at + 16), m.word(at + 8), m.word(at + 24))?)
+    }
+}
+
+/// Answers with the value that QEMU waits for, if any.
+fn Control.obey(mut c: Control, mut m: Message) -> Option<u64> needs { Os } fails { std.os.Errno } {
+    let i = std.num.min(m.word(0) & 0xff, QUEUES - 1)
+    let value = (m.word(0) >> 32).to_u32()
+    match m.kind {
+        GET_FEATURES => return .Some(FEATURES),
+        GET_PROTOCOL_FEATURES => return .Some(PROTOCOL_FEATURES),
+        GET_QUEUE_NUM => return .Some(QUEUES),
+        // The queue ends here, until QEMU describes it again.
+        GET_VRING_BASE => {
+            close_all([c.queues[i].bell])
+            c.queues[i].bell = -1
+            return .Some(i | c.queues[i].next.to_u64() << 32)
+        },
+        SET_MEM_TABLE => c.remap(m)?,
+        SET_VRING_NUM => c.queues[i].size = value,
+        SET_VRING_BASE => c.queues[i].next = value,
+        SET_VRING_ADDR => c.queues[i].addresses = [m.word(8), m.word(24), m.word(16)],
+        SET_VRING_ENABLE => c.queues[i].enabled = value == 1,
+        SET_VRING_CALL => { close_all([c.queues[i].call]); c.queues[i].call = m.files.try_pop() ?? -1 },
+        SET_VRING_KICK => { close_all([c.queues[i].bell]); c.queues[i].bell = m.files.try_pop() ?? -1 },
+        _ => (),
+    }
+    if m.flags & WANTS_ANSWER != 0 { .Some(0) } else { .None }
+}
+
+fn follow(door: i32, rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>, stop: Shared<Atomic<u32>>) needs { Os, std.sys.Stdio } fails { std.os.Errno } {
+    let c = Control { queues: Vec.filled(QUEUES, Queue {}) }
+    defer for i in 0..QUEUES { c.pause(i, ends, stop) }
+    while receive(door)? is .Some(m) {
+        defer close_all(m.files)
+        let touched = m.queues()
+        for i in touched { c.pause(i, ends, stop) }
+        let answer = c.obey(mut m)?
+        for i in touched { c.resume(i, rings) }
+        if answer is .Some(value) { send(door, m.kind, value)? }
+    }
+}
+
+/// Works on each ring that comes, until the bit of its queue is set in `stop`. Then it says where it stopped.
+fn work(rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>, move stop: Shared<Atomic<u32>>, move files: Shared<Mutex<Files>>) needs { Os, std.Unsafe } {
+    let desk = Desk {}
+    let folder = Folder.new(move files)
+    while (try rings.recv()).ok() is .Some(ring) {
+        let _ = ends.send(ring.run(mut desk, folder, stop)).is_ok()
+    }
+    std.sync.Shared.release_atomic(move stop)
+    folder.release()
+}
+
+fn answer_all(door: i32, files: Shared<Mutex<Files>>) needs { Os, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
+    let rings: std.sync.Channel<Ring> = std.sync.Channel.new(QUEUES)
+    defer std.sync.Channel.release(move rings)
+    let ends: std.sync.Channel<u32> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move ends)
+    let stop = std.sync.Shared.new_atomic(0u32)
+    defer std.sync.Shared.release_atomic(move stop)
+    let result = scope {
+        let a = fork { work(rings, ends, stop.share(), files.share()) }
+        let b = fork { work(rings, ends, stop.share(), files.share()) }
+        let c = fork { work(rings, ends, stop.share(), files.share()) }
+        let d = fork { work(rings, ends, stop.share(), files.share()) }
+        let e = fork { work(rings, ends, stop.share(), files.share()) }
+        let result = try follow(door, rings, ends, stop)
+        rings.close()
+        std.tasks.Task.join_ok(move a)
+        std.tasks.Task.join_ok(move b)
+        std.tasks.Task.join_ok(move c)
+        std.tasks.Task.join_ok(move d)
+        std.tasks.Task.join_ok(move e)
+        result
+    }
+    match result { .Ok(_) => (), .Err(e) => fail e }
+}

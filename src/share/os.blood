@@ -1,0 +1,116 @@
+/// The calls to Linux that the file server makes. A name in a call ends with a zero byte.
+namespace share
+
+const O_WRONLY: i32 = 1
+const O_ACCMODE: i32 = 3
+const O_CREAT: i32 = 0x40
+const O_EXCL: i32 = 0x80
+const O_NOCTTY: i32 = 0x100
+const O_TRUNC: i32 = 0x200
+const O_APPEND: u32 = 0x400
+const O_NONBLOCK: i32 = 0x800
+const O_SYNC: i32 = 0x101000
+const O_CLOEXEC: i32 = 0x80000
+const O_PATH: i32 = 0x200000
+
+const RWF_APPEND: i32 = 0x10
+const AT_SYMLINK_FOLLOW: i32 = 0x400
+const STATX_ALL: u32 = 0xfff
+const PROT_READ_WRITE: i32 = 3
+const MAP_SHARED: i32 = 1
+const MADV_DONTDUMP: i32 = 16
+const POLLIN: i16 = 1
+const RLIMIT_NOFILE: i32 = 7
+
+const S_IFMT: u32 = 0xf000
+const S_IFREG: u32 = 0x8000
+const S_IFDIR: u32 = 0x4000
+
+const ESTALE: i32 = 116
+
+/// Some bytes at an address in this program.
+@repr(C)
+@derive(Copy)
+struct Part {
+    at: u64
+    len: u64
+}
+
+@repr(C)
+@derive(Copy)
+struct MsgHdr {
+    name: u64 = 0
+    namelen: u32 = 0
+    _pad0: u32 = 0
+    iov: u64
+    iovlen: u64
+    control: u64
+    controllen: u64
+    flags: i32 = 0
+    _pad1: i32 = 0
+}
+
+shareable extern service Os {
+    fn recvmsg(fd: i32, mut message: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "recvmsg"
+    fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn poll(mut asked: std.os.PollFd, count: u64, timeout: i32) -> i32 fails { std.os.Errno } = "poll"
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn munmap(at: u64, len: u64) -> i32 = "munmap"
+    fn madvise(at: u64, len: u64, advice: i32) -> i32 = "madvise"
+    fn malloc(len: u64) -> u64 = "malloc"
+    fn free(at: u64) = "free"
+    fn take(@ptr mut to: [u8], from: u64, len: u64) -> u64 = "memcpy"
+    fn give(to: u64, @ptr from: [u8], len: u64) -> u64 = "memcpy"
+    fn preadv(fd: i32, @ptr parts: [Part], count: i32, offset: i64) -> i64 fails { std.os.Errno } = "preadv"
+    fn pwritev2(fd: i32, @ptr parts: [Part], count: i32, offset: i64, flags: i32) -> i64 fails { std.os.Errno } = "pwritev2"
+    fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    fn close(fd: i32) -> i32 = "close"
+    fn statx(dir: i32, @ptr name: [u8], flags: i32, mask: u32, mut to: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx"
+    fn mkdirat(dir: i32, @ptr name: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn unlinkat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn renameat2(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+    fn linkat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn symlinkat(@ptr target: [u8], dir: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn readlinkat(dir: i32, @ptr name: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "readlinkat"
+    fn mknodat(dir: i32, @ptr name: [u8], mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknodat"
+    fn fchmodat(dir: i32, @ptr name: [u8], mode: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchmodat"
+    fn fchownat(dir: i32, @ptr name: [u8], uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat"
+    fn ftruncate(fd: i32, len: i64) -> i32 fails { std.os.Errno } = "ftruncate"
+    fn utimensat(dir: i32, @ptr name: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn fsync(fd: i32) -> i32 fails { std.os.Errno } = "fsync"
+    fn fdatasync(fd: i32) -> i32 fails { std.os.Errno } = "fdatasync"
+    fn fstatfs(fd: i32, @ptr mut to: [u64]) -> i32 fails { std.os.Errno } = "fstatfs"
+    fn getdents64(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "getdents64"
+    fn lseek(fd: i32, offset: i64, whence: i32) -> i64 fails { std.os.Errno } = "lseek"
+    fn fallocate(fd: i32, mode: i32, offset: i64, len: i64) -> i32 fails { std.os.Errno } = "fallocate"
+    fn setxattr(@ptr path: [u8], @ptr name: [u8], value: [u8], flags: i32) -> i32 fails { std.os.Errno } = "setxattr"
+    fn getxattr(@ptr path: [u8], @ptr name: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "getxattr"
+    fn listxattr(@ptr path: [u8], mut to: [u8]) -> i64 fails { std.os.Errno } = "listxattr"
+    fn removexattr(@ptr path: [u8], @ptr name: [u8]) -> i32 fails { std.os.Errno } = "removexattr"
+    fn umask(mode: u32) -> u32 = "umask"
+    fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit"
+    fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit"
+}
+
+fn errno(code: i32) -> std.os.Errno { std.os.Errno { code } }
+
+/// Another way to an open file, for calls that take only a path. It leads to the very same file, also if that is a link.
+fn path_of(fd: i32) -> str { "/proc/self/fd/$fd\0" }
+
+fn open_path(fd: i32, flags: i32) -> i32 needs { Os } fails { std.os.Errno } {
+    Os.openat(std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)), flags | O_CLOEXEC, 0)?
+}
+
+/// Describes a name in a folder, or the folder's descriptor itself if the name is empty.
+fn describe(dir: i32, name: [u8]) -> std.os.StatxBuf needs { Os } fails { std.os.Errno } {
+    let st = std.os.zero_statx()
+    let _ = Os.statx(dir, name, std.os.AT_EMPTY_PATH | std.os.AT_SYMLINK_NOFOLLOW, STATX_ALL, mut st)?
+    st
+}
+
+fn close_all(files: [i32]) needs { Os } {
+    for fd in files {
+        if fd >= 0 { let _ = Os.close(fd) }
+    }
+}

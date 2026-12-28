@@ -338,6 +338,18 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
     start(name)
 }
 
+/// Runs this program as the file server of one shared folder. The daemon passes it a socket to QEMU as an open file.
+fn share_folder(args: Vec<str>) -> u8 needs { share.Os, std.Unsafe, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    if std.os.target() is .Linux {
+        if args.len() == 3 { return share.serve(number(args[1]).to_i32(), args[2]) }
+    }
+    error("Invalid shared folder")
+}
+
 pub fn main() -> u8 {
-    provide { std.sys.Host, VsockConnectSys, std.tasks.PoolTasks } { cli(std.os.args()) }
+    provide { std.sys.Host, VsockConnectSys, std.tasks.PoolTasks } {
+        let args = std.os.args()
+        if !args.is_empty() && args[0] == "_share" { return provide { share.Os, std.Unsafe } { share_folder(args) } }
+        cli(args)
+    }
 }

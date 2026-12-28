@@ -1,0 +1,309 @@
+namespace share
+
+// Where the machine and QEMU see the machine's memory in these tests, and what lies where in it.
+const MACHINE: u64 = 0x1_0000_0000
+const QEMU: u64 = 0x7000_0000_0000
+const MEMORY: u64 = 0x40000
+const ASKED: u64 = 0x100
+const DONE: u64 = 0x200
+const REQUEST: u64 = 0x1000
+const ANSWER: u64 = 0x20000
+const ROOM: u32 = 0x10000
+
+shareable extern service Qemu {
+    fn sendmsg(fd: i32, message: MsgHdr, flags: i32) -> i64 fails { std.os.Errno } = "sendmsg"
+    fn eventfd(count: u32, flags: i32) -> i32 fails { std.os.Errno } = "eventfd"
+}
+
+/// A machine in miniature: its memory, with one queue of 8 places in it.
+@derive(Copy)
+struct Guest {
+    here: u64
+    asked: u16 = 0
+}
+
+fn bytes_of(words: [u32]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    for w in words { b.push_u32_le(w) }
+    b
+}
+
+fn request(op: u32, node: u64, args: [u32], text: [u8]) -> std.bytes.Bytes {
+    let b = bytes_of([0, op, 0, 0])
+    b.push_u64_le(node)
+    for _ in 0..4 { b.push_u32_le(0) }
+    b.push_bytes(bytes_of(args))
+    b.push_bytes(text)
+    b
+}
+
+fn Guest.new(here: u64) -> Guest needs { Os } {
+    let _ = Os.give(here, Vec.filled(MEMORY, 0u8), MEMORY)
+    Guest { here }
+}
+
+fn Guest.region(g: Guest) -> Region { Region { machine: MACHINE, qemu: QEMU, here: g.here, size: MEMORY } }
+
+fn Guest.peek(g: Guest, at: u64, len: u64) -> Vec<u8> needs { Os } {
+    let b: Vec<u8> = Vec.filled(len, 0)
+    let _ = Os.take(mut b, g.here + at, len)
+    b
+}
+
+/// Puts a request into the queue as a list of parts, each with its address, its length, its flags, and the next part.
+fn Guest.put(mut g: Guest, parts: [(u64, u32, u16, u16)]) needs { Os } {
+    let table = std.bytes.Bytes.new()
+    for (at, len, flags, next) in parts {
+        table.push_u64_le(at)
+        table.push_u32_le(len)
+        table.push_u16_le(flags)
+        table.push_u16_le(next)
+    }
+    let _ = Os.give(g.here, table, table.len())
+    g.asked += 1
+    let newest = std.bytes.Bytes.new()
+    newest.push_u16_le(g.asked)
+    let _ = Os.give(g.here + ASKED + 2, newest, 2)
+}
+
+/// Puts a usual request into the queue, with its bytes in two parts.
+fn Guest.offer(mut g: Guest, ask: [u8]) needs { Os } {
+    let _ = Os.give(g.here + REQUEST, ask, ask.len())
+    let rest = ask.len().to_u32() - HEAD.to_u32()
+    g.put([(MACHINE + REQUEST, HEAD.to_u32(), NEXT, 1), (MACHINE + REQUEST + HEAD, rest, NEXT, 2), (MACHINE + ANSWER, ROOM, WANTED, 0)])
+}
+
+/// The error of the last answer, or its bytes.
+fn Guest.answer(g: Guest) -> Vec<u8> needs { Os } fails { std.os.Errno } {
+    let head = g.peek(ANSWER, HEAD_BACK)
+    let error = std.bytes.load_u32_le(head, 4)
+    if error != 0 { fail errno(0 - error.to_i32()) }
+    g.peek(ANSWER + HEAD_BACK, std.bytes.load_u32_le(head, 0).to_u64() - HEAD_BACK)
+}
+
+/// A worker with its queue, its desk, and a shared folder, all in this one thread.
+struct Bench {
+    guest: Guest
+    ring: Ring
+    desk: Desk = Desk {}
+}
+
+fn Bench.ask(mut b: Bench, f: Folder, op: u32, node: u64, args: [u32], text: [u8]) -> Vec<u8> needs { Os, std.Unsafe } fails { std.os.Errno } {
+    b.guest.offer(request(op, node, args, text))
+    b.ring.step(mut b.desk, f)
+    b.guest.answer()?
+}
+
+/// The number that an answer starts with, for a file or an open file, or 0 after an error.
+fn Bench.number(mut b: Bench, f: Folder, op: u32, node: u64, args: [u32], text: [u8], at: u64) -> u64 needs { Os, std.Unsafe } {
+    match try b.ask(f, op, node, args, text) { .Ok(answer) => std.bytes.load_u64_le(answer, at), .Err(_) => 0 }
+}
+
+fn Bench.error(mut b: Bench, f: Folder, op: u32, node: u64, args: [u32], text: [u8]) -> i32 needs { Os, std.Unsafe } {
+    match try b.ask(f, op, node, args, text) { .Ok(_) => 0, .Err(e) => e.code }
+}
+
+/// Runs a test with a new folder of which at most `most` files stay open.
+fn with_bench(most: u64, test_it: (str, mut Bench, Folder) -> () fails E) needs { std.sys.Env, std.sys.Fs, Os } fails { std.sys.IoError, std.os.Errno, E } {
+    std.test.with_temp_dir("vial-share") { dir =>
+        let here = Os.malloc(MEMORY)
+        defer Os.free(here)
+        let guest = Guest.new(here)
+        let .Some(ring) = Ring.new(1, 8, [QEMU, QEMU + ASKED, QEMU + DONE], 0, -1, -1, [guest.region()]) else { assert false; return }
+        let bench = Bench { guest, ring }
+        let folder = Folder.new(std.sync.Shared.new_mutex(open_folder(dir)?))
+        defer folder.release()
+        folder.files.with_mutex { mut t => t.most = most }
+        test_it(dir, mut bench, folder)?
+    }?
+}
+
+test "a name in a request cannot lead out of its folder" {
+    for name in ["", ".", "..", "a/b", "/etc", "../a"] {
+        assert (try name_at(request(FUSE_LOOKUP, ROOT, [], std.bytes.of_str("$name\0\0")), 0)).is_err()
+    }
+    for name in ["a", "...", "..a", "a b"] {
+        assert (try name_at(request(FUSE_LOOKUP, ROOT, [], std.bytes.of_str("$name\0\0")), 0)).is_ok()
+    }
+}
+
+test "only bytes in the machine's memory are found" {
+    let memory = [Region { machine: 0, qemu: QEMU, here: 0x5000, size: 0x1000 }, Region { machine: MACHINE, qemu: QEMU + 0x1000, here: 0x9000, size: 0x1000 }]
+    assert from_machine(memory, MACHINE + 0xff0, 16) == .Some(0x9ff0)
+    assert from_qemu(memory, QEMU + 0x1008, 8) == .Some(0x9008)
+    for (at, len) in [(MACHINE + 0xff0, 17u64), (0x1000, 1), (0xfff, 2), (MACHINE - 1, 2), (0xffff_ffff_ffff_ffff, 1), (0, 0xffff_ffff_ffff_ffff)] {
+        assert from_machine(memory, at, len) is .None
+    }
+}
+
+test "the bytes of a file can lie in any parts of a request" {
+    let parts = [Part { at: 100, len: 16 }, Part { at: 200, len: 10 }, Part { at: 300, len: 0 }, Part { at: 400, len: 50 }]
+    let some: Vec<Part> = []
+    cut(parts, 20, 30, mut some)
+    assert some.len() == 2 && some[0].at == 204 && some[0].len == 6 && some[1].at == 400 && some[1].len == 24
+    cut(parts, 80, 30, mut some)
+    assert some.is_empty() && length(parts) == 76
+}
+
+fn use_files() needs { std.sys.Env, std.sys.Fs, Os, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    with_bench(100) { dir, mut b, f =>
+        let made = b.ask(f, FUSE_CREATE, ROOT, [0x8042, 0o100640, 0, 0], b"one\0")?
+        let node = std.bytes.load_u64_le(made, 0)
+        let file = std.bytes.load_u64_le(made, 128).to_u32()
+        let _ = b.ask(f, FUSE_WRITE, node, [file, 0, 0, 0, 5, 0, 0, 0, 0, 0], b"hello")?
+        let _ = b.ask(f, FUSE_WRITE, node, [file, 0, 0, 0, 6, 0, 0, 0, O_APPEND, 0], b" world")?
+        assert b.ask(f, FUSE_READ, node, [file, 0, 3, 0, 100, 0, 0, 0, 0, 0], [])? == b"lo world"
+        assert (std.sys.Fs.read_text("$dir/one") ?? "") == "hello world"
+
+        let folder = b.number(f, FUSE_MKDIR, ROOT, [0o755, 0], b"two\0", 0)
+        let _ = b.ask(f, FUSE_RENAME2, ROOT, [folder.to_u32(), 0, 0, 0], b"one\0uno\0")?
+        assert (std.sys.Fs.read_text("$dir/two/uno") ?? "") == "hello world"
+        assert b.number(f, FUSE_LOOKUP, folder, [], b"uno\0", 0) == node
+        assert b.error(f, FUSE_LOOKUP, ROOT, [], b"one\0") == std.os.ENOENT
+
+        let list = b.number(f, FUSE_OPENDIR, folder, [0, 0], [], 0).to_u32()
+        let names = b.ask(f, FUSE_READDIR, folder, [list, 0, 0, 0, 4096, 0, 0, 0, 0, 0], [])?
+        assert names.len() == 96 && std.bytes.rfind(names, b"uno").is_some()
+        assert f.number(node, f.disk) == node && f.number(node, f.disk + 1) != node
+        assert b.error(f, FUSE_RELEASE, node, [file, 0, 0, 0, 0, 0], []) == 0
+        assert b.error(f, FUSE_READ, node, [file, 0, 0, 0, 100, 0, 0, 0, 0, 0], []) == std.os.EBADF
+    }?
+}
+
+test "a machine makes, fills, reads, moves, and lists files in a shared folder" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, std.Unsafe } { use_files()?; true } } else { true }
+}
+
+fn send_nonsense() needs { std.sys.Env, std.sys.Fs, Os, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    with_bench(100) { _, mut b, f =>
+        let _ = Os.give(b.guest.here + REQUEST, request(FUSE_GETATTR, ROOT, [], []), HEAD)
+        let answer = (MACHINE + ANSWER, ROOM, WANTED, 0u16)
+        for list in [
+            // Parts that do not lie in the machine's memory.
+            [(0u64, 40u32, NEXT, 1u16), answer],
+            [(MACHINE + MEMORY - 8, 40, NEXT, 1), answer],
+            [(QEMU + REQUEST, 40, NEXT, 1), answer],
+            [(MACHINE + REQUEST, 0xffff_ffff, NEXT, 1), answer],
+            // Lists that run in a circle, go on outside, or lead to themselves.
+            [(MACHINE + REQUEST, 40, NEXT, 0), answer],
+            [(MACHINE + REQUEST, 40, NEXT, 8), answer],
+            [(MACHINE, 32, ELSEWHERE, 0), answer],
+        ] {
+            b.guest.put(list)
+            b.ring.step(mut b.desk, f)
+            let slot = (b.guest.asked - 1).to_u64() % 8
+            assert std.bytes.load_u32_le(b.guest.peek(DONE + 8 + slot * 8, 4), 0) == 0
+        }
+        assert b.ask(f, FUSE_GETATTR, ROOT, [0, 0, 0, 0], [])?.len() == 104
+        assert b.error(f, FUSE_GETATTR, 7, [0, 0, 0, 0], []) == ESTALE
+        assert b.error(f, 99, ROOT, [0], []) == std.os.ENOSYS
+    }?
+}
+
+test "a request that makes no sense gets no answer, and the next one does" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, std.Unsafe } { send_nonsense()?; true } } else { true }
+}
+
+fn know_many_files() needs { std.sys.Env, std.sys.Fs, Os, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    with_bench(4) { dir, mut b, f =>
+        let nodes: Vec<u64> = []
+        for i in 0..20 {
+            std.sys.Fs.write("$dir/$i", std.bytes.of_str("$i"))?
+            nodes.push(b.number(f, FUSE_LOOKUP, ROOT, [], std.bytes.of_str("$i\0"), 0))
+        }
+        assert f.files.with_mutex { mut t => t.kept } <= 5
+        // The fourth file has another name now, and a new file has its old one.
+        std.sys.Fs.rename("$dir/3", "$dir/moved")?
+        std.sys.Fs.write("$dir/3", [])?
+        assert b.error(f, FUSE_GETATTR, nodes[3], [0, 0, 0, 0], []) == ESTALE
+        assert b.number(f, FUSE_LOOKUP, ROOT, [], b"moved\0", 0) == nodes[3]
+        assert b.number(f, FUSE_LOOKUP, ROOT, [], b"3\0", 0) != nodes[3]
+        for node in nodes { assert b.error(f, FUSE_GETATTR, node, [0, 0, 0, 0], []) == 0 }
+    }?
+}
+
+test "a folder may hold more files than stay open" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, std.Unsafe } { know_many_files()?; true } } else { true }
+}
+
+/// Sends a message as QEMU does, with the open files that belong to it, and answers with the value that comes back.
+fn tell(door: i32, kind: u32, words: [u64], files: [i32]) -> u64 needs { Os, Qemu } fails { std.os.Errno } {
+    let at = Os.malloc(4096)
+    defer Os.free(at)
+    let data = std.bytes.Bytes.new()
+    data.push_u64_le(at + 128)
+    data.push_u64_le(MESSAGE_HEAD + words.len() * 8)
+    data.push_u64_le(16 + files.len() * 4)
+    data.push_u32_le(SOL_SOCKET)
+    data.push_u32_le(SCM_RIGHTS)
+    for fd in files { data.push_u32_le(fd.to_u32()) }
+    data.resize(128, 0)
+    for word in [kind, 1 | WANTS_ANSWER, words.len().to_u32() * 8] { data.push_u32_le(word) }
+    for word in words { data.push_u64_le(word) }
+    let _ = Os.give(at, data, data.len())
+    let control = if files.is_empty() { 0 } else { 16 + files.len() * 4 }
+    let _ = Qemu.sendmsg(door, MsgHdr { iov: at, iovlen: 1, control: if control == 0 { 0 } else { at + 16 }, controllen: control }, 0)?
+    let answer: [u8; 20] = [0; 20]
+    let _ = Os.read(door, mut answer)?
+    std.bytes.load_u64_le(answer, 12)
+}
+
+/// Hands a queue over to the server, as QEMU does when the machine's driver starts it.
+fn start_queue(door: i32, memory: i32, bell: i32, call: i32) needs { Os, Qemu } fails { std.os.Errno } {
+    let _ = tell(door, SET_MEM_TABLE, [1, MACHINE, MEMORY, QEMU, 0], [memory])?
+    let _ = tell(door, SET_VRING_NUM, [1 | 8 << 32], [])?
+    let _ = tell(door, SET_VRING_BASE, [1], [])?
+    let _ = tell(door, SET_VRING_ADDR, [1, QEMU, QEMU + DONE, QEMU + ASKED, 0], [])?
+    let _ = tell(door, SET_VRING_KICK, [1], [bell])?
+    let _ = tell(door, SET_VRING_CALL, [1], [call])?
+    let _ = tell(door, SET_VRING_ENABLE, [1 | 1 << 32], [])?
+}
+
+/// Rings for a request and waits for the answer.
+fn Guest.await_answer(mut g: Guest, bell: i32, call: i32, ask: [u8]) -> Vec<u8> needs { Os } fails { std.os.Errno } {
+    g.offer(ask)
+    ring(bell)
+    await_ring(call)
+    g.answer()?
+}
+
+/// Plays QEMU and a machine that starts twice.
+fn play(door: i32, memory: i32) needs { Os, Qemu } fails { std.os.Errno } {
+    let bell = Qemu.eventfd(0, O_NONBLOCK)?
+    let call = Qemu.eventfd(0, O_NONBLOCK)?
+    defer close_all([bell, call])
+    assert tell(door, GET_FEATURES, [], [])? == FEATURES && tell(door, GET_QUEUE_NUM, [], [])? == QUEUES
+    let here = map_region(memory, MACHINE, QEMU, MEMORY, 0)?.here
+    for _ in 0..2 {
+        let guest = Guest.new(here)
+        start_queue(door, memory, bell, call)?
+        let greeting = guest.await_answer(bell, call, request(FUSE_INIT, 0, [7, 45, 0, 0xffff_ffff, 0xffff_ffff], []))?
+        assert greeting.len() == 64 && std.bytes.load_u32_le(greeting, 20) == MOST_BYTES.to_u32()
+        for _ in 0..20 { assert guest.await_answer(bell, call, request(FUSE_GETATTR, ROOT, [0, 0, 0, 0], []))?.len() == 104 }
+        // QEMU asks where the queue stopped, and that ends it.
+        assert tell(door, GET_VRING_BASE, [1], [])? == 1 | 21 << 32
+    }
+}
+
+fn start_twice() needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio, std.tasks.Tasks, Os, Qemu, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    std.test.with_temp_dir("vial-share") { dir =>
+        std.sys.Fs.write("$dir/memory", Vec.filled(MEMORY, 0u8))?
+        let memory = std.os.into_raw(std.sys.Fs.open("$dir/memory", .ReadWrite)?)
+        let (qemu_end, server_end) = std.sys.Unix.pair()?
+        let qemu = std.os.into_raw(move qemu_end)
+        let door = std.os.into_raw(move server_end)
+        let files = std.sync.Shared.new_mutex(open_folder(dir)?)
+        defer std.sync.Shared.release_mutex(move files)
+        scope {
+            let served = fork { (try answer_all(door, files)).is_ok() }
+            let played = try play(qemu, memory)
+            close_all([qemu])
+            assert std.tasks.Task.join_ok(move served) && played.is_ok()
+        }
+        close_all([memory, door])
+    }?
+}
+
+test "the server follows QEMU while a machine starts twice, and ends with it" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, Qemu, std.Unsafe, std.tasks.PoolTasks } { start_twice()?; true } } else { true }
+}

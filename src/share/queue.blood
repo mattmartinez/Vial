@@ -1,0 +1,126 @@
+/// The queues of requests in the machine's memory, in the form that the virtio standard calls a split virtqueue.
+namespace share
+
+const NEXT: u16 = 1
+const WANTED: u16 = 2
+const ELSEWHERE: u16 = 4
+const NO_INTERRUPT: u16 = 1
+const NO_NOTIFY: u16 = 1
+const MOST_PARTS: u64 = 2048
+
+/// How long a worker looks for the next request before it sleeps. Waking it up takes longer than most requests.
+const LOOK_NS: u64 = 50_000
+
+/// One queue, as a worker needs it. The machine puts requests into the ring `asked`, and the worker puts the answers into
+/// the ring `done`. Both name a place in `table`, where the list of a request's parts starts.
+struct Ring {
+    // The bit that tells this queue from the others.
+    mark: u32
+    size: u32
+    table: u64
+    asked: u64
+    done: u64
+    next: u32
+    // The machine rings one when it has put in a request, and the worker rings the other when it has answered.
+    bell: i32
+    call: i32
+    memory: Vec<Region>
+}
+
+@inline fn load16(at: u64) -> u16 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u16>(at).read() }
+@inline fn store16(at: u64, v: u16) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u16>(at).write(v) }
+@inline fn store32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+
+/// Whether the parts of the queue lie in the machine's memory, so that a worker may use them.
+fn Ring.new(mark: u32, size: u32, addresses: [u64; 3], next: u32, bell: i32, call: i32, memory: [Region]) -> Option<Ring> {
+    let n = size.to_u64()
+    if n == 0 || n > 32768 || n & (n - 1) != 0 { return .None }
+    let .Some(table) = from_qemu(memory, addresses[0], n * 16) else { return .None }
+    let .Some(asked) = from_qemu(memory, addresses[1], 6 + n * 2) else { return .None }
+    let .Some(done) = from_qemu(memory, addresses[2], 6 + n * 8) else { return .None }
+    .Some(Ring { mark, size, table, asked, done, next: next & 0xffff, bell, call, memory: memory.to_vec() })
+}
+
+/// How many requests the machine has put in so far, in 16 bits.
+fn Ring.newest(r: Ring) -> u32 needs { std.Unsafe } {
+    let n = load16(r.asked + 2).to_u32()
+    std.sync.fence(.Acquire)
+    n
+}
+
+/// Puts the parts of the request that starts at `first` on the desk. Answers with false if they make no sense.
+fn Desk.lay(mut d: Desk, r: Ring, first: u32) -> bool needs { Os } {
+    d.given.clear()
+    d.wanted.clear()
+    let table = r.table
+    let size = r.size
+    let at = first
+    let part: [u8; 16] = [0; 16]
+    for _ in 0..MOST_PARTS {
+        if at >= size { return false }
+        let _ = Os.take(mut part, table + at.to_u64() * 16, 16)
+        let len = std.bytes.load_u32_le(part, 8)
+        let flags = std.bytes.load_u16_le(part, 12)
+        let .Some(here) = from_machine(r.memory, std.bytes.load_u64_le(part, 0), len.to_u64()) else { return false }
+        if flags & ELSEWHERE != 0 {
+            if table != r.table { return false }
+            table = here
+            size = len / 16
+            at = 0
+            continue
+        }
+        let p = Part { at: here, len: len.to_u64() }
+        if flags & WANTED != 0 { d.wanted.push(p) } else { d.given.push(p) }
+        if flags & NEXT == 0 { return true }
+        at = std.bytes.load_u16_le(part, 14).to_u32()
+    }
+    false
+}
+
+fn Ring.step(mut r: Ring, mut d: Desk, f: Folder) needs { Os, std.Unsafe } {
+    let slot = (r.next & (r.size - 1)).to_u64()
+    let first = load16(r.asked + 4 + slot * 2).to_u32()
+    let n = if d.lay(r, first) { d.serve(f) } else { 0 }
+    store32(r.done + 4 + slot * 8, first)
+    store32(r.done + 8 + slot * 8, n.to_u32())
+    r.next = (r.next + 1) & 0xffff
+    std.sync.fence(.Release)
+    store16(r.done + 2, r.next.to_u16())
+    std.sync.fence(.SeqCst)
+    if load16(r.asked) & NO_INTERRUPT == 0 { ring(r.call) }
+}
+
+fn ring(bell: i32) needs { Os } {
+    if bell >= 0 { let _ = (try Os.write(bell, b"\x01\0\0\0\0\0\0\0")).is_ok() }
+}
+
+/// Sleeps until the machine rings. QEMU's bell does not hold up a read, so it takes two calls.
+fn await_ring(bell: i32) needs { Os } {
+    let asked = std.os.PollFd { fd: bell, events: POLLIN, revents: 0 }
+    let _ = (try Os.poll(mut asked, 1, -1)).is_ok()
+    let count: [u8; 8] = [0; 8]
+    let _ = (try Os.read(bell, mut count)).is_ok()
+}
+
+fn Ring.look(r: Ring) -> bool needs { std.Unsafe } {
+    let end = std.perf.now_ns() + LOOK_NS
+    while std.perf.now_ns() < end {
+        if r.newest() != r.next { return true }
+    }
+    false
+}
+
+/// Answers requests until the bit of this queue is set in `stop`. Answers with the place where the next worker goes on.
+fn Ring.run(mut r: Ring, mut d: Desk, f: Folder, stop: Shared<Atomic<u32>>) -> u32 needs { Os, std.Unsafe } {
+    // The machine rings only for a worker that sleeps.
+    store16(r.done, NO_NOTIFY)
+    while stop.with({ a => a.load(.Acquire) }) & r.mark == 0 {
+        if r.newest() != r.next { r.step(mut d, f); continue }
+        if r.look() { continue }
+        store16(r.done, 0)
+        std.sync.fence(.SeqCst)
+        if r.newest() == r.next { await_ring(r.bell) }
+        store16(r.done, NO_NOTIFY)
+    }
+    r.next
+}

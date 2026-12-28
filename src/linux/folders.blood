@@ -1,0 +1,116 @@
+/// The processes of a machine: the machine itself, and on Linux a file server for each of its shared folders. A file server
+/// is this program again, so that a slow disk behind a folder, or a server that fails, cannot hold up the daemon.
+namespace vial
+
+const F_SETFD: i32 = 2
+const MFD_CLOEXEC: u32 = 1
+const SERVER_END_NS: u64 = 2_000_000_000
+
+struct FileServer {
+    folder: str
+    process: std.sys.IoChild
+}
+
+struct Running {
+    machine: std.sys.IoChild
+    servers: Vec<FileServer> = []
+}
+
+/// Lets the programs that start from now on have a descriptor, which Vial otherwise keeps for itself.
+fn pass_on(raw: i32) needs { VsockConnectSys } { let _ = VsockConnectSys.fcntl(raw, F_SETFD, 0) }
+
+fn close_raw(files: [i32]) needs { std.sys.Fs } {
+    for raw in files { std.sys.close_quiet(std.os.from_raw(raw)) }
+}
+
+/// Starts the server for a folder. Answers with the end of its socket that is for QEMU.
+fn serve_folder(folder: str, mut servers: Vec<FileServer>) -> i32 needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
+    let (for_qemu, for_server) = std.sys.Unix.pair()?
+    defer std.sys.close_quiet(move for_server)
+    errdefer std.sys.close_quiet(move for_qemu)
+    let raw = for_server.borrow().raw_fd()
+    pass_on(raw)
+    let command = std.sys.argv_command([std.sys.Process.self_path() ?? "vial", "_share", "$raw", folder.clone()])
+    let process = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
+    })?
+    servers.push(FileServer { folder: folder.clone(), process })
+    std.os.into_raw(move for_qemu)
+}
+
+/// Makes the file that holds the memory of a machine with shared folders.
+fn memory_file() -> i32 needs { VsockConnectSys } fails { std.sys.IoError } {
+    try { VsockConnectSys.memfd_create(b"machine\0", MFD_CLOEXEC)? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "the machine's memory"),
+    }
+}
+
+/// What QEMU needs to know about shared folders: the file with the machine's memory, and the socket to each file server.
+fn folder_argv(memory: i32, size: u64, doors: [i32]) -> Vec<str> {
+    // The servers read and write right in the machine's memory. QEMU can share it without a file from here too, but then it
+    // does not use large pages, and each start takes a second longer.
+    let argv: Vec<str> = ["-object", "memory-backend-file,id=ram,size=${size}G,mem-path=/proc/self/fd/$memory,share=on,align=2M", "-machine", "memory-backend=ram"]
+    for i in 0..doors.len {
+        argv.push("-chardev")
+        argv.push("socket,id=folder$i,fd=${doors[i]}")
+        argv.push("-device")
+        argv.push("vhost-user-fs-pci,chardev=folder$i,tag=vial$i,queue-size=1024,num-request-queues=4")
+    }
+    argv
+}
+
+fn start_machine(dir: str, cfg: NativeConfig, fw: Option<str>, qemu_log: str) -> Running needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
+    let servers: Vec<FileServer> = []
+    errdefer end_servers(move servers)
+    let argv = machine_argv(dir, cfg, true, false, fw)
+    // A server ends when nobody holds the other end of its socket any more, so only QEMU may keep these files.
+    let files: Vec<i32> = []
+    defer close_raw(files)
+    if std.os.target() is .Linux && !cfg.mounts.is_empty() {
+        for folder in cfg.mounts { files.push(serve_folder(folder, mut servers)?) }
+        // The daemon never closes this one. So Linux takes the memory back only when the daemon ends, and no stop waits for it.
+        let memory = memory_file()?
+        argv.append_move(folder_argv(memory, cfg.memory, files))
+        pass_on(memory)
+        for raw in files { pass_on(raw) }
+    }
+    let command = std.sys.argv_command(argv)
+    let machine = std.sys.spawn_io(command, std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: qemu_log.clone(), append: false },
+        stderr: .MergeStdout, own_group: true, reset_sigpipe: true
+    })?
+    Running { machine, servers }
+}
+
+fn exit_text(end: std.sys.Exit) -> str {
+    match end {
+        .Code { code } => "exit $code",
+        .Signal { number } => "signal $number",
+        _ => "unknown status",
+    }
+}
+
+/// Logs why the machine has ended or cannot go on, and answers with the daemon's exit code for that. Answers with none as
+/// long as all is well.
+fn Running.ended(mut r: Running) -> Option<u8> needs { std.sys.Stdio } {
+    if (try r.machine.try_wait()).ok() is .Some(.Some(end)) {
+        if end is .Code { code: 0 } { return .Some(0) }
+        daemon_log("the machine exited unexpectedly (${exit_text(end)})")
+        return .Some(1)
+    }
+    // A server that ends well has only seen before this daemon that the machine is off.
+    for i in 0..r.servers.len() {
+        if (try r.servers[i].process.try_wait()).ok() is .Some(.Some(end)) && !(end is .Code { code: 0 }) {
+            daemon_log("the file server for ${r.servers[i].folder} failed (${exit_text(end)}), so the machine has to shut down")
+            return .Some(1)
+        }
+    }
+    .None
+}
+
+fn end_servers(move servers: Vec<FileServer>) needs { std.sys.Process } {
+    servers.drain_with { move s =>
+        let FileServer { process, .. } = move s
+        if (try process.wait_within(SERVER_END_NS)).ok() is .Some(.Some(_)) { let _ = (try process.wait()).is_ok() } else { process.abort() }
+    }
+}

@@ -1,0 +1,197 @@
+/// The files that the machine knows. It names them by number only, so this program never opens a path that comes from it.
+namespace share
+
+const ROOT: u64 = 1
+const MOST_KEPT: u64 = 100_000
+const STEPS_TO_PARK: u64 = 64
+
+/// One file, whatever names it has. The time of its birth tells it from a later file that got the same number.
+@derive(Copy, Eq, Hash)
+struct FileId {
+    dev: u64
+    ino: u64
+    born: i64
+    born_ns: u32
+}
+
+struct Node {
+    file: FileId
+    kind: u32
+    // Names the file without opening it. It is -1 while the file is parked, and then only its path is kept.
+    fd: i32
+    path: Vec<u8> = []
+    // How often the machine has looked the file up, less what it has forgotten.
+    known: u64
+    // The requests at work on the file, and its open files.
+    busy: u64 = 0
+}
+
+@derive(Copy)
+struct Opened {
+    fd: i32
+    node: u64
+    // 1 for the machine itself until it releases the file, and 1 for each request at work on it.
+    busy: u64
+    released: bool = false
+}
+
+struct Files {
+    nodes: Vec<Node>
+    free_nodes: Vec<u64> = []
+    index: Map<FileId, u64> = Map.new<FileId, u64>()
+    opened: Vec<Opened> = []
+    free_opened: Vec<u64> = []
+    // How many nodes have a descriptor, how many may, and where the search for an idle one goes on.
+    kept: u64 = 1
+    most: u64
+    hand: u64 = ROOT
+}
+
+fn file_id(st: std.os.StatxBuf) -> FileId { FileId { dev: st.dev(), ino: st.ino, born: st.btime_sec, born_ns: st.btime_nsec } }
+
+fn kind_of(st: std.os.StatxBuf) -> u32 { st.mode.to_u32() & S_IFMT }
+
+fn Files.new(root: i32, st: std.os.StatxBuf, most: u64) -> Files {
+    let top = Node { file: file_id(st), kind: S_IFDIR, fd: root, known: 1 }
+    let files = Files { nodes: [Node { file: file_id(st), kind: 0, fd: -1, known: 0 }, top], most: std.num.min(most, MOST_KEPT) }
+    files.index.insert(file_id(st), ROOT)
+    files
+}
+
+fn Files.knows(t: Files, id: u64) -> bool { id >= ROOT && id < t.nodes.len() && t.nodes[id].known > 0 }
+
+/// Counts one more lookup of a file that has a descriptor already, or answers 0.
+fn Files.again(mut t: Files, file: FileId) -> u64 {
+    let id = t.index.lookup(file) ?? 0
+    if id == 0 || t.nodes[id].fd < 0 { return 0 }
+    t.nodes[id].known += 1
+    id
+}
+
+/// Counts a lookup of a file, and takes its descriptor. Puts the ones that are no longer needed in `spare`.
+fn Files.keep(mut t: Files, fd: i32, st: std.os.StatxBuf, mut spare: Vec<i32>) -> u64 needs { Os } {
+    let file = file_id(st)
+    let id = t.again(file)
+    if id != 0 { spare.push(fd); return id }
+    id = t.index.lookup(file) ?? 0
+    if id != 0 {
+        t.nodes[id].fd = fd
+        t.nodes[id].known += 1
+    } else {
+        let node = Node { file, kind: kind_of(st), fd, known: 1 }
+        id = t.free_nodes.try_pop() ?? t.nodes.len()
+        if id == t.nodes.len() { t.nodes.push(move node) } else { t.nodes[id] = move node }
+        t.index.insert(file, id)
+    }
+    t.kept += 1
+    if t.kept > t.most { t.park(mut spare) }
+    id
+}
+
+/// Gives up the descriptors of two idle files and remembers their paths instead. So a folder may hold more files than one
+/// program can open.
+fn Files.park(mut t: Files, mut spare: Vec<i32>) needs { Os } {
+    let top = place_of(t.nodes[ROOT].fd)
+    let wanted = spare.len() + 2
+    for _ in 0..STEPS_TO_PARK {
+        t.hand = if t.hand + 1 < t.nodes.len() { t.hand + 1 } else { ROOT + 1 }
+        if t.nodes[t.hand].fd < 0 || t.nodes[t.hand].busy > 0 { continue }
+        let path = below(top, place_of(t.nodes[t.hand].fd))
+        if path.is_empty() { continue }
+        spare.push(t.nodes[t.hand].fd)
+        t.nodes[t.hand].fd = -1
+        t.nodes[t.hand].path = move path
+        t.kept -= 1
+        if spare.len() == wanted { return }
+    }
+}
+
+/// Where an open file is at the moment, or nothing if that is hard to say.
+fn place_of(fd: i32) -> Vec<u8> needs { Os } {
+    let path: Vec<u8> = Vec.filled(4096, 0)
+    let n = (try Os.readlinkat(std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)), mut path.view_of_mut())).ok() ?? 0
+    path.truncate(if n == 4096 { 0 } else { n.to_u64() })
+    path
+}
+
+/// The path of a file from the folder `top` on, with a closing zero byte. It is empty for a file outside, or one without a name.
+fn below(top: [u8], path: [u8]) -> Vec<u8> {
+    if path.len() <= top.len() + 1 || path[0..top.len()] != top || path[top.len()] != '/' { return [] }
+    if path.ends_with(b" (deleted)") { return [] }
+    let rest = path[top.len() + 1..].to_vec()
+    rest.push(0)
+    rest
+}
+
+/// Opens a parked file again. Another file may have its path by now, and then the machine has to look for it.
+fn Files.wake(mut t: Files, id: u64) needs { Os } fails { std.os.Errno } {
+    let fd = Os.openat(t.nodes[ROOT].fd, t.nodes[id].path.view_of(), O_PATH | std.os.o_nofollow() | O_CLOEXEC, 0)?
+    let same = match try describe(fd, b"\0") { .Ok(st) => file_id(st) == t.nodes[id].file, .Err(_) => false }
+    if !same {
+        let _ = Os.close(fd)
+        fail errno(ESTALE)
+    }
+    t.nodes[id].fd = fd
+    t.kept += 1
+}
+
+/// The descriptor of a file. It stays open until `let_go`.
+fn Files.hold(mut t: Files, id: u64) -> i32 needs { Os } fails { std.os.Errno } {
+    if !t.knows(id) { fail errno(ESTALE) }
+    if t.nodes[id].fd < 0 { t.wake(id)? }
+    t.nodes[id].busy += 1
+    t.nodes[id].fd
+}
+
+fn Files.let_go(mut t: Files, id: u64, mut spare: Vec<i32>) {
+    t.nodes[id].busy -= 1
+    t.drop_unused(id, mut spare)
+}
+
+fn Files.forget(mut t: Files, id: u64, count: u64, mut spare: Vec<i32>) {
+    if id == ROOT || !t.knows(id) { return }
+    t.nodes[id].known -= std.num.min(count, t.nodes[id].known)
+    t.drop_unused(id, mut spare)
+}
+
+fn Files.drop_unused(mut t: Files, id: u64, mut spare: Vec<i32>) {
+    if t.nodes[id].known > 0 || t.nodes[id].busy > 0 { return }
+    let _ = t.index.remove(t.nodes[id].file)
+    if t.nodes[id].fd >= 0 { spare.push(t.nodes[id].fd); t.kept -= 1 }
+    t.nodes[id].fd = -1
+    t.nodes[id].path = []
+    t.free_nodes.push(id)
+}
+
+/// Remembers an open file. Its node must be held, and stays so until the file is closed.
+fn Files.open(mut t: Files, fd: i32, node: u64) -> u64 {
+    let file = Opened { fd, node, busy: 1 }
+    let id = t.free_opened.try_pop() ?? t.opened.len()
+    if id == t.opened.len() { t.opened.push(file) } else { t.opened[id] = file }
+    id
+}
+
+fn Files.hold_open(mut t: Files, id: u64) -> i32 fails { std.os.Errno } {
+    if id >= t.opened.len() || t.opened[id].released { fail errno(std.os.EBADF) }
+    t.opened[id].busy += 1
+    t.opened[id].fd
+}
+
+fn Files.release(mut t: Files, id: u64, mut spare: Vec<i32>) {
+    if id >= t.opened.len() || t.opened[id].released { return }
+    t.opened[id].released = true
+    t.let_go_open(id, mut spare)
+}
+
+fn Files.let_go_open(mut t: Files, id: u64, mut spare: Vec<i32>) {
+    t.opened[id].busy -= 1
+    if t.opened[id].busy > 0 { return }
+    spare.push(t.opened[id].fd)
+    t.free_opened.push(id)
+    t.let_go(t.opened[id].node, mut spare)
+}
+
+fn Files.reset(mut t: Files, mut spare: Vec<i32>) {
+    for id in 0..t.opened.len() { t.release(id, mut spare) }
+    for id in ROOT + 1..t.nodes.len() { t.forget(id, t.nodes[id].known, mut spare) }
+}

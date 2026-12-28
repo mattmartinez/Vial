@@ -1,0 +1,90 @@
+/// The machine's memory. QEMU keeps it in a file and passes that on, so the machine and this program use the same bytes.
+namespace share
+
+const MOST_REGIONS: u64 = 8
+
+/// A piece of the machine's memory, and where the machine, QEMU, and this program see it.
+@derive(Copy)
+struct Region {
+    machine: u64
+    qemu: u64
+    here: u64
+    size: u64
+    // What came before `here` in the file. It is mapped too, because only whole pages can be.
+    before: u64 = 0
+}
+
+/// How far behind `start` some bytes begin, if all of them lie in the `size` bytes from there.
+fn within(start: u64, size: u64, at: u64, len: u64) -> Option<u64> {
+    if at < start || at - start > size || len > size - (at - start) { return .None }
+    .Some(at - start)
+}
+
+fn from_machine(regions: [Region], at: u64, len: u64) -> Option<u64> {
+    for r in regions {
+        if within(r.machine, r.size, at, len) is .Some(off) { return .Some(r.here + off) }
+    }
+    .None
+}
+
+fn from_qemu(regions: [Region], at: u64, len: u64) -> Option<u64> {
+    for r in regions {
+        if within(r.qemu, r.size, at, len) is .Some(off) { return .Some(r.here + off) }
+    }
+    .None
+}
+
+fn map_region(fd: i32, machine: u64, qemu: u64, size: u64, before: u64) -> Region needs { Os } fails { std.os.Errno } {
+    let at = Os.mmap(0, size + before, PROT_READ_WRITE, MAP_SHARED, fd, 0)?.to_u64()
+    // A crash of this program must not write the machine's memory to the disk.
+    let _ = Os.madvise(at, size + before, MADV_DONTDUMP)
+    Region { machine, qemu, here: at + before, size, before }
+}
+
+fn unmap(regions: [Region]) needs { Os } {
+    for r in regions { let _ = Os.munmap(r.here - r.before, r.size + r.before) }
+}
+
+fn gather(parts: [Part], mut to: std.bytes.Bytes, most: u64) needs { Os } {
+    let left = most
+    for p in parts {
+        let n = std.num.min(p.len, left)
+        if n == 0 { continue }
+        let from = to.len()
+        to.resize(from + n, 0)
+        let _ = Os.take(mut to.slice_mut(from, from + n), p.at, n)
+        left -= n
+    }
+}
+
+/// Copies bytes into the parts, as far as they have room. Answers with the number of bytes.
+fn scatter(parts: [Part], bytes: [u8]) -> u64 needs { Os } {
+    let done: u64 = 0
+    for p in parts {
+        let n = std.num.min(p.len, bytes.len() - done)
+        if n == 0 { continue }
+        let _ = Os.give(p.at, bytes[done..done + n], n)
+        done += n
+    }
+    done
+}
+
+/// Lists at `to` what the parts hold after their first `skip` bytes, up to `most` bytes of it.
+fn cut(parts: [Part], skip: u64, most: u64, mut to: Vec<Part>) {
+    to.clear()
+    let before = skip
+    let left = most
+    for p in parts {
+        let gone = std.num.min(p.len, before)
+        before -= gone
+        let n = std.num.min(p.len - gone, left)
+        if n > 0 { to.push(Part { at: p.at + gone, len: n }) }
+        left -= n
+    }
+}
+
+fn length(parts: [Part]) -> u64 {
+    let n: u64 = 0
+    for p in parts { n += p.len }
+    n
+}

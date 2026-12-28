@@ -282,7 +282,8 @@ owned() {
 	if [ "$tool" = engine ]; then pgrep -f "^[^ ]*(dockerd|containerd) .*$dir"
 	else grep -lszE "^(VIAL_NATIVE_)?HOME=$home\$" /proc/[0-9]*/environ | cut -d/ -f3; fi
 }
-held() { local pid; for pid in $(owned); do cat "/proc/$pid/status" 2> /dev/null || true; done | awk '/^Rss(Anon|Shmem):/ { n += $2 } END { if (n) printf "%.0f\n", n / 1024 }'; }
+# A machine shares its memory with the programs that serve its folders, so each page counts in parts.
+held() { local pid; for pid in $(owned); do cat "/proc/$pid/smaps_rollup" 2> /dev/null || true; done | awk '/^Pss_(Anon|Shmem):/ { n += $2 } END { if (n) printf "%.0f\n", n / 1024 }'; }
 burned() { local pid; for pid in $(owned); do sed 's/.*) //' "/proc/$pid/stat" 2> /dev/null || true; done | awk -v hz="$(getconf CLK_TCK)" '{ n += $12 + $13 + $14 + $15 } END { printf "%.2f\n", n / hz }'; }
 idle() { local a; a=$(burned); sleep 60; awk -v a="$a" -v b="$(burned)" 'BEGIN { printf "%.2f\n", (b - a) / 60 * 100 }'; }
 

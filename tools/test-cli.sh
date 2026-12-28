@@ -479,6 +479,22 @@ if [ "$real" = Darwin ]; then
 	if nrun start web --mount "$nstub/link" 2>/dev/null; then exit 1; fi
 	grep -xF 'vial: starts it without launchd: the background process did not take the machine in time' "$log" >/dev/null
 	mv "$nstub/launchctl" "$nstub/bin/launchctl"
+else
+	mv "$nstub/bin/systemctl" "$nstub/systemctl"
+	cat > "$nstub/bin/systemctl" <<'UNIT'
+#!/bin/sh
+echo "$*" >> "$nstub/service"
+if [ "$(/usr/bin/grep -c is-active "$nstub/service")" -lt 3 ]; then echo deactivating; else echo inactive; fi
+UNIT
+	chmod +x "$nstub/bin/systemctl"
+	: > "$nstub/service"
+	if nrun start web 2>"$nstub/err"; then exit 1; fi
+	if ! grep 'Cannot access /dev/' "$nstub/err" >/dev/null; then
+		test "$(sed 's/ vial-run-.*//' "$nstub/service" | tr '\n' ' ')" = '--user is-active --user is-active --user is-active --user reset-failed '
+		grep -xF 'vial: waits for the end of the last background process' "$nstub/vms/web/daemon.log" >/dev/null
+		grep '^vial: starts it without systemd: ' "$nstub/vms/web/daemon.log" >/dev/null
+	fi
+	mv "$nstub/systemctl" "$nstub/bin/systemctl"
 fi
 nrun autostart web >/dev/null
 : > "$nstub/service"

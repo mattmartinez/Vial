@@ -1,0 +1,507 @@
+/// Does what the file system driver in the machine asks for. Its requests, their numbers, and their layouts are those of
+/// linux/fuse.h.
+namespace share
+
+const FUSE_LOOKUP: u32 = 1
+const FUSE_FORGET: u32 = 2
+const FUSE_GETATTR: u32 = 3
+const FUSE_SETATTR: u32 = 4
+const FUSE_READLINK: u32 = 5
+const FUSE_SYMLINK: u32 = 6
+const FUSE_MKNOD: u32 = 8
+const FUSE_MKDIR: u32 = 9
+const FUSE_UNLINK: u32 = 10
+const FUSE_RMDIR: u32 = 11
+const FUSE_RENAME: u32 = 12
+const FUSE_LINK: u32 = 13
+const FUSE_OPEN: u32 = 14
+const FUSE_READ: u32 = 15
+const FUSE_WRITE: u32 = 16
+const FUSE_STATFS: u32 = 17
+const FUSE_RELEASE: u32 = 18
+const FUSE_FSYNC: u32 = 20
+const FUSE_SETXATTR: u32 = 21
+const FUSE_GETXATTR: u32 = 22
+const FUSE_LISTXATTR: u32 = 23
+const FUSE_REMOVEXATTR: u32 = 24
+const FUSE_INIT: u32 = 26
+const FUSE_OPENDIR: u32 = 27
+const FUSE_READDIR: u32 = 28
+const FUSE_RELEASEDIR: u32 = 29
+const FUSE_FSYNCDIR: u32 = 30
+const FUSE_CREATE: u32 = 35
+const FUSE_DESTROY: u32 = 38
+const FUSE_FALLOCATE: u32 = 43
+const FUSE_RENAME2: u32 = 45
+
+const FATTR_MODE: u32 = 1
+const FATTR_UID: u32 = 2
+const FATTR_GID: u32 = 4
+const FATTR_SIZE: u32 = 8
+const FATTR_ATIME: u32 = 0x10
+const FATTR_MTIME: u32 = 0x20
+const FATTR_FH: u32 = 0x40
+const FATTR_ATIME_NOW: u32 = 0x80
+const FATTR_MTIME_NOW: u32 = 0x100
+
+// Parallel reads, O_TRUNC as a part of opening, big writes, parallel direct access, parallel lookups, long requests, and a
+// second word of flags.
+const INIT_FLAGS: u32 = 1 | 1 << 3 | 1 << 5 | 1 << 15 | 1 << 18 | 1 << 22 | 1 << 30
+// Shared memory maps, which SQLite's write-ahead log needs.
+const INIT_FLAGS2: u32 = 1 << 4
+// Direct reads and writes, so nothing that the machine remembers of a file's content can be old. Closing a file needs no
+// request, and several programs can write to one file at a time.
+const OPEN_FLAGS: u32 = 1 | 1 << 5 | 1 << 6
+const WRITE_FROM_CACHE: u32 = 1
+
+/// How long the machine may use a name or the size of a file without asking again. A program that looks at many files in one
+/// folder then asks for each folder on the way only once in a while, and a change still arrives at once.
+const VALID_NS: u32 = 1_000_000
+
+const HEAD: u64 = 40
+const HEAD_BACK: u64 = 16
+const READ_ARGS: u64 = 40
+const MOST_BYTES: u64 = 1_048_576
+// The longest request is an extended attribute of 64 KiB.
+const MOST_ASKED: u64 = 70_000
+// Zero bytes behind each request, so that a field or a text that the machine left out is empty.
+const PADDING: u64 = 128
+// Programs with small buffers take this as the size of one.
+const BLOCK: u32 = 131_072
+
+@inline fn arg32(ask: [u8], at: u64) -> u32 { std.bytes.load_u32_le(ask, HEAD + at) }
+@inline fn arg64(ask: [u8], at: u64) -> u64 { std.bytes.load_u64_le(ask, HEAD + at) }
+
+/// A text in a request, with the zero byte that ends it.
+fn text_at(ask: [u8], at: u64) -> [u8] from { ask } {
+    let end = std.bytes.find_byte(ask, HEAD + at, ask.len() - 1, 0)
+    ask[HEAD + at..end + 1]
+}
+
+/// A name in a request. It must not lead out of its folder.
+fn name_at(ask: [u8], at: u64) -> [u8] from { ask } fails { std.os.Errno } {
+    let name = text_at(ask, at)
+    let bare = name[0..name.len() - 1]
+    if bare.is_empty() || bare == b"." || bare == b".." || std.bytes.find_byte_opt(bare, '/').is_some() { fail errno(std.os.EINVAL) }
+    name
+}
+
+/// The folder that the machine sees. All workers share its tables. `disk` is the file system that it lies on.
+linear struct Folder {
+    files: Shared<Mutex<Files>>
+    disk: u64
+}
+
+fn Folder.new(move files: Shared<Mutex<Files>>) -> Folder {
+    let disk = files.with_mutex { t => t.nodes[ROOT].file.dev }
+    Folder { files: move files, disk }
+}
+
+fn Folder.release(move f: Folder) {
+    let Folder { files, .. } = move f
+    std.sync.Shared.release_mutex(move files)
+}
+
+fn Folder.hold(f: Folder, node: u64) -> i32 needs { Os } fails { std.os.Errno } { f.files.with_mutex { mut t => t.hold(node)? } }
+
+fn Folder.hold_open(f: Folder, file: u64) -> i32 fails { std.os.Errno } { f.files.with_mutex { mut t => t.hold_open(file)? } }
+
+/// Changes the tables, and then closes what they no longer need, so that no other worker has to wait for that.
+fn Folder.change(f: Folder, step: (mut Files, mut Vec<i32>) -> ()) needs { Os } {
+    let spare: Vec<i32> = []
+    f.files.with_mutex { mut t => step(mut t, mut spare) }
+    close_all(spare)
+}
+
+fn Folder.let_go(f: Folder, node: u64) needs { Os } { f.change({ mut t, mut spare => t.let_go(node, mut spare) }) }
+
+fn Folder.let_go_open(f: Folder, file: u64) needs { Os } { f.change({ mut t, mut spare => t.let_go_open(file, mut spare) }) }
+
+/// The number of a file as the machine sees it. Another file system inside the folder may use the same numbers again, and a
+/// program would take two files with one number for the same file, so the files there get a number of their own.
+fn Folder.number(f: Folder, ino: u64, disk: u64) -> u64 { ino ^ ((disk ^ f.disk) << 32) }
+
+fn Folder.put_attr(f: Folder, mut out: std.bytes.Bytes, st: std.os.StatxBuf) {
+    out.push_u64_le(f.number(st.ino, st.dev()))
+    out.push_u64_le(st.size)
+    out.push_u64_le(st.blocks)
+    out.push_u64_le(st.atime_sec.to_u64())
+    out.push_u64_le(st.mtime_sec.to_u64())
+    out.push_u64_le(st.ctime_sec.to_u64())
+    out.push_u32_le(st.atime_nsec)
+    out.push_u32_le(st.mtime_nsec)
+    out.push_u32_le(st.ctime_nsec)
+    out.push_u32_le(st.mode.to_u32())
+    out.push_u32_le(st.nlink)
+    out.push_u32_le(st.uid)
+    out.push_u32_le(st.gid)
+    out.push_u32_le(std.os.linux_makedev(st.rdev_major, st.rdev_minor).to_u32())
+    out.push_u32_le(BLOCK)
+    out.push_u32_le(0)
+}
+
+fn Folder.put_entry(f: Folder, mut out: std.bytes.Bytes, node: u64, st: std.os.StatxBuf) {
+    out.push_u64_le(node)
+    // The generation, and for how many seconds the name and the attributes are valid.
+    for _ in 0..3 { out.push_u64_le(0) }
+    out.push_u32_le(VALID_NS)
+    out.push_u32_le(VALID_NS)
+    f.put_attr(mut out, st)
+}
+
+fn put_open(mut out: std.bytes.Bytes, file: u64, flags: u32) {
+    out.push_u64_le(file)
+    out.push_u32_le(flags)
+    out.push_u32_le(0)
+}
+
+fn Folder.find(f: Folder, dir: i32, name: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let st = describe(dir, name)?
+    let node = f.files.with_mutex { mut t => t.again(file_id(st)) }
+    if node == 0 {
+        let fd = Os.openat(dir, name, O_PATH | std.os.o_nofollow() | O_CLOEXEC, 0)?
+        f.meet(fd, mut out)?
+        return
+    }
+    f.put_entry(mut out, node, st)
+}
+
+/// Counts the file behind a new descriptor as looked up, and takes the descriptor.
+fn Folder.meet(f: Folder, fd: i32, mut out: std.bytes.Bytes) -> u64 needs { Os } fails { std.os.Errno } {
+    errdefer close_all([fd])
+    let st = describe(fd, b"\0")?
+    let node: u64 = 0
+    f.change({ mut t, mut spare => node = t.keep(fd, st, mut spare) })
+    f.put_entry(mut out, node, st)
+    node
+}
+
+fn Folder.make(f: Folder, op: u32, dir: i32, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let at: u64 = if op == FUSE_MKNOD { 16 } else if op == FUSE_SYMLINK { 0 } else { 8 }
+    let name = name_at(ask, at)?
+    let _ = match op {
+        FUSE_MKNOD => Os.mknodat(dir, name, arg32(ask, 0), arg32(ask, 4).to_u64())?,
+        FUSE_MKDIR => Os.mkdirat(dir, name, arg32(ask, 0))?,
+        FUSE_SYMLINK => Os.symlinkat(text_at(ask, name.len()), dir, name)?,
+        _ => f.link(arg64(ask, 0), dir, name)?,
+    }
+    f.find(dir, name, mut out)?
+}
+
+fn Folder.link(f: Folder, node: u64, dir: i32, name: [u8]) -> i32 needs { Os } fails { std.os.Errno } {
+    let fd = f.hold(node)?
+    defer f.let_go(node)
+    Os.linkat(std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)), dir, name, AT_SYMLINK_FOLLOW)?
+}
+
+fn Folder.rename(f: Folder, dir: i32, ask: [u8], names: u64, flags: u32) needs { Os } fails { std.os.Errno } {
+    let old = name_at(ask, names)?
+    let new = name_at(ask, names + old.len())?
+    let node = arg64(ask, 0)
+    let to = f.hold(node)?
+    defer f.let_go(node)
+    let _ = Os.renameat2(dir, old, to, new, flags)?
+}
+
+fn Folder.open(f: Folder, node: u64, fd: i32, flags: i32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let kind = f.files.with_mutex { mut t => t.nodes[node].kind }
+    // A pipe would hold the worker up.
+    if kind != S_IFREG { fail errno(std.os.EINVAL) }
+    // The machine says with each write whether it goes to the end of the file.
+    let file = open_path(fd, flags & (O_ACCMODE | O_TRUNC | O_SYNC))?
+    errdefer close_all([file])
+    put_open(mut out, f.opened(file, node)?, OPEN_FLAGS)
+}
+
+fn Folder.open_dir(f: Folder, node: u64, fd: i32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let file = open_path(fd, std.os.o_directory())?
+    errdefer close_all([file])
+    put_open(mut out, f.opened(file, node)?, 0)
+}
+
+/// Gives an open file its number. The file's node stays held as long as the file is open.
+fn Folder.opened(f: Folder, file: i32, node: u64) -> u64 needs { Os } fails { std.os.Errno } {
+    f.files.with_mutex { mut t =>
+        let _ = t.hold(node)?
+        t.open(file, node)
+    }
+}
+
+fn Folder.create(f: Folder, dir: i32, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let name = name_at(ask, 16)?
+    let flags = arg32(ask, 0).to_i32() & (O_ACCMODE | O_EXCL | O_TRUNC | O_SYNC)
+    let file = Os.openat(dir, name, flags | O_CREAT | O_NONBLOCK | O_NOCTTY | std.os.o_nofollow() | O_CLOEXEC, arg32(ask, 4))?
+    errdefer close_all([file])
+    if kind_of(describe(file, b"\0")?) != S_IFREG { fail errno(std.os.EINVAL) }
+    let node = f.meet(open_path(file, O_PATH)?, mut out)?
+    put_open(mut out, f.opened(file, node)?, OPEN_FLAGS)
+}
+
+fn Folder.attributes(f: Folder, fd: i32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let st = describe(fd, b"\0")?
+    out.push_u64_le(0)
+    out.push_u32_le(VALID_NS)
+    out.push_u32_le(0)
+    f.put_attr(mut out, st)
+}
+
+/// Changes the owner, the mode, the size, and the times of a file, as far as the request asks for them. The owner comes
+/// first: only it is likely to fail, because the files belong to the user who runs Vial, and then nothing has changed.
+fn Folder.change_attributes(f: Folder, fd: i32, ask: [u8]) needs { Os } fails { std.os.Errno } {
+    let what = arg32(ask, 0)
+    if what & (FATTR_UID | FATTR_GID) != 0 {
+        let uid = if what & FATTR_UID != 0 { arg32(ask, 76) } else { 0xffff_ffff }
+        let gid = if what & FATTR_GID != 0 { arg32(ask, 80) } else { 0xffff_ffff }
+        let _ = Os.fchownat(fd, b"\0", uid, gid, std.os.AT_EMPTY_PATH | std.os.AT_SYMLINK_NOFOLLOW)?
+    }
+    if what & FATTR_MODE != 0 { let _ = Os.fchmodat(std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)), arg32(ask, 68) & 0o7777, 0)? }
+    if what & FATTR_SIZE != 0 { f.resize(fd, ask)? }
+    if what & (FATTR_ATIME | FATTR_MTIME) != 0 {
+        let (read, read_ns) = time_at(ask, 32, 56, what & (FATTR_ATIME | FATTR_ATIME_NOW))
+        let (written, written_ns) = time_at(ask, 40, 60, what & (FATTR_MTIME | FATTR_MTIME_NOW))
+        let _ = Os.utimensat(std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)), [read, read_ns, written, written_ns], 0)?
+    }
+}
+
+/// The time that a request gives for a file, or the present if `how` says that, or none if it is empty.
+fn time_at(ask: [u8], seconds: u64, rest: u64, how: u32) -> (i64, i64) {
+    if how == 0 { return (0, std.os.UTIME_OMIT) }
+    if how & (FATTR_ATIME_NOW | FATTR_MTIME_NOW) != 0 { return (0, std.os.UTIME_NOW) }
+    (arg64(ask, seconds).to_i64(), arg32(ask, rest).to_i64())
+}
+
+fn Folder.resize(f: Folder, fd: i32, ask: [u8]) needs { Os } fails { std.os.Errno } {
+    let size = arg64(ask, 16).to_i64()
+    if arg32(ask, 0) & FATTR_FH != 0 {
+        let file = arg64(ask, 8)
+        let open = f.hold_open(file)?
+        defer f.let_go_open(file)
+        let _ = Os.ftruncate(open, size)?
+        return
+    }
+    if kind_of(describe(fd, b"\0")?) != S_IFREG { fail errno(std.os.EINVAL) }
+    let open = open_path(fd, O_WRONLY)?
+    defer close_all([open])
+    let _ = Os.ftruncate(open, size)?
+}
+
+/// Lists the names in a folder from a position on. The computer's records are a little shorter than the machine's, so the last
+/// ones may not fit, and then the machine asks for them again.
+fn Folder.names(f: Folder, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let file = arg64(ask, 0)
+    let most = std.num.min(arg32(ask, 16).to_u64(), 65536)
+    let fd = f.hold_open(file)?
+    defer f.let_go_open(file)
+    let _ = Os.lseek(fd, arg64(ask, 8).to_i64(), std.os.SEEK_SET)?
+    let list: Vec<u8> = Vec.filled(most, 0)
+    let got = Os.getdents64(fd, mut list.view_of_mut())?.to_u64()
+    let disk = describe(fd, b"\0")?.dev()
+    let at: u64 = 0
+    while at < got {
+        let len = std.bytes.find_byte(list, at + 19, got, 0) - (at + 19)
+        if out.len() - HEAD_BACK + (24 + len + 7) / 8 * 8 > most { return }
+        out.push_u64_le(f.number(std.bytes.load_u64_le(list, at), disk))
+        out.push_u64_le(std.bytes.load_u64_le(list, at + 8))
+        out.push_u32_le(len.to_u32())
+        out.push_u32_le(list[at + 18].to_u32())
+        out.push_bytes(list[at + 19..at + 19 + len])
+        out.resize((out.len() + 7) / 8 * 8, 0)
+        at += std.bytes.load_u16_le(list, at + 16).to_u64()
+    }
+}
+
+fn space(fd: i32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let st: [u64; 16] = [0; 16]
+    let _ = Os.fstatfs(fd, mut st)?
+    for i in 2u64..7 { out.push_u64_le(st[i]) }
+    for i in [1u64, 8, 9] { out.push_u32_le(st[i].to_u32()) }
+    for _ in 0..7 { out.push_u32_le(0) }
+}
+
+/// The attributes that a user may set, and access lists. The others belong to the computer's administrator.
+fn may_see(name: [u8]) -> bool { name.starts_with(b"user.") || name.starts_with(b"system.posix_acl_") }
+
+fn extended(op: u32, fd: i32, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let path = path_of(fd)
+    let file = std.bytes.of_str(path)
+    let size = arg32(ask, 0).to_u64()
+    let room: Vec<u8> = Vec.filled(if op == FUSE_SETXATTR { 0 } else { 65536 }, 0)
+    let got: i64 = 0
+    if op == FUSE_LISTXATTR {
+        got = Os.listxattr(file, mut room.view_of_mut())?
+        room = seen_names(room[0..got.to_u64()])
+        return answer_sized(room, size, mut out)?
+    }
+    let name = text_at(ask, if op == FUSE_REMOVEXATTR { 0 } else { 8 })
+    if !may_see(name) { fail errno(std.os.ENOTSUP) }
+    if op == FUSE_REMOVEXATTR { let _ = Os.removexattr(file, name)?; return }
+    if op == FUSE_GETXATTR {
+        got = Os.getxattr(file, name, mut room.view_of_mut())?
+        return answer_sized(room[0..got.to_u64()], size, mut out)?
+    }
+    let from = HEAD + 8 + name.len()
+    if from + size > ask.len() { fail errno(std.os.EINVAL) }
+    let _ = Os.setxattr(file, name, ask[from..from + size], arg32(ask, 4).to_i32())?
+}
+
+fn seen_names(all: [u8]) -> Vec<u8> {
+    let seen: Vec<u8> = []
+    let at: u64 = 0
+    while at < all.len() {
+        let end = std.bytes.find_byte(all, at, all.len(), 0)
+        if may_see(all[at..end]) {
+            for b in all[at..end] { seen.push(b) }
+            seen.push(0)
+        }
+        at = end + 1
+    }
+    seen
+}
+
+/// Answers with bytes, or only with their number if the machine has no room for them yet.
+fn answer_sized(bytes: [u8], room: u64, mut out: std.bytes.Bytes) fails { std.os.Errno } {
+    if room == 0 {
+        out.push_u32_le(bytes.len().to_u32())
+        out.push_u32_le(0)
+    } else if bytes.len() > room { fail errno(std.os.ERANGE) }
+    else { out.push_bytes(bytes) }
+}
+
+/// Agrees on what both sides can do. A machine that starts from new knows no files yet.
+fn Folder.greet(f: Folder, ask: [u8], mut out: std.bytes.Bytes) needs { Os } {
+    f.change({ mut t, mut spare => t.reset(mut spare) })
+    out.push_u32_le(7)
+    out.push_u32_le(std.num.min(arg32(ask, 4), 45))
+    out.push_u32_le(arg32(ask, 8))
+    out.push_u32_le(arg32(ask, 12) & INIT_FLAGS)
+    // How many requests may wait in the background, and from how many on the machine slows down.
+    out.push_u16_le(128)
+    out.push_u16_le(96)
+    out.push_u32_le(MOST_BYTES.to_u32())
+    // Times are exact to 1 ns.
+    out.push_u32_le(1)
+    out.push_u16_le((MOST_BYTES / 4096).to_u16())
+    out.push_u16_le(0)
+    out.push_u32_le(arg32(ask, 16) & INIT_FLAGS2)
+    out.resize(HEAD_BACK + 64, 0)
+}
+
+/// Writes an open file to the disk, or makes room in it.
+fn Folder.secure(f: Folder, op: u32, ask: [u8]) needs { Os } fails { std.os.Errno } {
+    let file = arg64(ask, 0)
+    let fd = f.hold_open(file)?
+    defer f.let_go_open(file)
+    let _ = if op == FUSE_FALLOCATE { Os.fallocate(fd, arg32(ask, 24).to_i32(), arg64(ask, 8).to_i64(), arg64(ask, 16).to_i64())? }
+    else if arg32(ask, 8) & 1 != 0 { Os.fdatasync(fd)? }
+    else { Os.fsync(fd)? }
+}
+
+fn read_link(fd: i32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    out.resize(HEAD_BACK + 4096, 0)
+    let n = Os.readlinkat(fd, b"\0", mut out.slice_mut(HEAD_BACK, HEAD_BACK + 4096))?
+    out.truncate(HEAD_BACK + n.to_u64())
+}
+
+/// Answers any request but a read or a write.
+fn Folder.answer(f: Folder, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let op = std.bytes.load_u32_le(ask, 4)
+    let node = std.bytes.load_u64_le(ask, 16)
+    match op {
+        FUSE_INIT => f.greet(ask, mut out),
+        FUSE_DESTROY => f.change({ mut t, mut spare => t.reset(mut spare) }),
+        FUSE_FORGET => f.change({ mut t, mut spare => t.forget(node, arg64(ask, 0), mut spare) }),
+        FUSE_RELEASE | FUSE_RELEASEDIR => f.change({ mut t, mut spare => t.release(arg64(ask, 0), mut spare) }),
+        FUSE_FSYNC | FUSE_FSYNCDIR | FUSE_FALLOCATE => f.secure(op, ask)?,
+        FUSE_READDIR => f.names(ask, mut out)?,
+        _ => f.answer_at(op, node, ask, mut out)?,
+    }
+}
+
+fn Folder.answer_at(f: Folder, op: u32, node: u64, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let fd = f.hold(node)?
+    defer f.let_go(node)
+    match op {
+        FUSE_LOOKUP => f.find(fd, name_at(ask, 0)?, mut out)?,
+        FUSE_GETATTR => f.attributes(fd, mut out)?,
+        FUSE_SETATTR => { f.change_attributes(fd, ask)?; f.attributes(fd, mut out)? },
+        FUSE_READLINK => read_link(fd, mut out)?,
+        FUSE_SYMLINK | FUSE_MKNOD | FUSE_MKDIR | FUSE_LINK => f.make(op, fd, ask, mut out)?,
+        FUSE_UNLINK => { let _ = Os.unlinkat(fd, name_at(ask, 0)?, 0)? },
+        FUSE_RMDIR => { let _ = Os.unlinkat(fd, name_at(ask, 0)?, std.os.AT_REMOVEDIR)? },
+        FUSE_RENAME => f.rename(fd, ask, 8, 0)?,
+        FUSE_RENAME2 => f.rename(fd, ask, 16, arg32(ask, 8))?,
+        FUSE_OPEN => f.open(node, fd, arg32(ask, 0).to_i32(), mut out)?,
+        FUSE_OPENDIR => f.open_dir(node, fd, mut out)?,
+        FUSE_CREATE => f.create(fd, ask, mut out)?,
+        FUSE_STATFS => space(fd, mut out)?,
+        FUSE_SETXATTR | FUSE_GETXATTR | FUSE_LISTXATTR | FUSE_REMOVEXATTR => extended(op, fd, ask, mut out)?,
+        _ => fail errno(std.os.ENOSYS),
+    }
+}
+
+/// What one worker uses again for each request: the parts that the machine gives, the ones that it wants filled, and copies.
+struct Desk {
+    given: Vec<Part> = []
+    wanted: Vec<Part> = []
+    some: Vec<Part> = []
+    ask: std.bytes.Bytes = std.bytes.Bytes.new()
+    out: std.bytes.Bytes = std.bytes.Bytes.new()
+}
+
+/// Copies the start of the request, so that the machine cannot change it any more.
+fn Desk.fetch(mut d: Desk, most: u64) needs { Os } {
+    d.ask.clear()
+    gather(d.given, mut d.ask, most)
+    d.ask.resize(d.ask.len() + PADDING, 0)
+}
+
+/// Does the request whose parts are on the desk. Answers with the number of bytes that the machine gets.
+fn Desk.serve(mut d: Desk, f: Folder) -> u64 needs { Os } {
+    d.fetch(HEAD + READ_ARGS)
+    d.out.clear()
+    d.out.resize(HEAD_BACK, 0)
+    let op = std.bytes.load_u32_le(d.ask, 4)
+    let unique = std.bytes.load_u64_le(d.ask, 8)
+    let done = if op == FUSE_READ || op == FUSE_WRITE { try d.transfer(f, op == FUSE_WRITE) } else { try d.talk(f) }
+    let placed: u64 = 0
+    match done {
+        .Ok(n) => placed = n,
+        .Err(e) => { d.out.truncate(HEAD_BACK); d.out.put_u32_le(4, (0 - e.code).to_u32()) },
+    }
+    d.out.put_u32_le(0, std.num.min(d.out.len() + placed, length(d.wanted)).to_u32())
+    d.out.put_u64_le(8, unique)
+    scatter(d.wanted, d.out) + placed
+}
+
+fn Desk.talk(mut d: Desk, f: Folder) -> u64 needs { Os } fails { std.os.Errno } {
+    let size = length(d.given)
+    if size > MOST_ASKED { fail errno(std.os.EINVAL) }
+    if size > HEAD + READ_ARGS { d.fetch(MOST_ASKED) }
+    f.answer(d.ask, mut d.out)?
+    0
+}
+
+/// Reads or writes. The bytes go straight between the file and the machine's memory. Answers with the number of bytes that are
+/// there already.
+fn Desk.transfer(mut d: Desk, f: Folder, write: bool) -> u64 needs { Os } fails { std.os.Errno } {
+    let file = arg64(d.ask, 0)
+    let offset = arg64(d.ask, 8).to_i64()
+    let size = arg32(d.ask, 16).to_u64()
+    // The system would take -1 for "at the current position".
+    if offset < 0 { fail errno(std.os.EINVAL) }
+    let fd = f.hold_open(file)?
+    defer f.let_go_open(file)
+    if !write {
+        cut(d.wanted, HEAD_BACK, size, mut d.some)
+        return Os.preadv(fd, d.some, d.count(), offset)?.to_u64()
+    }
+    cut(d.given, HEAD + READ_ARGS, size, mut d.some)
+    let append = arg32(d.ask, 32) & O_APPEND != 0 && arg32(d.ask, 20) & WRITE_FROM_CACHE == 0
+    let n = Os.pwritev2(fd, d.some, d.count(), offset, if append { RWF_APPEND } else { 0 })?
+    d.out.push_u32_le(n.to_u32())
+    d.out.push_u32_le(0)
+    0
+}
+
+/// The system takes at most 1,024 parts at a time.
+fn Desk.count(d: Desk) -> i32 { std.num.min(d.some.len(), 1024).to_i32() }
