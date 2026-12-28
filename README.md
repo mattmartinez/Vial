@@ -155,7 +155,7 @@ Every second, `vial-agent` writes processor, memory, disk, and per-container usa
 
 `vial-agent` communicates over an authenticated `AF_VSOCK` channel. It handles metrics, history, Docker socket forwarding, port forwarding, and guest shells. On macOS, Vial sends `vial-agent.tar` and the guest links it at start. The agent stores container names and usage numbers, never commands, environment variables, or logs. It preallocates at most 64 MiB on disk so a full filesystem does not stop recording. `vial delete` removes the recording with the machine.
 
-When the guest's kernel crashes, the machine starts again by itself. The kernel's last messages are in `~/.local/share/vial/vms/<profile>/serial.log`, and after the next `vial start` in `serial.log.old`.
+When the guest's kernel crashes, the machine starts again by itself. On an Intel Mac it sometimes hangs instead, and `vial restart <profile>` brings it back in about a minute. The kernel's last messages are in `~/.local/share/vial/vms/<profile>/serial.log`, and after the next `vial start` in `serial.log.old`.
 
 ## Use plain docker commands
 

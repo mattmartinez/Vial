@@ -21,8 +21,10 @@ const GRUB_LIST: str = "/boot/grub/grub.cfg"
 const GRUB_DRAFT: str = "/boot/grub/vial.cfg"
 // For about a second, the kernel checks whether another computer has the same IPv6 address, and Docker waits for that. On Linux each machine has a network of its
 // own. On a Mac the address comes from the hardware address, which Vial makes different for each machine.
+//
+// A guest whose kernel has crashed resets itself. GRUB asks for that too, but only in a start without the RAM disk.
 const SYSCTL_FILE: str = "/etc/sysctl.d/vial.conf"
-const SYSCTL_BODY: str = "net.ipv6.conf.en*.accept_dad = 0\n"
+const SYSCTL_BODY: str = "net.ipv6.conf.en*.accept_dad = 0\nkernel.panic = -1\n"
 // cloud-init ties the machine's settings for the network to its hardware address. On a Mac that address comes from the path of the machine's folder, so it is
 // another one if the folder has moved. The RAM disk brought a file like this one for such a case.
 const NETWORK_FILE: str = "/etc/systemd/network/zz-vial.network"
