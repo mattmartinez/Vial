@@ -88,7 +88,7 @@ fn already_mounted(target: str) -> bool needs { std.sys.Process } {
     run_quiet(["mountpoint", "-q", target.clone()])
 }
 
-/// Apple's framework shares folders over virtiofs, and QEMU over 9p.
+/// Whether the machine runs on Apple's framework, and not on QEMU.
 fn on_apple() -> bool needs { std.sys.Fs } { read("/sys/class/dmi/id/sys_vendor").trim() == "Apple Inc." }
 
 fn mount_share(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -97,10 +97,7 @@ fn mount_share(tag: str, target: str) -> bool needs { std.sys.Fs, std.sys.Proces
         log("cannot create mount point $target")
         return false
     }
-    // SQLite's write-ahead log needs shared memory maps, and cache=mmap allows them. directio keeps other reads and
-    // writes out of that cache, so the computer and the machine see each other's changes at once.
-    let (kind, options) = if on_apple() { ("virtiofs", "rw") } else { ("9p", "trans=virtio,version=9p2000.L,msize=1048576,cache=mmap,directio") }
-    let ok = run_quiet(["mount", "-t", kind.clone(), "-o", options.clone(), tag.clone(), target.clone()])
+    let ok = run_quiet(["mount", "-t", "virtiofs", tag.clone(), target.clone()])
     if !ok { log("cannot mount $tag at $target") }
     ok
 }

@@ -23,19 +23,15 @@ The goal is to beat Colima and Docker Desktop in every row, and to get as close 
 
 - [ ] Run `tools/bench.sh` before each release. Treat a row that gets more than 10% slower as a bug.
 
-The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product.
+The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders are from December 28, with the file server that came after version 0.3.0.
 
 The rows where Vial is furthest behind Colima come first.
 
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
 | Published port answers after `docker run -d` | 0.02 to 1.0 s | 0.02 s | 0.01 s | Let the agent report a new port at once, instead of looking once a second |
-| Shared folder, `git status` with 10,000 files | 0.72 s | 0.10 s | 0.01 s | Replace 9p with virtiofs |
-| Shared folder, write of a large file | 94 MB/s | 315 MB/s | 1,713 MB/s | Replace 9p with virtiofs |
-| Shared folder, read of a large file | 95 MB/s | 173 MB/s | 3,594 MB/s | Replace 9p with virtiofs |
 | Data from a container to the computer | 197 MB/s | 324 MB/s | 5,922 MB/s | Replace QEMU's user network |
 | Processor use of an idle machine | 2.8% of a core | 1.8% of a core |  | Lengthen the timers of the agent and the background process |
-| Shared folder, `npm ci` | 6.1 s | 4.5 s | 1.2 s | Replace 9p with virtiofs |
 | First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
 | `docker run -d` with a published port | 0.20 s | 0.18 s | 0.17 s | Try `crun` in place of `runc` |
 | `docker exec` | 57 ms | 52 ms | 54 ms | Time each step |
@@ -49,16 +45,20 @@ The rows where Vial is furthest behind Colima come first.
 | Stop of a machine | 1.8 s | 2.0 s |  | Remove the snap service from the guest |
 | Memory of an idle machine after all tests | 2.8 GiB | 3.4 GiB |  | Turn on QEMU's free page reporting |
 | Output of `docker save` | 92 MB/s | 77 MB/s | 103 MB/s | Keep it there, because Docker itself sets most of the limit |
-| Start of a stopped machine | 9.7 s | 12 s |  | Skip the initial RAM disk, which took 4 s of one boot |
+| Start of a stopped machine | 9.7 s | 12 s |  | Save the machine with its running programs on stop, and continue it on start. For every other start, skip the initial RAM disk, which took 4 s of one boot |
 | Container disk, large file with one `fsync` | 1,257 MB/s | 913 MB/s | 1,705 MB/s | Give the disk its own thread and `io_uring` |
+| Shared folder, `git status` with 10,000 files | 0.07 s | 0.10 s | 0.01 s | Time each step |
 | Start of a running machine | 33 ms | 55 ms |  | Keep it there |
 | Kubernetes ready on a new machine | 9.1 s | 16 s |  | Download k3s while the machine starts |
 | Round trip on an open connection | 0.13 ms | 0.25 ms | 0.03 ms | Time each step |
+| Shared folder, `npm ci` | 1.9 s | 4.5 s | 1.2 s | Keep it there |
 | Start of a new machine | 12 s | 30 s |  | Remove unused devices and services from the boot |
 | Output of `docker exec` | 1,360 MB/s | 353 MB/s | 1,623 MB/s | Copy in pieces of more than 64 KiB, and raise the send buffer of the Docker socket on macOS from 8 KiB |
 | Data from the computer to a container | 817 MB/s | 196 MB/s | 6,147 MB/s | Replace QEMU's user network |
+| Shared folder, write of a large file | 1,655 MB/s | 315 MB/s | 1,713 MB/s | Keep it there |
 | Data out of a published port | 2,075 MB/s | 380 MB/s | 4,225 MB/s | Copy in pieces of more than 64 KiB |
 | Data into a published port | 1,279 MB/s | 189 MB/s | 5,537 MB/s | Copy in pieces of more than 64 KiB |
+| Shared folder, read of a large file | 2,505 MB/s | 173 MB/s | 3,594 MB/s | Keep it there |
 | Panel, from a click to the first picture | 5 ms |  |  | Keep it there |
 
 - [ ] Fill in the same table for an Intel Mac and an Apple silicon Mac.
@@ -72,6 +72,7 @@ Vial makes these calls itself:
 - [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel, and in `vial` and `vial-machine` on macOS. Blood's library cannot pass an open file to another program yet.
 - [ ] Replace the calls for `AF_VSOCK`, for terminals in the guest, and for the limit on open files. Blood's library covers none of them yet.
 - [ ] Replace `statvfs` and `fallocate` in the recorder. Blood's library covers neither yet.
+- [ ] Replace the calls of the file server for shared folders on Linux. Blood's library covers only some of them yet, and it cannot share memory with another program.
 
 The macOS panel calls AppKit, Foundation, CoreFoundation, CoreGraphics, IOSurface, QuartzCore, and the Objective-C runtime, and it copies its picture with `memcpy`. These calls stay, because macOS shows windows only through its own frameworks. `vial-machine` calls Virtualization, Foundation, and Grand Central Dispatch for the same reason, because macOS runs machines only that way.
 

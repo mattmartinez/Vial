@@ -527,7 +527,8 @@ fn step_ctrl_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64)
 /// The time that a guest gets to shut down. systemd kills the daemon after 75 seconds, and launchd after 60 at most.
 fn graceful_stop_ns() -> u64 { if std.os.target() is .MacOs { 50_000_000_000 } else { 60_000_000_000 } }
 
-fn stop_machine(dir: str, move child: std.sys.IoChild) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+fn stop_machine(dir: str, move running: Running) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
+    let Running { machine: child, servers } = move running
     let off = (try child.try_wait()).ok() is .Some(.Some(_))
     let end = std.sys.Clock.now() + graceful_stop_ns()
     // Nothing in the guest hears the button until its system is up, so press it until the machine is off.
@@ -541,6 +542,7 @@ fn stop_machine(dir: str, move child: std.sys.IoChild) needs { std.sys.Unix, std
         off = (try child.wait_within(3_000_000_000)).ok() is .Some(.Some(_))
     }
     if off { let _ = (try child.wait()).is_ok() } else { child.abort() }
+    end_servers(move servers)
 }
 
 priv enum DaemonEvent {
@@ -603,15 +605,6 @@ fn sweep_daemon_pending(mut st: DaemonState, mut poller: std.sys.Poller, now: u6
     sweep_host_side(mut st.host, mut poller, now)
 }
 
-fn machine_exit_err(st: std.sys.Exit) -> str {
-    match st {
-        .Code { code: 0 } => "",
-        .Code { code } => "exit $code",
-        .Signal { number } => "signal $number",
-        _ => "unknown status",
-    }
-}
-
 fn daemon_loop(
     m: Machine,
     watch: std.sys.SignalWatcher,
@@ -619,8 +612,8 @@ fn daemon_loop(
     ctrl_ln: std.os.Fd,
     docker_ln: std.os.Fd,
     ports_ch: std.sync.Channel<vm.AgentStatus>,
-    mut child: std.sys.IoChild,
-    mut exit_err: str,
+    mut running: Running,
+    mut code: u8,
 ) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
     let st = DaemonState {}
     sync_daemon_budgets(mut st)
@@ -638,8 +631,8 @@ fn daemon_loop(
         // Not at each event, because a busy connection has a hundred thousand of them a second.
         if now >= next_look {
             next_look = now + DAEMON_TICK_NS
-            if (try child.try_wait()).ok() is .Some(.Some(exit_st)) {
-                exit_err = machine_exit_err(exit_st)
+            if running.ended() is .Some(end) {
+                code = end
                 return .None
             }
         }
@@ -688,20 +681,18 @@ fn spawn_qemu_with_cid(
     fw: Option<str>,
     qemu_log: str,
     move cid_lock: std.os.Fd,
-) -> (std.sys.IoChild, std.os.Fd) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+) -> (Running, std.os.Fd) needs { std.sys.Env, std.sys.Unix, std.sys.Fs, std.sys.Process, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
     let cur_lock = cid_lock
     errdefer std.sys.close_quiet(move cur_lock)
     for attempt in 0..8 {
-        let qcmd = std.sys.argv_command(machine_argv(dir, cfg, true, false, fw))
-        let child = std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
-            stdin: .Null, stdout: .File { path: qemu_log.clone(), append: false },
-            stderr: .MergeStdout, own_group: true, reset_sigpipe: true
-        })?
-        let early = (try child.wait_within(250_000_000)).ok() ?? .None
+        let running = start_machine(dir, cfg, fw, qemu_log)?
+        let early = (try running.machine.wait_within(250_000_000)).ok() ?? .None
         if early is .None || attempt == 7 || !cid_in_use_log(qemu_log) {
-            return (child, cur_lock)
+            return (running, cur_lock)
         }
-        let _ = (try child.wait()).is_ok()
+        let Running { machine, servers } = move running
+        let _ = (try machine.wait()).is_ok()
+        end_servers(move servers)
         let .Some((next_lock, next_cid)) = acquire_host_cid(cfg.cid + 1) else {
             fail std.sys.io_of(std.os.EADDRINUSE, "vsock")
         }
@@ -783,9 +774,9 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         let console = std.path.join(dir, "serial.log")
         let _ = (try std.sys.Fs.rename(console, "$console.old")).is_ok()
         let qemu_log = machine_log(dir)
-        let (child, cid_lock) = spawn_qemu_with_cid(dir, mut cfg, fw, qemu_log, move init_cid_lock)?
+        let (running, cid_lock) = spawn_qemu_with_cid(dir, mut cfg, fw, qemu_log, move init_cid_lock)?
         defer std.sys.close_quiet(move cid_lock)
-        write_proc_meta(dir, "qemu.meta", child.pid())
+        write_proc_meta(dir, "qemu.meta", running.machine.pid())
 
         let stop_ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
         defer std.sync.Channel.release(move stop_ch)
@@ -793,10 +784,10 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
         defer std.sync.Channel.release(move ports_ch)
         let m = Machine { dir: dir.clone(), cid: cfg.cid, token: cfg.token.clone() }
 
-        let exit_err = ""
+        let code: u8 = 0
         let stop_client: Option<std.os.Fd> = scope {
             let poller_task = fork { guest_poller_worker(m, stop_ch, ports_ch) }
-            let res: Option<std.os.Fd> = match try daemon_loop(m, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut child, mut exit_err) {
+            let res: Option<std.os.Fd> = match try daemon_loop(m, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut running, mut code) {
                 .Ok(r) => r,
                 .Err(_) => .None,
             }
@@ -804,7 +795,7 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
             std.tasks.Task.join_ok(move poller_task)
             res
         }
-        stop_machine(dir, move child)
+        stop_machine(dir, move running)
         match stop_client {
             .Some(client) => {
                 let _ = (try std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())).is_ok()
@@ -812,11 +803,7 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
             },
             .None => (),
         }
-        if !exit_err.is_empty() {
-            daemon_log("the machine exited unexpectedly ($exit_err)")
-            return 1
-        }
-        0
+        code
     } catch {
         std.sys.IoError { kind, path } => { daemon_log("${std.sys.IoKind.message(kind)} at $path"); 1 },
     }

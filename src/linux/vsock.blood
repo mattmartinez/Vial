@@ -12,6 +12,7 @@ shareable extern service VsockConnectSys {
     fn getpeername(fd: i32, @ptr mut address: [u32], @ptr mut len: [u32]) -> i32 = "getpeername"
     fn fcntl(fd: i32, cmd: i32, ...flags: i32) -> i32 = "fcntl"
     fn dup2(from: i32, to: i32) -> i32 = "dup2"
+    fn memfd_create(@ptr name: [u8], flags: u32) -> i32 fails { std.os.Errno } = "memfd_create"
     fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit"
     fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit"
     fn set_class(class: u32, offset: i32) -> i32 = "pthread_set_qos_class_self_np"

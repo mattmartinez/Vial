@@ -199,9 +199,22 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
     Reply { code: 0 }
 }
 
+/// Waits until the last background process of a machine has ended. After a stop it still gives the machine's memory back,
+/// and systemd starts no other one for the same unit before that.
+fn await_unit_end(unit: str, dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } {
+    for round in 0..1000 {
+        if is_daemon_locked(dir) { return }
+        let state = run(["systemctl", "--user", "is-active", unit.clone()], false).out
+        if state != "active" && state != "deactivating" { return }
+        if round == 0 { note(dir, "waits for the end of the last background process") }
+        std.sys.Clock.sleep(std.time.millis(20))
+    }
+}
+
 fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } {
     let root = native_root()
     let dlog = std.path.join(dir, "daemon.log")
+    if read_native_config(dir) is .Some(cfg) && validate_host_mounts(.Some(cfg.mounts)) is .Some(msg) { return (Reply { code: 1, err: msg }, dlog) }
     let at_login = native_starts_at_login(name)
     if at_login {
         let renewed = renew_login_job(name)
@@ -214,12 +227,12 @@ fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env
     }
     let self_bin = std.sys.Process.self_path() ?? "vial"
     if std.os.target() is .Linux {
+        let unit = if at_login { native_unit_name(name, root) } else { transient_unit_name(name, root) }
+        await_unit_end(unit, dir)
         if at_login {
-            let unit = native_unit_name(name, root)
             let r = run(["systemctl", "--user", "start", unit.clone()], false)
             return (r, "journalctl --user -u $unit")
         }
-        let unit = transient_unit_name(name, root)
         let _ = run(["systemctl", "--user", "reset-failed", unit.clone()], false)
         let transient = run([
             "systemd-run", "--user", "--quiet",
@@ -232,6 +245,7 @@ fn launch_native_daemon(name: str, dir: str) -> (Reply, str) needs { std.sys.Env
             "--", self_bin.clone(), "_daemon", name.clone()
         ], false)
         if transient.code == 0 { return (Reply { code: 0 }, "journalctl --user -u $unit") }
+        note(dir, "starts it without systemd: ${transient.err}")
     }
     let dcmd = std.sys.argv_command([self_bin, "_daemon", name.clone()])
     let child = match try std.sys.spawn_io(dcmd, std.sys.SpawnOptions {
@@ -369,10 +383,10 @@ fn stop_service(name: str, root: str) -> bool needs { std.sys.Process, std.sys.E
 }
 
 fn wait_vm_stopped(dir: str, max_seconds: u64) -> bool needs { std.sys.Fs, std.sys.Clock } {
-    let ticks = max_seconds * 4
+    let ticks = max_seconds * 20
     for _ in 0..ticks {
         if !is_native_running(dir) { return true }
-        std.sys.Clock.sleep(std.time.millis(250))
+        std.sys.Clock.sleep(std.time.millis(50))
     }
     !is_native_running(dir)
 }

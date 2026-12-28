@@ -567,12 +567,6 @@ priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool
         argv.push("-device")
         argv.push("vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}")
     }
-    for i in 0..cfg.mounts.len() {
-        argv.push("-fsdev")
-        argv.push("local,id=vialfs$i,path=${cfg.mounts[i]},security_model=none")
-        argv.push("-device")
-        argv.push("virtio-9p-pci,fsdev=vialfs$i,mount_tag=vial$i")
-    }
     for extra in [
         "-qmp", "unix:$dir/qmp.sock,server=on,wait=off",
         "-display", "none",

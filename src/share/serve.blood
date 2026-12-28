@@ -1,0 +1,36 @@
+/// Serves a folder of this computer to a machine, as the file server behind QEMU's virtiofs device. Vial's daemon starts
+/// one of these programs for each shared folder, with a socket to QEMU.
+namespace share
+
+fn log(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("vial-share: $text") }
+
+/// Lets this program open as many files as the system allows. Answers with their number.
+fn raise_file_limit() -> u64 needs { Os } {
+    let limit: [u64; 2] = [1024, 1024]
+    let _ = Os.getrlimit(RLIMIT_NOFILE, mut limit)
+    if Os.setrlimit(RLIMIT_NOFILE, [limit[1], limit[1]]) == 0 { limit[1] } else { limit[0] }
+}
+
+fn open_folder(path: str) -> Files needs { Os } fails { std.os.Errno } {
+    let most = raise_file_limit() / 2
+    let root = Os.openat(std.os.AT_FDCWD, std.bytes.of_str("$path\0"), O_PATH | std.os.o_directory() | O_CLOEXEC, 0)?
+    Files.new(root, describe(root, b"\0")?, most)
+}
+
+/// Serves the folder at `path` to QEMU at the other end of the socket `door`. Answers with the exit code of the program.
+pub fn serve(door: i32, path: str) -> u8 needs { Os, std.Unsafe, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+    std.sys.Process.ignore_sigpipe()
+    // The machine applies its own mask to the mode of a new file.
+    let _ = Os.umask(0)
+    let files = match try open_folder(path) {
+        .Ok(files) => std.sync.Shared.new_mutex(files),
+        .Err(e) => { log("cannot open $path: ${e.message()}"); return 1 },
+    }
+    log("sharing $path")
+    let result = try answer_all(door, files)
+    std.sync.Shared.release_mutex(move files)
+    match result {
+        .Ok(_) => { log("the machine is off, so $path is no longer shared"); 0 },
+        .Err(e) => { log("lost the machine that uses $path: ${e.message()}"); 1 },
+    }
+}
