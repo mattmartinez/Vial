@@ -81,7 +81,7 @@ fn retire_cloud_init() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
 }
 
 /// All that `tune` sets up. If a later version of Vial brings other settings, it runs again. Until then it leaves alone what someone changes in these files.
-fn start_settings() -> str { "$GRUB_BODY$SYSCTL_BODY$NETWORK_BODY" }
+fn start_settings() -> str { "$GRUB_BODY$SYSCTL_BODY$NETWORK_BODY$LOOKUPS_BODY" }
 
 /// Makes the next starts of this machine faster.
 fn tune() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
@@ -91,6 +91,7 @@ fn tune() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
         && keep(NETWORK_FILE, NETWORK_BODY)
         // The service for the network does not run as root.
         && repair_step(["chmod", "644", NETWORK_FILE])
+        && (!on_apple() || set_up_lookups())
         && replace_grub_list()
         && retire_cloud_init()
         && keep(TUNED, start_settings())

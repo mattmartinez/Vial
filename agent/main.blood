@@ -59,7 +59,7 @@ fn install() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
 }
 
 pub fn main() -> u8 {
-    provide { std.sys.Host, DiskSys, VsockListenSys, PtySys, std.tasks.PoolTasks } {
+    provide { std.sys.Host, DiskSys, FrameSys, VsockListenSys, PtySys, std.tasks.PoolTasks } {
         let args = std.os.args()
         let op = if args.is_empty() { "" } else { args[0].clone() }
         if op == "_pty-exec" && args.len() >= 3 { return pty_exec_helper(args[1..args.len()]) }
@@ -67,11 +67,12 @@ pub fn main() -> u8 {
         if op == "install" { return install() }
         if op == "repair" { return repair() }
         if op == "tune" { return tune() }
+        if op == "lookups" { return lookups() }
         if op == "record" { return record() }
         if op == "serve" { return serve() }
         if op == "latest" { return latest() }
         if op == "history" && args.len() == 3 { return history(args[1..3]) }
-        std.sys.Stdio.eprintln("usage: vial-agent install | mount | repair | tune | record | serve | latest | history MINUTES json|OFFSET")
+        std.sys.Stdio.eprintln("usage: vial-agent install | mount | repair | tune | lookups | record | serve | latest | history MINUTES json|OFFSET")
         2
     }
 }
