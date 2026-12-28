@@ -45,7 +45,7 @@ The rows where Vial is furthest behind Colima come first.
 | Stop of a machine | 1.8 s | 2.0 s |  | Remove the snap service from the guest |
 | Memory of an idle machine after all tests | 2.8 GiB | 3.4 GiB |  | Turn on QEMU's free page reporting |
 | Output of `docker save` | 92 MB/s | 77 MB/s | 103 MB/s | Keep it there, because Docker itself sets most of the limit |
-| Start of a stopped machine | 9.7 s | 12 s |  | Skip the initial RAM disk, which took 4 s of one boot |
+| Start of a stopped machine | 9.7 s | 12 s |  | Save the machine with its running programs on stop, and continue it on start. For every other start, skip the initial RAM disk, which took 4 s of one boot |
 | Container disk, large file with one `fsync` | 1,257 MB/s | 913 MB/s | 1,705 MB/s | Give the disk its own thread and `io_uring` |
 | Shared folder, `git status` with 10,000 files | 0.07 s | 0.10 s | 0.01 s | Time each step |
 | Start of a running machine | 33 ms | 55 ms |  | Keep it there |
