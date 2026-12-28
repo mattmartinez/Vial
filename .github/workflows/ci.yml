@@ -18,10 +18,10 @@ jobs:
         include:
           - os: ubuntu-24.04
             blood: linux-x86_64
-            sha256: f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b
+            sha256: 0c5e90877eda2a174500dbe02f37b35b0c5e771a7e60919b3eb42cb517fd7e84
           - os: macos-15
             blood: macos-arm64
-            sha256: c25990eff1787df0a1be04a66173f5f46c32d0c9c90766ec3b28a70d6f17d5c4
+            sha256: d480f13c805a11a829297fd5dcc9cb0cef71fbcbbacae87725dd3edaabdbe566
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
@@ -30,19 +30,19 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - name: Install Blood 0.0.22
+      - name: Install Blood 0.0.25
         env:
-          ARCHIVE: blood-0.0.22-${{ matrix.blood }}.tar.gz
+          ARCHIVE: blood-0.0.25-${{ matrix.blood }}.tar.gz
           SHA256: ${{ matrix.sha256 }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP"
           curl --fail --silent --show-error --location --retry 3 \
-            "https://github.com/anomalyco/blood/releases/download/v0.0.22/$ARCHIVE" -o "$ARCHIVE"
+            "https://github.com/anomalyco/blood/releases/download/v0.0.25/$ARCHIVE" -o "$ARCHIVE"
           echo "$SHA256  $ARCHIVE" | shasum -a 256 --check
-          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.22"
-          tar -xzf "$ARCHIVE" -C "$HOME/.blood/toolchains/v0.0.22"
-          ln -s ../toolchains/v0.0.22/blood "$HOME/.blood/bin/blood"
+          mkdir -p "$HOME/.blood/bin" "$HOME/.blood/toolchains/v0.0.25"
+          tar -xzf "$ARCHIVE" -C "$HOME/.blood/toolchains/v0.0.25"
+          ln -s ../toolchains/v0.0.25/blood "$HOME/.blood/bin/blood"
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
 
       - name: Check, test, lint, and audit

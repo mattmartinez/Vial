@@ -3,7 +3,7 @@
 [![CI](https://github.com/mattmartinez/Vial/actions/workflows/ci.yml/badge.svg)](https://github.com/mattmartinez/Vial/actions/workflows/ci.yml)
 [![Blood Security](https://github.com/mattmartinez/Vial/actions/workflows/blood-security.yml/badge.svg)](https://github.com/mattmartinez/Vial/actions/workflows/blood-security.yml)
 [![Latest release](https://img.shields.io/github/v/release/mattmartinez/Vial?style=flat-square&label=release&color=2da44e)](https://github.com/mattmartinez/Vial/releases/latest)
-[![Blood 0.0.22](https://img.shields.io/badge/Blood-0.0.22-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.22)
+[![Blood 0.0.25](https://img.shields.io/badge/Blood-0.0.25-fa2341?style=flat-square)](https://github.com/anomalyco/blood/releases/tag/v0.0.25)
 [![MIT license](https://img.shields.io/badge/license-MIT-007ec6?style=flat-square)](LICENSE)
 
 Run Docker in local Linux virtual machines on macOS and Linux. Vial manages profiles, reports guest usage, and routes Docker commands to the selected machine. Every part of Vial uses [Blood](https://github.com/anomalyco/blood), including the command line interface, runtime, guest agent, and panel. On Linux, Vial runs virtual machines directly on QEMU, `/dev/kvm`, and `AF_VSOCK`. On macOS, it runs them directly on Apple's Virtualization framework. Neither system needs Lima or OpenSSH.
@@ -32,7 +32,7 @@ Neither system needs a running host Docker daemon.
 
 ## Build from source
 
-Install [Blood 0.0.22](https://github.com/anomalyco/blood/releases/tag/v0.0.22), a C toolchain, and the tools listed under Requirements. Blood 0.0.22 publishes official macOS builds for Apple silicon only. On Omarchy or Arch Linux, run `sudo pacman -S --needed base-devel qemu-base curl docker`. On macOS, install Xcode Command Line Tools and run `brew install docker`.
+Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25), a C toolchain, and the tools listed under Requirements. Blood 0.0.25 publishes official macOS builds for Apple silicon only. On Omarchy or Arch Linux, run `sudo pacman -S --needed base-devel qemu-base curl docker`. On macOS, install Xcode Command Line Tools and run `brew install docker`.
 
 	git clone https://github.com/mattmartinez/Vial.git
 	cd Vial

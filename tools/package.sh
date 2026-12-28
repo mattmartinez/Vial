@@ -13,6 +13,12 @@ system=linux
 if [ "$(uname -s)" = Darwin ]; then system=macos; fi
 name=vial-v$version-$system-$(uname -m)
 
+if [ "$system-$(uname -m)" = linux-x86_64 ]; then
+	# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
+	# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
+	# has the fix: https://github.com/anomalyco/blood/issues/7041
+	export BLOOD_CPU=haswell
+fi
 tools/build.sh
 mkdir -p dist
 stage=$(mktemp -d)
@@ -29,6 +35,11 @@ if [ "$system" = macos ]; then
 	exit
 fi
 
+glibc=$(readelf --version-info vial vial-agent vial-panel | grep -oP 'GLIBC_\K[0-9.]+' | sort -V | tail -1)
+if [ "$(printf '%s\n' "$glibc" 2.36 | sort -V | tail -1)" != 2.36 ]; then
+	echo "This build needs glibc $glibc, but README.md promises 2.36." >&2
+	exit 1
+fi
 cp vial-agent vial-panel packaging/dev.mattmartinez.Vial.desktop "$stage/$name/"
 tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \
 	-C "$stage" -czf "dist/$name.tar.gz" "$name"
