@@ -4,11 +4,18 @@ namespace agent
 // guest resets itself, and GRUB loads the RAM disk after all.
 //
 // A machine's console is a file. Ubuntu's image writes to it through a serial port, one byte at a time, which takes the kernel and systemd most of a second in
-// each start. hvc0 takes whole lines. The file never answers when systemd asks for the console's type and size, and systemd waits a third of a second each time.
-// systemd also takes in only 5 new mounts per second by default.
+// each start. hvc0 takes whole lines, but it misses the kernel's first half second. So the try after a failed start gets the serial port too, which Macs do not
+// have. GRUB's `initrdfail` is 1 in that try and empty in all others.
+//
+// The file never answers when systemd asks for the console's type and size, and systemd waits a third of a second each time. systemd also takes in only 5 new
+// mounts per second by default.
 const GRUB_FILE: str = "/etc/default/grub.d/95-vial.cfg"
 const GRUB_BODY: str = r#"GRUB_FORCE_PARTUUID=$(findmnt -n -o PARTUUID /)
-GRUB_CMDLINE_LINUX_DEFAULT="$(echo "$GRUB_CMDLINE_LINUX_DEFAULT" | sed 's/\(^\| \)console=[^ ]*//g') console=tty1 console=hvc0 systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80 SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=50"
+GRUB_CMDLINE_LINUX_DEFAULT="$(echo "$GRUB_CMDLINE_LINUX_DEFAULT" | sed 's/\(^\| \)console=[^ ]*//g') console=tty1"
+if grep -qs PNP0501 /sys/bus/pnp/devices/*/id; then
+  GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=ttyS0 8250.nr_uarts=0\$initrdfail"
+fi
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0 systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80 SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=50"
 "#
 const GRUB_LIST: str = "/boot/grub/grub.cfg"
 const GRUB_DRAFT: str = "/boot/grub/vial.cfg"
