@@ -165,6 +165,16 @@ test "a machine on macOS gets its own address and the folders it shares" {
     assert path[0] == 17 && path[1] == 1 && path[16] == 0 && path.len() == 17
 }
 
+test "the base disk is ready even if the console's log holds half a character" {
+    let log = std.bytes.of_str("Finished modprobe@dm_multipath.ser…")
+    let half = std.bytes.Bytes.new()
+    half.push_bytes(log[0..log.len() - 2])
+    half.push_bytes(std.bytes.of_str("[    1.945465] systemd[1]: Finished\r\nVIAL_BASE_OK\r\n"))
+    let bytes = std.bytes.Bytes.into_vec(move half)
+    assert (try std.text.from_utf8(bytes)).is_err()
+    assert base_is_ready(bytes.view_of()) && !base_is_ready(bytes[0..60])
+}
+
 fn local_port(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + n).to_u16()) }
 
 test "a new UDP client gets the number that nobody has used for the longest time" {
