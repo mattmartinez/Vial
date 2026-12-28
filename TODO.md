@@ -21,32 +21,45 @@
 
 The goal is to beat Colima and Docker Desktop in every row, and to get as close to Docker Engine on Linux as a machine allows. A faster result must not cost saved data or isolation.
 
-- [ ] Write one benchmark script that measures every row below on Vial, Colima, Docker Desktop, and Docker Engine. Use the same computer, processor cores, memory, and images. Run each test 10 times with nothing else running, then record the median and the versions.
-- [ ] Publish all results, including the rows that Vial loses.
-- [ ] Run the script before each release. Treat a row that gets more than 10% slower as a bug.
+- [ ] Run `tools/bench.sh` before each release. Treat a row that gets more than 10% slower as a bug.
 
-The numbers are first readings from one Linux computer on December 26, 2026. Other tests ran at the same time, so the script replaces them.
+The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product.
 
-| What to measure | Vial on Linux | First thing to try |
-|---|---|---|
-| First start, with a new base disk | 86 s | Time each step, then run the downloads at the same time |
-| Start of a new machine | 14 to 18 s | Remove unused devices and services from the boot |
-| Start of a stopped machine | 11 to 15 s | Skip the initial RAM disk, which took 4 s of one boot |
-| Stop of a machine | 2 to 4 s | Remove the snap service from the guest, which took 2 s of one stop |
-| `docker run --rm` of a small image | Not measured | Try `crun` in place of `runc` |
-| Published port answers after `docker run` | About 1 s | Hold Docker's reply until the port is open, instead of looking once a second |
-| Data into and out of a published port | 62 MB/s in, 643 MB/s out | Find out why the way in is 10 times slower |
-| Downloads from a container | Not measured | Replace QEMU's user network |
-| Shared folder, large files | 91 MB/s read, 75 MB/s write | Replace 9p with virtiofs |
-| Shared folder, `npm install` and `git status` | Not measured | Replace 9p with virtiofs |
-| Container disk, with and without `fsync` | Not measured | Give the disk its own thread and `io_uring` |
-| Image pull and image build | Not measured | Measure after the disk and network changes |
-| Output of `docker exec`, `docker logs`, and `docker save` | Not measured | Raise the send buffer of the Docker socket, which is 8 KiB on macOS |
-| Memory held by an idle machine | All that Linux ever used | Turn on QEMU's free page reporting |
-| Processor use of an idle machine | Not measured | Lengthen the timers of the agent and the background process |
-| `vial start` on a running machine | About 30 ms | Keep it there |
-| Kubernetes ready on a new machine | 13 s | Download k3s while the machine starts |
-| Panel, from click to first picture | Not measured | Time each step |
+The rows where Vial is furthest behind Colima come first.
+
+| What to measure | Vial | Colima | Docker Engine | First thing to try |
+|---|---|---|---|---|
+| Published port answers after `docker run -d` | 0.02 to 1.0 s | 0.02 s | 0.01 s | Let the agent report a new port at once, instead of looking once a second |
+| Shared folder, `git status` with 10,000 files | 0.72 s | 0.10 s | 0.01 s | Replace 9p with virtiofs |
+| Shared folder, write of a large file | 94 MB/s | 315 MB/s | 1,713 MB/s | Replace 9p with virtiofs |
+| Shared folder, read of a large file | 95 MB/s | 173 MB/s | 3,594 MB/s | Replace 9p with virtiofs |
+| Data from a container to the computer | 197 MB/s | 324 MB/s | 5,922 MB/s | Replace QEMU's user network |
+| Processor use of an idle machine | 2.8% of a core | 1.8% of a core |  | Lengthen the timers of the agent and the background process |
+| Shared folder, `npm ci` | 6.1 s | 4.5 s | 1.2 s | Replace 9p with virtiofs |
+| First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
+| `docker run -d` with a published port | 0.20 s | 0.18 s | 0.17 s | Try `crun` in place of `runc` |
+| `docker exec` | 57 ms | 52 ms | 54 ms | Time each step |
+| New connection to a published port | 0.93 ms | 0.85 ms | 0.50 ms | Keep some connections to the guest open in advance |
+| `docker run --rm` of a small image | 0.27 s | 0.25 s | 0.24 s | Try `crun` in place of `runc` |
+| Memory of a new idle machine | 1.2 GiB | 1.1 GiB |  | Turn on QEMU's free page reporting |
+| Output of `docker logs` | 28 MB/s | 27 MB/s | 39 MB/s | Keep it there, because Docker itself sets most of the limit |
+| Container disk, 4 KiB writes with `fsync` | 575 per s | 534 per s | 1,062 per s | Give the disk its own thread and `io_uring` |
+| Image build with 2,000 changed files | 3.8 s | 4.1 s | 4.1 s | Keep it there |
+| Image pull, 160 MB | 4.3 s | 4.7 s | 4.8 s | Keep it there |
+| Stop of a machine | 1.8 s | 2.0 s |  | Remove the snap service from the guest |
+| Memory of an idle machine after all tests | 2.8 GiB | 3.4 GiB |  | Turn on QEMU's free page reporting |
+| Output of `docker save` | 92 MB/s | 77 MB/s | 103 MB/s | Keep it there, because Docker itself sets most of the limit |
+| Start of a stopped machine | 9.7 s | 12 s |  | Skip the initial RAM disk, which took 4 s of one boot |
+| Container disk, large file with one `fsync` | 1,257 MB/s | 913 MB/s | 1,705 MB/s | Give the disk its own thread and `io_uring` |
+| Start of a running machine | 33 ms | 55 ms |  | Keep it there |
+| Kubernetes ready on a new machine | 9.1 s | 16 s |  | Download k3s while the machine starts |
+| Round trip on an open connection | 0.13 ms | 0.25 ms | 0.03 ms | Time each step |
+| Start of a new machine | 12 s | 30 s |  | Remove unused devices and services from the boot |
+| Output of `docker exec` | 1,360 MB/s | 353 MB/s | 1,623 MB/s | Copy in pieces of more than 64 KiB, and raise the send buffer of the Docker socket on macOS from 8 KiB |
+| Data from the computer to a container | 817 MB/s | 196 MB/s | 6,147 MB/s | Replace QEMU's user network |
+| Data out of a published port | 2,075 MB/s | 380 MB/s | 4,225 MB/s | Copy in pieces of more than 64 KiB |
+| Data into a published port | 1,279 MB/s | 189 MB/s | 5,537 MB/s | Copy in pieces of more than 64 KiB |
+| Panel, from a click to the first picture | 5 ms |  |  | Keep it there |
 
 - [ ] Fill in the same table for an Intel Mac and an Apple silicon Mac.
 
