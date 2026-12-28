@@ -448,6 +448,8 @@ if [ -n "$apple" ]; then
   echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=hvc0"' > /etc/default/grub.d/90-vial.cfg
   update-grub
 fi
+# This ends with an error, because cloud-init is still running this script. The first start of each machine does the rest.
+/usr/local/bin/vial-agent tune || true
 cloud-init clean --logs
 fstrim / || true
 sync
@@ -543,22 +545,26 @@ priv fn machine_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: b
 }
 
 priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {
+    let arm = cfg.arch == "aarch64"
     let argv: Vec<str> = [
         "qemu-system-${cfg.arch}",
-        "-machine", if cfg.arch == "aarch64" { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm" },
+        "-machine", if arm { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm,sata=off,smbus=off,i8042=off,vmport=off" },
         "-cpu", "host",
         "-smp", "${cfg.cpu}",
         "-m", "${cfg.memory}G",
     ]
+    // QEMU would give a PC more devices than those below. Without them, a guest reaches less of QEMU's code, and it starts sooner.
+    if !arm { argv.push("-nodefaults") }
     if firmware is .Some(fw) {
         argv.push("-bios")
         argv.push(fw.clone())
     }
     for base in [
         "-drive", "file=$dir/disk.img,if=virtio,format=raw,discard=unmap",
-        "-drive", "file=$dir/cidata.iso,media=cdrom,readonly=on",
+        "-drive", "file=$dir/cidata.iso,if=virtio,format=raw,readonly=on",
         "-netdev", "user,id=net0",
-        "-device", "virtio-net-pci,netdev=net0",
+        // The guest names its network card after its place on the bus. The PC's graphics card, now gone, had the first one.
+        "-device", if arm { "virtio-net-pci,netdev=net0" } else { "virtio-net-pci,netdev=net0,addr=02.0" },
         "-device", "virtio-rng-pci",
     ] {
         argv.push(base.clone())
@@ -571,7 +577,12 @@ priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool
         "-qmp", "unix:$dir/qmp.sock,server=on,wait=off",
         "-display", "none",
         "-monitor", "none",
-        "-serial", "file:$dir/serial.log",
+        // The kernel's messages come through the serial port until the agent has set up faster starts, and through the virtio console after that.
+        "-chardev", "file,id=serial,path=$dir/serial.log,append=on",
+        "-serial", "chardev:serial",
+        "-chardev", "file,id=console,path=$dir/serial.log,append=on",
+        "-device", "virtio-serial-pci",
+        "-device", "virtconsole,chardev=console",
     ] {
         argv.push(extra.clone())
     }

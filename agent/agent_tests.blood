@@ -207,3 +207,60 @@ test "the repair sees that apt or dpkg is running" {
     assert is_locked(locks, 100885)
     assert !is_locked(locks, 885) && !is_locked(locks, 10088) && !is_locked("", 100885)
 }
+
+/// Writes down each program that would run, and lets those fail whose name stands in /fails.
+layer Steps: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.write_text("/steps", "${read("/steps")}${cmd.program} ${std.text.join(cmd.args, " ")}\n")?
+        if cmd.program == "grub-mkconfig" { std.sys.write_text(cmd.args[1], "new list")? }
+        std.sys.Output { status: .Code { code: if read("/fails").contains(cmd.program) { 1 } else { 0 } }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "faster starts are prepared once, and never with a broken list for GRUB" {
+    // What fails, whether cloud-init has finished, and someone's own script for it. Then GRUB's list, whether cloud-init is off, and whether all is done.
+    let cases: [(str, bool, bool, str, bool, bool); 8] = [
+        ("", true, false, "new list", true, true),
+        ("", true, true, "new list", false, true),
+        ("", false, false, "new list", false, false),
+        ("chmod", true, false, "old list", false, false),
+        ("grub-mkconfig", true, false, "old list", false, false),
+        ("sync", true, false, "old list", false, false),
+        ("resize2fs", true, false, "new list", false, false),
+        ("apt", true, false, "old list", false, false),
+    ]
+    for (fails, finished, own_script, list, off, done) in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+            put(GRUB_LIST, "old list")?
+            put(DISK, "125829120\n")?
+            put("/fails", fails)?
+            if finished { put(CLOUD_INIT_DONE, "")? }
+            if own_script { put("$CLOUD_INIT_SCRIPTS/mine", "")? }
+            put(PACKAGE_LOCK, "")?
+            if fails == "apt" { put("/proc/locks", "7: POSIX  ADVISORY  WRITE 9736 fd:01:${std.sys.Fs.stat(PACKAGE_LOCK)?.inode} 0 EOF\n")? }
+            assert (tune() == 0) == done
+            assert read(GRUB_LIST) == list && read(GRUB_DRAFT) == ""
+            assert std.sys.Fs.exists(CLOUD_INIT_OFF)? == off
+            assert (read(TUNED) == start_settings()) == done
+            for (path, body) in [(GRUB_FILE, GRUB_BODY), (SYSCTL_FILE, SYSCTL_BODY), (NETWORK_FILE, NETWORK_BODY)] { assert read(path) == body }
+            put("/steps", "")?
+            tune_later()
+            assert read("/steps").contains("$PROGRAM tune") == !done
+        }
+    }
+}
+
+test "the root file system grows with the disk" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+        for size in ["125829120\n", "167772160\n"] {
+            put(DISK, size)?
+            put("/steps", "")?
+            // growpart ends with 1 if there is nothing to do.
+            put("/fails", "growpart")?
+            assert grow_root() && read("/steps") == "growpart /dev/vda 1\nresize2fs /dev/vda1\n"
+            put("/steps", "")?
+            assert grow_root() && read("/steps") == ""
+        }
+    }
+}
