@@ -1,0 +1,460 @@
+/// The D-Bus wire protocol and a connection to the session bus.
+namespace serum
+
+const DBUS_CALL: u8 = 1
+const DBUS_RETURN: u8 = 2
+const DBUS_ERROR: u8 = 3
+const DBUS_SIGNAL: u8 = 4
+const DBUS_NO_REPLY: u8 = 1
+
+priv const DBUS_MAX_FIELDS: u64 = 67108864
+priv const DBUS_MAX_MESSAGE: u64 = 134217728
+priv const DBUS_MAX_DEPTH: u64 = 64
+priv const SASL_MAX_LINE: u64 = 16384
+priv const BUS_READ_CHUNK: u64 = 65536
+priv const BUS_READS_PER_PUMP: u64 = 32
+priv const BUS_MAX_BACKLOG: u64 = 8388608
+const BUS_CONNECT_NS: u64 = 2000000000
+
+const DBUS_NAME: str = "org.freedesktop.DBus"
+priv const DBUS_PATH: str = "/org/freedesktop/DBus"
+const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
+const INTROSPECT_IFACE: str = "org.freedesktop.DBus.Introspectable"
+const PEER_IFACE: str = "org.freedesktop.DBus.Peer"
+
+const ERR_ARGS: str = "org.freedesktop.DBus.Error.InvalidArgs"
+const ERR_OBJECT: str = "org.freedesktop.DBus.Error.UnknownObject"
+const ERR_INTERFACE: str = "org.freedesktop.DBus.Error.UnknownInterface"
+const ERR_METHOD: str = "org.freedesktop.DBus.Error.UnknownMethod"
+const ERR_PROPERTY: str = "org.freedesktop.DBus.Error.UnknownProperty"
+const ERR_READ_ONLY: str = "org.freedesktop.DBus.Error.PropertyReadOnly"
+
+/// Encodes D-Bus values, aligned from the start of the buffer.
+pub struct BusWriter {
+    pub bytes: std.bytes.Bytes
+}
+
+@derive(Copy)
+pub struct BusArray {
+    len_at: u64
+    start: u64
+}
+
+pub fn BusWriter.new() -> BusWriter { BusWriter { bytes: std.bytes.Bytes.new() } }
+pub fn BusWriter.finish(move w: BusWriter) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.bytes) }
+
+pub fn BusWriter.align(mut w: BusWriter, to: u64) {
+    while w.bytes.len() % to != 0 { w.bytes.push_byte(0u8) }
+}
+
+pub fn BusWriter.put_byte(mut w: BusWriter, v: u8) { w.bytes.push_byte(v) }
+
+pub fn BusWriter.put_u32(mut w: BusWriter, v: u32) {
+    w.align(4)
+    w.bytes.push_u32_le(v)
+}
+
+pub fn BusWriter.put_i32(mut w: BusWriter, v: i32) { w.put_u32((v.to_i64() & 0xffffffff).to_u32()) }
+pub fn BusWriter.put_bool(mut w: BusWriter, v: bool) { w.put_u32(if v { 1 } else { 0 }) }
+
+/// Encodes a string or an object path.
+pub fn BusWriter.put_str(mut w: BusWriter, s: str) {
+    w.put_u32(s.len().to_u32())
+    w.bytes.push_str(s)
+    w.bytes.push_byte(0u8)
+}
+
+pub fn BusWriter.put_sig(mut w: BusWriter, s: str) {
+    w.bytes.push_byte(s.len().to_u8())
+    w.bytes.push_str(s)
+    w.bytes.push_byte(0u8)
+}
+
+pub fn BusWriter.open_array(mut w: BusWriter, elem_align: u64) -> BusArray {
+    w.put_u32(0)
+    let len_at = w.bytes.len() - 4
+    w.align(elem_align)
+    BusArray { len_at, start: w.bytes.len() }
+}
+
+pub fn BusWriter.close_array(mut w: BusWriter, a: BusArray) {
+    w.bytes.put_u32_le(a.len_at, (w.bytes.len() - a.start).to_u32())
+}
+
+pub fn BusWriter.put_str_variant(mut w: BusWriter, sig: str, s: str) {
+    w.put_sig(sig)
+    w.put_str(s)
+}
+
+pub fn bus_align(mut r: std.bytes.Reader, to: u64) -> Option<()> { r.skip((to - r.pos() % to) % to) }
+
+pub fn bus_u32(mut r: std.bytes.Reader) -> Option<u32> {
+    bus_align(mut r, 4)?
+    r.u32_le()
+}
+
+pub fn bus_i32(mut r: std.bytes.Reader) -> Option<i32> {
+    bus_align(mut r, 4)?
+    r.i32_le()
+}
+
+priv fn bus_text(mut r: std.bytes.Reader, len: u64) -> Option<str> {
+    let text = (try std.text.from_utf8_slice(r.take(len)?)).ok()?
+    if r.u8()? == 0u8 { .Some(move text) } else { .None }
+}
+
+/// Decodes a string or an object path.
+pub fn bus_str(mut r: std.bytes.Reader) -> Option<str> {
+    let len = bus_u32(mut r)?.to_u64()
+    bus_text(mut r, len)
+}
+
+pub fn bus_sig(mut r: std.bytes.Reader) -> Option<str> {
+    let len = r.u8()?.to_u64()
+    bus_text(mut r, len)
+}
+
+priv fn bus_type_align(code: u8) -> Option<u64> {
+    match code {
+        'y' | 'g' | 'v' => .Some(1),
+        'n' | 'q' => .Some(2),
+        'b' | 'i' | 'u' | 'h' | 's' | 'o' | 'a' => .Some(4),
+        'x' | 't' | 'd' | '(' | '{' => .Some(8),
+        _ => .None,
+    }
+}
+
+/// Returns the index after the complete type that starts at `at`.
+pub fn bus_type_end(sig: [u8], at: u64, depth: u64) -> Option<u64> {
+    if at >= sig.len() || depth > DBUS_MAX_DEPTH { return .None }
+    bus_type_align(sig[at])?
+    if sig[at] == 'a' { return bus_type_end(sig, at + 1, depth + 1) }
+    if sig[at] != '(' && sig[at] != '{' { return .Some(at + 1) }
+    let close: u8 = if sig[at] == '(' { ')' } else { '}' }
+    let next = bus_type_end(sig, at + 1, depth + 1)?
+    while next < sig.len() && sig[next] != close { next = bus_type_end(sig, next, depth + 1)? }
+    if next < sig.len() { .Some(next + 1) } else { .None }
+}
+
+/// Skips the value whose type starts at `at` and returns the index of the next type.
+pub fn bus_skip(mut r: std.bytes.Reader, sig: [u8], at: u64, depth: u64) -> Option<u64> {
+    let end = bus_type_end(sig, at, depth)?
+    let code = sig[at]
+    let width = bus_type_align(code)?
+    bus_align(mut r, width)?
+    match code {
+        's' | 'o' => { bus_str(mut r)? },
+        'g' => { bus_sig(mut r)? },
+        'v' => {
+            let inner = std.bytes.of_str(bus_sig(mut r)?)
+            if bus_skip(mut r, inner, 0, depth + 1)? != inner.len() { return .None }
+        },
+        'a' => {
+            let len = bus_u32(mut r)?.to_u64()
+            bus_align(mut r, bus_type_align(sig[at + 1])?)?
+            if len > r.remaining() { return .None }
+            let stop = r.pos() + len
+            while r.pos() < stop { bus_skip(mut r, sig, at + 1, depth + 1)? }
+            if r.pos() != stop { return .None }
+        },
+        '(' | '{' => {
+            let next = at + 1
+            while next + 1 < end { next = bus_skip(mut r, sig, next, depth + 1)? }
+        },
+        _ => r.skip(width)?,
+    }
+    .Some(end)
+}
+
+/// One D-Bus message. Empty header fields stay off the wire.
+pub struct BusMsg {
+    pub kind: u8
+    pub flags: u8 = 0
+    pub serial: u32 = 0
+    pub reply_to: u32 = 0
+    pub path: str = ""
+    pub iface: str = ""
+    pub member: str = ""
+    pub error: str = ""
+    pub dest: str = ""
+    pub sender: str = ""
+    pub sig: str = ""
+    pub body: Vec<u8> = []
+}
+
+pub enum BusFrame {
+    Partial
+    Malformed
+    Whole { msg: BusMsg, used: u64 }
+}
+
+priv fn put_field(mut w: BusWriter, code: u8, sig: str, value: str) {
+    if value.is_empty() { return }
+    w.align(8)
+    w.put_byte(code)
+    w.put_str_variant(sig, value)
+}
+
+pub fn BusMsg.encode(m: BusMsg) -> Vec<u8> {
+    let w = BusWriter.new()
+    w.put_byte('l')
+    w.put_byte(m.kind)
+    w.put_byte(m.flags)
+    w.put_byte(1u8)
+    w.put_u32(m.body.len().to_u32())
+    w.put_u32(m.serial)
+    let fields = w.open_array(8)
+    put_field(mut w, 1u8, "o", m.path)
+    put_field(mut w, 2u8, "s", m.iface)
+    put_field(mut w, 3u8, "s", m.member)
+    put_field(mut w, 4u8, "s", m.error)
+    if m.reply_to != 0 {
+        w.align(8)
+        w.put_byte(5u8)
+        w.put_sig("u")
+        w.put_u32(m.reply_to)
+    }
+    put_field(mut w, 6u8, "s", m.dest)
+    put_field(mut w, 7u8, "s", m.sender)
+    if !m.sig.is_empty() {
+        w.align(8)
+        w.put_byte(8u8)
+        w.put_sig("g")
+        w.put_sig(m.sig)
+    }
+    w.close_array(fields)
+    w.align(8)
+    w.bytes.push_bytes(m.body)
+    w.finish()
+}
+
+priv fn BusMsg.read_fields(mut m: BusMsg, mut r: std.bytes.Reader) -> Option<()> {
+    while r.remaining() > 0 {
+        bus_align(mut r, 8)?
+        let code = r.u8()?
+        let sig = bus_sig(mut r)?
+        let want = match code {
+            1 => "o",
+            2 | 3 | 4 | 6 | 7 => "s",
+            5 => "u",
+            8 => "g",
+            _ => sig.clone(),
+        }
+        if sig != want { return .None }
+        match code {
+            1 => m.path = bus_str(mut r)?,
+            2 => m.iface = bus_str(mut r)?,
+            3 => m.member = bus_str(mut r)?,
+            4 => m.error = bus_str(mut r)?,
+            5 => m.reply_to = bus_u32(mut r)?,
+            6 => m.dest = bus_str(mut r)?,
+            7 => m.sender = bus_str(mut r)?,
+            8 => m.sig = bus_sig(mut r)?,
+            _ => {
+                let types = std.bytes.of_str(sig)
+                if bus_skip(mut r, types, 0, 0)? != types.len() { return .None }
+            },
+        }
+    }
+    .Some(())
+}
+
+/// Decodes the message at the front of `data`.
+pub fn BusMsg.decode(data: [u8]) -> BusFrame {
+    if data.len() < 16 { return .Partial }
+    let body_len = std.bytes.load_u32_le(data, 4).to_u64()
+    let fields_len = std.bytes.load_u32_le(data, 12).to_u64()
+    let head = (16 + fields_len + 7) / 8 * 8
+    if data[0] != 'l' || data[3] != 1 || fields_len > DBUS_MAX_FIELDS || head + body_len > DBUS_MAX_MESSAGE { return .Malformed }
+    if data.len() < head + body_len { return .Partial }
+    let msg = BusMsg { kind: data[1], flags: data[2], serial: std.bytes.load_u32_le(data, 8), body: data[head..head + body_len].to_vec() }
+    let r = std.bytes.Reader.new(data[..16 + fields_len])
+    if r.skip(16).is_none() || msg.read_fields(mut r).is_none() { return .Malformed }
+    .Whole { msg: move msg, used: head + body_len }
+}
+
+@derive(Copy, Eq)
+pub enum SaslReply {
+    Waiting
+    Accepted { used: u64 }
+    Rejected
+}
+
+pub fn sasl_request(uid: u32) -> str { "\u{0}AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("$uid"))}\r\n" }
+
+pub fn sasl_reply(data: [u8]) -> SaslReply {
+    let end = std.bytes.find(data, 0, data.len(), std.bytes.of_str("\r\n"))
+    if end == data.len() { return if end > SASL_MAX_LINE { .Rejected } else { .Waiting } }
+    if end >= 3 && data[..3] == std.bytes.of_str("OK ")[..] { .Accepted { used: end + 2 } } else { .Rejected }
+}
+
+/// The path of the first Unix socket in a D-Bus address.
+pub fn bus_socket(spec: str) -> Option<str> {
+    for entry in spec.split(";") {
+        if !entry.starts_with("unix:") { continue }
+        for pair in entry.replace("unix:", "").split(",") {
+            if !pair.starts_with("path=") { continue }
+            let raw = (try std.enc.percent_decode_bytes(std.bytes.of_str(pair)[5..])).ok() ?? []
+            let path = std.text.from_utf8_slice(raw) ?? ""
+            if !path.is_empty() { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// What a method answers.
+pub struct BusReply {
+    pub error: str = ""
+    pub sig: str = ""
+    pub body: Vec<u8> = []
+}
+
+pub fn BusReply.of(sig: str, move w: BusWriter) -> BusReply { BusReply { sig: sig.clone(), body: w.finish() } }
+
+pub fn BusReply.fault(error: str, text: str) -> BusReply {
+    let w = BusWriter.new()
+    w.put_str(text)
+    BusReply { error: error.clone(), sig: "s", body: w.finish() }
+}
+
+/// A non-blocking connection to the session bus.
+pub linear struct BusClient {
+    sock: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    serial: u32
+    closed: bool
+}
+
+/// Signs in on an already-connected session-bus socket.
+pub fn BusClient.open(move sock: std.os.Fd, deadline: u64) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let c = BusClient {
+        sock: move sock,
+        rx: std.bytes.Bytes.new(),
+        tx: std.bytes.Bytes.new(),
+        serial: 0,
+        closed: false,
+    }
+    if (try std.sys.Net.set_nonblocking(c.sock, true)).is_err() || !c.sign_in(deadline) || !c.hello(deadline) {
+        log("the session bus refused the connection")
+        c.close()
+        return .None
+    }
+    .Some(move c)
+}
+
+priv fn BusClient.sign_in(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let .Some(uid) = std.os.current_euid() else { return false }
+    c.tx.push_str(sasl_request(uid))
+    c.flush()
+    loop {
+        c.fill()
+        match sasl_reply(c.rx) {
+            .Accepted { used } => {
+                c.rx.consume(used)
+                c.tx.push_str("BEGIN\r\n")
+                return true
+            },
+            .Rejected => return false,
+            .Waiting => { if c.closed || !c.wait(deadline) { return false } },
+        }
+    }
+}
+
+priv fn BusClient.hello(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let serial = c.call_bus("Hello", "", [])
+    c.flush()
+    loop {
+        c.fill()
+        while c.next_msg() is .Some(m) {
+            if m.kind == DBUS_RETURN && m.reply_to == serial { return true }
+            if m.kind == DBUS_ERROR && m.reply_to == serial { return false }
+        }
+        c.flush()
+        if c.closed || !c.wait(deadline) { return false }
+    }
+}
+
+pub fn BusClient.fd(c: BusClient) -> i32 { c.sock.borrow().raw_fd() }
+pub fn BusClient.is_open(c: BusClient) -> bool { !c.closed }
+pub fn BusClient.has_pending_writes(c: BusClient) -> bool { !c.closed && !c.tx.is_empty() }
+pub fn BusClient.close(move c: BusClient) needs { std.sys.Net } {
+    let BusClient { sock, .. } = move c
+    std.sys.Net.close(move sock) ?? ()
+}
+
+pub fn BusClient.lose(mut c: BusClient, why: str) needs { std.sys.Stdio } {
+    if !c.closed { log("the tray lost the session bus: $why") }
+    c.closed = true
+}
+
+pub fn BusClient.post(mut c: BusClient, move m: BusMsg) -> u32 needs { std.sys.Stdio } {
+    c.serial += 1
+    m.serial = c.serial
+    if !c.closed { c.tx.push_bytes(m.encode()) }
+    if c.tx.len() > BUS_MAX_BACKLOG { c.lose("it stopped reading") }
+    c.serial
+}
+
+pub fn BusClient.call_bus(mut c: BusClient, member: str, sig: str, move body: Vec<u8>) -> u32 needs { std.sys.Stdio } {
+    c.post(BusMsg { kind: DBUS_CALL, path: DBUS_PATH, iface: DBUS_NAME, member: member.clone(), dest: DBUS_NAME, sig: sig.clone(), body: move body })
+}
+
+pub fn BusClient.add_match(mut c: BusClient, rule: str) -> u32 needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(rule)
+    c.call_bus("AddMatch", "s", w.finish())
+}
+
+pub fn BusClient.fill(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
+    for _ in 0..BUS_READS_PER_PUMP {
+        if c.closed { return }
+        let got = try std.sys.Net.recv_upto(c.sock, mut c.rx, BUS_READ_CHUNK)
+        match got {
+            .Ok(n) if n > 0 => (),
+            .Ok(_) => c.lose("connection closed"),
+            .Err(err) if err.kind is .WouldBlock => return,
+            .Err(err) => c.lose(err.kind.message()),
+        }
+    }
+}
+
+pub fn BusClient.flush(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
+    while c.has_pending_writes() {
+        let sent = try std.sys.Net.send_from(c.sock, c.tx, 0)
+        match sent {
+            .Ok(n) => c.tx.consume(n),
+            .Err(err) if err.kind is .WouldBlock => return,
+            .Err(err) => c.lose(err.kind.message()),
+        }
+    }
+}
+
+/// Sleeps until the socket is ready. Returns false once `deadline` passes.
+pub fn BusClient.wait(c: BusClient, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= deadline { return false }
+    let opened = (try std.sys.Poll.open()).ok()
+    let .Some(p) = move opened else { return false }
+    let read = std.sys.Interest.of(.Readable)
+    let want = if c.has_pending_writes() { read.with(.Writable) } else { read }
+    let events: Vec<std.sys.PollEvent> = []
+    let ready = (try std.sys.Poll.register(mut p, c.fd(), std.sys.Token { raw: 1 }, want)).is_ok()
+        && (try std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))).is_ok()
+    std.sys.Poll.close(mut p) ?? ()
+    ready
+}
+
+pub fn BusClient.next_msg(mut c: BusClient) -> Option<BusMsg> needs { std.sys.Stdio } {
+    match move BusMsg.decode(c.rx.view_of()) {
+        .Partial => .None,
+        .Malformed => {
+            c.lose("malformed message")
+            .None
+        },
+        .Whole { msg, used } => {
+            c.rx.consume(used)
+            .Some(move msg)
+        },
+    }
+}
