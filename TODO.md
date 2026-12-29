@@ -6,12 +6,18 @@
 - [ ] Support paste in the panel's text fields.
 - [ ] Test a second display on macOS. The automatic tests do not cover it.
 - [ ] Notarize the macOS app, so that a copy from a browser opens.
-- [ ] Submit `vial-vm-bin` to the Arch User Repository, and add a Homebrew formula.
+- [ ] Submit `vial-vm-bin` to the Arch User Repository.
+- [ ] Add a Homebrew formula in a tap of our own. Homebrew already has a keyboard tool named `vial`.
 - [ ] Build an archive for Linux on ARM.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
 ## After v0.4.0
 
+- [ ] Copy a whole machine with `vial fork dev agent-1`, so that each coding agent gets its own containers and databases. Give each copy its own identity, and let it use its own project folder.
+- [ ] Ship a skill file that teaches coding agents to use these copies.
+- [ ] Let a machine sleep when no container runs, and wake it with the next `docker` command. A sleeping machine uses no memory.
+- [ ] Show container logs in the panel, and group containers by Compose project.
+- [ ] Open web containers by names such as `web.dev.localhost`, so that two machines can publish the same port.
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
 - [ ] Show containers a changed shared file at once on macOS. Today they can see an old or cut-off version for a few seconds.
