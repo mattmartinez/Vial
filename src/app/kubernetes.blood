@@ -12,6 +12,9 @@ fn kubeconfig_path(p: Profile) -> str {
 // The port must be free on the computer too, because Lima forwards it under the same number. This range is outside the ones
 // that Linux, macOS, and Kubernetes pick from themselves. The first one stays, because k3s also writes it into files that it never changes again. Only the copy
 // of a machine gets another one, from the agent, which also gives the node of such a cluster its name.
+// If the machine has another address than at the last start, as a copy on macOS does, k3s ends and starts again just after it was ready. So
+// the node must have the machine's address, and k3s must still run a second later. systemd alone would wait for 5 seconds before it starts k3s
+// again. A pod also needs the account that comes last.
 fn cluster_script() -> str {
     r#"set -eu
 if ! command -v socat >/dev/null; then
@@ -67,9 +70,15 @@ END
     systemctl daemon-reload
 fi
 systemctl enable --quiet --now k3s
-for _ in $(seq 90); do
-    if kubectl wait --for=condition=Ready node --all --timeout=1s >/dev/null 2>&1 && systemctl is-active --quiet k3s; then exit; fi
+last=$(pgrep --older 60 -x k3s-server || true)
+for look in $(seq 90); do
+    process=$(systemctl show --property=MainPID --value k3s)
+    if kubectl wait --for=condition=Ready node --all --timeout=1s >/dev/null 2>&1 && kubectl get serviceaccount default >/dev/null 2>&1 &&
+        ip -o addr | grep -qF "$(kubectl get node -o jsonpath='{range .items[*].status.addresses[*]} {.address}/{"\n"}{end}')" &&
+        systemctl is-active --quiet k3s && [ "$process" = "$last" ]; then exit; fi
+    last=$process
     sleep 1
+    if [ "$look" -le 3 ]; then systemctl start k3s || true; fi
 done
 exit 1"#
 }
