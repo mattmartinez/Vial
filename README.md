@@ -42,7 +42,7 @@ Install [Blood 0.0.25](https://github.com/anomalyco/blood/releases/tag/v0.0.25),
 	tools/build.sh
 	./vial doctor
 
-`tools/build.sh` builds the command line interface, the guest agent, and the panel without any external toolkit or browser engine. On Linux, it writes `vial`, `vial-agent`, and `vial-panel`. On macOS, it writes `vial`, `vial-machine`, `vial-agent.tar`, and `panel/Vial.app`. Keep those outputs and the `panel` directory beside `vial`.
+`tools/build.sh` builds the command line interface, the guest agent, and the panel without any external toolkit or browser engine. On Linux, it writes `vial`, `vial-agent`, and `vial-panel`. On macOS, it writes `vial`, `vial-machine`, `vial-agent.tar`, and `panel/Vial.app`. Keep those outputs and the `panel` and `skills` directories beside `vial`.
 
 To build only the command line, run `blood pkg fetch` and `blood build vial.main --release -o ./vial`. On Linux, also run `blood build agent.main --release -o ./vial-agent`.
 
@@ -131,6 +131,12 @@ Run `./vial --help` for all commands. Vial stores profiles in `~/.local/share/vi
 	./vial docker --profile agent-1 ps
 	./vial delete agent-1 --force
 
+Vial comes with a skill that teaches coding agents to work this way. Link it once. Claude Code reads the first directory. Codex, opencode, and others read the second.
+
+	mkdir -p ~/.claude/skills ~/.agents/skills
+	ln -sfn "$(./vial skill)" ~/.claude/skills/vial
+	ln -sfn "$(./vial skill)" ~/.agents/skills/vial
+
 The source can keep running. It holds back disk writes for a fraction of a second, and then the copy starts the same containers in the same order. The copy starts as if its power had failed at that moment, so a database first repairs itself from its log. On Btrfs, APFS, and other file systems that share data between files, the copy uses disk space only for what changes later. On ext4, Vial copies the whole disk while the source works.
 
 A copy differs from its source in some ways:
@@ -138,7 +144,7 @@ A copy differs from its source in some ways:
 - It has its own identity, SSH host keys, and token. A Kubernetes cluster in it also gets its own port and kubeconfig.
 - It shares no directories. Pass `--mount` to share some. Containers that need a missing directory stay off.
 - Ports that the source publishes on your computer stay with the source, even while the source is off. To reach such a service in the copy, use `vial docker --profile agent-1 exec`, or publish it under another port. New ports work as usual. Once you delete the source, the copy gets its ports.
-- It holds every secret of the source, such as passwords and registry logins.
+- It holds every secret of the source, such as passwords and registry logins. A container that acts outside the machine, such as a worker that sends mail, now runs twice.
 
 ## Start a machine at login
 

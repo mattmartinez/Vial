@@ -24,6 +24,7 @@ fn usage() -> str {
   vial docker [--profile name] COMMAND ...
   vial kubectl [--profile name] COMMAND ...
   vial ui                Open the Serum control panel
+  vial skill             Print the directory of the skill for coding agents
   vial doctor            Check the local toolchain
 
 The default profile is default. A new one gets 4 CPUs, 8 GiB of memory and a
@@ -296,6 +297,22 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std
     finish(run([beside("vial-panel"), this_program()], true))
 }
 
+fn show_skill() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
+    let dir = std.path.join(std.path.parent(this_program()) ?? ".", "skills/vial")
+    if !(std.sys.Fs.exists(std.path.join(dir, "SKILL.md")) ?? false) { return error("$dir is missing. Keep the skills directory beside vial.") }
+    say(dir)
+    0
+}
+
+/// Runs a command that is not about one of the machines, if `op` is one.
+fn without_machine(op: str) -> Option<u8> needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+    if op == "--version" { say("vial 0.4.0"); return .Some(0) }
+    if op == "doctor" { return .Some(doctor()) }
+    if op == "ui" { return .Some(launch_panel()) }
+    if op == "skill" { return .Some(show_skill()) }
+    .None
+}
+
 fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     if args.is_empty() || args[0] == "--help" || args[0] == "help" || args[0] == "-h" { say(usage()); return 0 }
     let op = args[0]
@@ -304,9 +321,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
         if args.len() == 2 && valid_name(args[1]) { return run_daemon(args[1]) }
         return error("Invalid daemon profile")
     }
-    if op == "--version" { say("vial 0.4.0"); return 0 }
-    if op == "doctor" { return doctor() }
-    if op == "ui" { return launch_panel() }
+    if without_machine(op) is .Some(code) { return code }
     let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart", "kubernetes", "kubectl", "fork"]
     if !commands.contains(op) {
         return error("Unknown command. Run vial --help.")

@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Ship a skill file that teaches coding agents to use these copies.
 - [ ] Let a machine sleep when no container runs, and wake it with the next `docker` command. A sleeping machine uses no memory.
 - [ ] Show container logs in the panel, and group containers by Compose project.
 - [ ] Open web containers by names such as `web.dev.localhost`, so that two machines can publish the same port.

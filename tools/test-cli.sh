@@ -287,6 +287,13 @@ reject history web
 ./vial list --json | jq -e '.[0].state == "Stopped" and (.[0].sampled | not)' >/dev/null
 touch "$stub/no-compose"
 { ./vial doctor || true; } 2>/dev/null | grep 'Docker Compose is missing' >/dev/null
+skill=$(./vial skill)
+# The Agent Skills format wants the name of the directory, and a description of at most 1,024 characters.
+grep -xF "name: ${skill##*/}" "$skill/SKILL.md" >/dev/null
+awk '/^description: ./ && length($0) <= 1037 { ok = 1 } END { exit !ok }' "$skill/SKILL.md"
+mkdir "$stub/alone"
+cp vial "$stub/alone/"
+if "$stub/alone/vial" skill 2>/dev/null; then exit 1; fi
 rm "$stub/no-compose"
 test "$(cat "$stub/context")" = colima
 reject use missing
