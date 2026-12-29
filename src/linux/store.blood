@@ -539,15 +539,15 @@ fn mac_machine_argv(program: str, dir: str, cfg: NativeConfig) -> Vec<str> {
     argv
 }
 
-priv fn machine_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> needs { std.sys.Process } {
+priv fn machine_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
     if std.os.target() is .MacOs { return mac_machine_argv(beside(MAC_MACHINE), dir, cfg) }
-    qemu_argv(dir, cfg, with_vsock, no_reboot, firmware)
+    qemu_argv(qemu_program(cfg.arch), dir, cfg, with_vsock, no_reboot, firmware)
 }
 
-priv fn qemu_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {
+priv fn qemu_argv(program: str, dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {
     let arm = cfg.arch == "aarch64"
     let argv: Vec<str> = [
-        "qemu-system-${cfg.arch}",
+        program.clone(),
         "-machine", if arm { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm,sata=off,smbus=off,i8042=off,vmport=off" },
         "-cpu", "host",
         "-smp", "${cfg.cpu}",

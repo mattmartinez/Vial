@@ -1,7 +1,7 @@
 namespace vial
 
-fn native_engine_tools(arch: str) -> Vec<str> {
-    if std.os.target() is .MacOs { ["curl"] } else { ["qemu-system-$arch", "curl"] }
+fn native_engine_tools(arch: str) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .MacOs { ["curl"] } else { [qemu_program(arch), "curl"] }
 }
 
 /// Sends a command to the guest agent. The answer arrives on the descriptor that this returns.

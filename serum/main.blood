@@ -185,7 +185,9 @@ priv fn mac_command(args: Vec<str>) -> u8 needs { MacDesktop, std.tasks.Tasks } 
     if args.len() == 5 && args[0] == "--render" { return render_args(args) }
     let loaded = load_stage()
     let .Some(stage) = move loaded else { return 1 }
-    run_mac(move stage, std.path.join(std.path.parent(assets()) ?? ".", "vial"))
+    // Finder does not tell the app where `vial` is.
+    let vial = std.sys.Env.var_non_empty("VIAL_PROGRAM") ?? std.path.join(std.path.parent(assets()) ?? ".", "vial")
+    run_mac(move stage, vial)
 }
 
 pub fn main() -> u8 {

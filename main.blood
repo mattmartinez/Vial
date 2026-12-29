@@ -276,10 +276,10 @@ fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.S
 
 fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path." }
 
-fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
+fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if run(["uname", "-s"], false).out == "Darwin" {
         let log = std.path.join(std.sys.Env.var("HOME") ?? "/", "Library/Logs/vial-panel.log")
-        let argv: Vec<str> = ["open", "--stderr", log]
+        let argv: Vec<str> = ["open", "--stderr", log, "--env", "VIAL_PROGRAM=${this_program()}"]
         // macOS starts an app without the variables of the terminal.
         for name in ["VIAL_ENGINE", "VIAL_NATIVE_HOME"] {
             if std.sys.Env.var_non_empty(name) is .Some(value) { argv.push("--env"); argv.push("$name=$value") }
@@ -287,7 +287,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env } {
         argv.push(beside("panel/Vial.app"))
         return finish(run(argv, true))
     }
-    finish(run([beside("vial-panel"), std.sys.Process.self_path() ?? ""], true))
+    finish(run([beside("vial-panel"), this_program()], true))
 }
 
 fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {

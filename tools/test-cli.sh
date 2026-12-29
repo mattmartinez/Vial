@@ -354,7 +354,7 @@ printf '#!/bin/sh\necho Darwin\n' > "$stub/uname"
 printf '#!/bin/sh\necho "$*" > "$stub/opened"\n' > "$stub/open"
 chmod +x "$stub/uname" "$stub/open"
 ./vial ui
-test "$(cat "$stub/opened")" = "--stderr $HOME/Library/Logs/vial-panel.log --env VIAL_ENGINE=lima $PWD/panel/Vial.app"
+test "$(cat "$stub/opened")" = "--stderr $HOME/Library/Logs/vial-panel.log --env VIAL_PROGRAM=$PWD/vial --env VIAL_ENGINE=lima $PWD/panel/Vial.app"
 
 if [ "$(/usr/bin/uname -s)" = Darwin ]; then
 	sed -n '/OPEN_TERMINAL: str = """/,/^"""/p' serum/desktop.blood | sed '1d;$d' > "$stub/open-terminal.applescript"

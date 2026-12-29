@@ -1,0 +1,40 @@
+/// Homebrew keeps each version of a program in a folder of its own and deletes that folder with the next upgrade. Its link
+/// `opt/NAME` always leads to the newest version.
+namespace vial
+
+struct Keg {
+    opt: str
+    name: str
+    file: str
+}
+
+/// Reads `PREFIX/Cellar/NAME/VERSION/FILE`.
+fn keg_of(path: str) -> Option<Keg> {
+    let .Ok(halves) = try std.text.split_once(path, "/Cellar/") else { return .None }
+    let parts = std.text.splitn(halves.after, "/", 3)
+    if parts.len() != 3 { return .None }
+    .Some(Keg { opt: "${halves.before}/opt", name: parts[0].clone(), file: parts[2].clone() })
+}
+
+/// A path that leads to the same program after an upgrade too.
+fn lasting_path(program: str) -> str needs { std.sys.Fs } {
+    let .Some(keg) = keg_of(program) else { return program.clone() }
+    let linked = "${keg.opt}/${keg.name}/${keg.file}"
+    if std.sys.Fs.exists(linked) ?? false { linked } else { program.clone() }
+}
+
+/// Whoever keeps this program's path for later has to use this one.
+fn this_program() -> str needs { std.sys.Process, std.sys.Fs } { lasting_path(std.sys.Process.self_path() ?? "vial") }
+
+/// Finds a file of the QEMU that Homebrew installed for this program.
+fn brewed_qemu(program: str, file: str) -> Option<str> needs { std.sys.Fs } {
+    let .Some(keg) = keg_of(program) else { return .None }
+    let path = "${keg.opt}/qemu/$file"
+    if std.sys.Fs.exists(path) ?? false { .Some(path) } else { .None }
+}
+
+/// systemd starts a machine without the `PATH` of your terminal, so the name alone does not lead to a QEMU from Homebrew.
+fn qemu_program(arch: str) -> str needs { std.sys.Process, std.sys.Fs } {
+    let name = "qemu-system-$arch"
+    brewed_qemu(std.sys.Process.self_path() ?? "", "bin/$name") ?? name
+}
