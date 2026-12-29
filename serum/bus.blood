@@ -1,4 +1,4 @@
-/// The D-Bus wire protocol and a connection to the session bus.
+/// The D-Bus wire protocol and a connection to a bus. The tray and the screen reader use it.
 namespace serum
 
 const DBUS_CALL: u8 = 1
@@ -6,6 +6,7 @@ const DBUS_RETURN: u8 = 2
 const DBUS_ERROR: u8 = 3
 const DBUS_SIGNAL: u8 = 4
 const DBUS_NO_REPLY: u8 = 1
+const DBUS_NO_START: u8 = 2
 
 priv const DBUS_MAX_FIELDS: u64 = 67108864
 priv const DBUS_MAX_MESSAGE: u64 = 134217728
@@ -57,10 +58,11 @@ pub fn BusWriter.put_u32(mut w: BusWriter, v: u32) {
 pub fn BusWriter.put_i32(mut w: BusWriter, v: i32) { w.put_u32((v.to_i64() & 0xffffffff).to_u32()) }
 pub fn BusWriter.put_bool(mut w: BusWriter, v: bool) { w.put_u32(if v { 1 } else { 0 }) }
 
-/// Encodes a string or an object path.
+/// Encodes a string or an object path. A bus hangs up on a zero byte inside, so a guest's text loses those.
 pub fn BusWriter.put_str(mut w: BusWriter, s: str) {
-    w.put_u32(s.len().to_u32())
-    w.bytes.push_str(s)
+    let clean = s.replace("\u{0}", "")
+    w.put_u32(clean.len().to_u32())
+    w.bytes.push_str(clean)
     w.bytes.push_byte(0u8)
 }
 
@@ -317,26 +319,32 @@ pub fn BusReply.fault(error: str, text: str) -> BusReply {
     BusReply { error: error.clone(), sig: "s", body: w.finish() }
 }
 
-/// A non-blocking connection to the session bus.
+/// A non-blocking connection to a bus.
 pub linear struct BusClient {
     sock: std.os.Fd
     rx: std.bytes.Bytes
     tx: std.bytes.Bytes
     serial: u32
     closed: bool
+    /// What the log calls this bus.
+    title: str
+    /// The address that the bus gave this connection.
+    pub own: str
 }
 
-/// Signs in on an already-connected session-bus socket.
-pub fn BusClient.open(move sock: std.os.Fd, deadline: u64) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+/// Signs in on a connected socket of the bus that the log calls `title`.
+pub fn BusClient.open(move sock: std.os.Fd, title: str, deadline: u64) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
     let c = BusClient {
         sock: move sock,
         rx: std.bytes.Bytes.new(),
         tx: std.bytes.Bytes.new(),
         serial: 0,
         closed: false,
+        title: title.clone(),
+        own: "",
     }
     if (try std.sys.Net.set_nonblocking(c.sock, true)).is_err() || !c.sign_in(deadline) || !c.hello(deadline) {
-        log("the session bus refused the connection")
+        log("the $title refused the connection")
         c.close()
         return .None
     }
@@ -367,7 +375,11 @@ priv fn BusClient.hello(mut c: BusClient, deadline: u64) -> bool needs { std.sys
     loop {
         c.fill()
         while c.next_msg() is .Some(m) {
-            if m.kind == DBUS_RETURN && m.reply_to == serial { return true }
+            if m.kind == DBUS_RETURN && m.reply_to == serial {
+                let r = std.bytes.Reader.new(m.body)
+                c.own = bus_str(mut r) ?? ""
+                return true
+            }
             if m.kind == DBUS_ERROR && m.reply_to == serial { return false }
         }
         c.flush()
@@ -384,7 +396,7 @@ pub fn BusClient.close(move c: BusClient) needs { std.sys.Net } {
 }
 
 pub fn BusClient.lose(mut c: BusClient, why: str) needs { std.sys.Stdio } {
-    if !c.closed { log("the tray lost the session bus: $why") }
+    if !c.closed { log("lost the ${c.title}: $why") }
     c.closed = true
 }
 
@@ -394,6 +406,14 @@ pub fn BusClient.post(mut c: BusClient, move m: BusMsg) -> u32 needs { std.sys.S
     if !c.closed { c.tx.push_bytes(m.encode()) }
     if c.tx.len() > BUS_MAX_BACKLOG { c.lose("it stopped reading") }
     c.serial
+}
+
+/// Sends the answer to `call`, unless the caller wants none.
+pub fn BusClient.answer(mut c: BusClient, call: BusMsg, move reply: BusReply) needs { std.sys.Stdio } {
+    if (call.flags & DBUS_NO_REPLY) != 0 { return }
+    let kind = if reply.error.is_empty() { DBUS_RETURN } else { DBUS_ERROR }
+    let BusReply { error, sig, body } = move reply
+    let _ = c.post(BusMsg { kind, flags: DBUS_NO_REPLY, reply_to: call.serial, dest: call.sender.clone(), error: move error, sig: move sig, body: move body })
 }
 
 pub fn BusClient.call_bus(mut c: BusClient, member: str, sig: str, move body: Vec<u8>) -> u32 needs { std.sys.Stdio } {

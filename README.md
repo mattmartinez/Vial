@@ -21,6 +21,8 @@ Each vial holds one profile. The blood level shows the share of memory in use. T
 
 More than three profiles shrink into rows with running machines first. Hover over a small vial to see its full name and memory use. Use **+** to create a profile. Use **SSH** to open a guest shell in your terminal. Use the machine buttons to start, stop, or restart a profile. Use the button beside a container to start or stop it.
 
+Press `Tab` to move through the panel in reading order. Press `Space` or `Enter` to use the highlighted item. Orca on Linux and VoiceOver on macOS can read every machine, number, container, button, and text field. They also speak the result of each command.
+
 On Linux, the panel requires a Wayland desktop. The flask requires a bar that shows system tray icons. GNOME requires the AppIndicator extension. Without a tray, closing the window quits the panel. The panel logs to `~/.local/state/vial/panel.log` on Linux and to `~/Library/Logs/vial-panel.log` on macOS.
 
 ## Requirements

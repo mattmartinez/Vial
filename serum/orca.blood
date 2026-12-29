@@ -1,0 +1,675 @@
+/// Hands the panel's parts to Orca, and to every other program that reads windows through AT-SPI on Linux.
+namespace serum
+
+priv const SPI_PROGRAM: str = "/org/a11y/atspi/accessible/root"
+priv const SPI_WINDOW: str = "/org/a11y/atspi/accessible/window"
+/// The path of a part ends with its number.
+priv const SPI_PART: str = "/org/a11y/atspi/accessible/part/"
+priv const SPI_NOWHERE: str = "/org/a11y/atspi/null"
+priv const SPI_CACHE: str = "/org/a11y/atspi/cache"
+
+priv const SPI_REGISTRY: str = "org.a11y.atspi.Registry"
+priv const SPI_SOCKET: str = "org.a11y.atspi.Socket"
+priv const SPI_ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+priv const SPI_APPLICATION: str = "org.a11y.atspi.Application"
+priv const SPI_COMPONENT: str = "org.a11y.atspi.Component"
+priv const SPI_ACTION: str = "org.a11y.atspi.Action"
+priv const SPI_TEXT: str = "org.a11y.atspi.Text"
+priv const SPI_OBJECT_EVENT: str = "org.a11y.atspi.Event.Object"
+priv const SPI_WINDOW_EVENT: str = "org.a11y.atspi.Event.Window"
+
+/// Roles and states by their numbers in AT-SPI.
+priv const ROLE_FRAME: u32 = 23
+priv const ROLE_LABEL: u32 = 29
+priv const ROLE_BUTTON: u32 = 43
+priv const ROLE_RADIO_BUTTON: u32 = 44
+priv const ROLE_APPLICATION: u32 = 75
+priv const ROLE_ENTRY: u32 = 79
+
+priv const IS_ACTIVE: u64 = 1
+priv const IS_CHECKED: u64 = 4
+priv const IS_EDITABLE: u64 = 7
+priv const IS_ENABLED: u64 = 8
+priv const IS_FOCUSABLE: u64 = 11
+priv const IS_FOCUSED: u64 = 12
+priv const IS_SENSITIVE: u64 = 24
+priv const IS_SHOWING: u64 = 25
+priv const IS_SINGLE_LINE: u64 = 26
+priv const IS_VISIBLE: u64 = 30
+priv const IS_INVALID: u64 = 36
+priv const IS_SELECTABLE_TEXT: u64 = 38
+priv const IS_CHECKABLE: u64 = 41
+
+priv const LAYER_WIDGET: u32 = 3
+priv const SPI_SPEAK_NOW: i32 = 2
+
+/// A part that a screen reader wants to move to, and maybe also to press.
+@derive(Copy, Eq)
+pub struct Wish { pub target: Target, pub press: bool }
+
+/// A part, and the number that stands for it as long as it stays.
+priv struct Known { id: u64, part: Part }
+
+/// Something a screen reader can ask about.
+@derive(Copy, Eq)
+priv enum Thing {
+    Program
+    Window
+    Part { index: u64 }
+}
+
+/// What an event carries.
+priv enum Load {
+    None
+    Text { text: str }
+    Link { path: str }
+}
+
+/// An event in the words of AT-SPI, where `a` and `b` mean something else in each one.
+priv struct Event {
+    path: str
+    iface: str = SPI_OBJECT_EVENT
+    what: str
+    detail: str = ""
+    a: i32 = 0
+    b: i32 = 0
+    load: Load = .None
+}
+
+/// The connection to the bus of the screen readers, and what they know about the panel.
+pub linear struct Orca {
+    bus: BusClient
+    known: Vec<Known>
+    next_id: u64
+    /// The number of the part where the screen reader stands, or 0.
+    focus: u64
+    shown: bool
+    active: bool
+    welcome: u32
+    /// The object above the program, once the desktop has taken it in.
+    desktop: (str, str)
+    /// The number that the desktop gave the program.
+    number: i32
+    wishes: Vec<Wish>
+}
+
+/// Joins the bus at `address`. Waits up to two seconds for it.
+pub fn Orca.start(address: str) -> Option<Orca> needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let path = bus_socket(address)?
+    let made = (try std.sys.Unix.connect(path)).ok()
+    let .Some(sock) = move made else {
+        log("no screen reader answers at $path")
+        return .None
+    }
+    let o = Orca.open(move sock)?
+    log("a screen reader reads the panel")
+    .Some(move o)
+}
+
+/// Signs in on a connected socket and introduces the program.
+pub fn Orca.open(move sock: std.os.Fd) -> Option<Orca> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let bus = BusClient.open(move sock, "bus of the screen reader", std.sys.Clock.now() + BUS_CONNECT_NS)?
+    let w = BusWriter.new()
+    put_link(mut w, bus.own, SPI_PROGRAM)
+    let welcome = bus.post(BusMsg { kind: DBUS_CALL, path: SPI_PROGRAM, iface: SPI_SOCKET, member: "Embed", dest: SPI_REGISTRY, sig: "(so)", body: w.finish() })
+    .Some(Orca { bus: move bus, known: [], next_id: 1, focus: 0, shown: false, active: false, welcome, desktop: ("", SPI_NOWHERE), number: 0, wishes: [] })
+}
+
+pub fn Orca.fd(o: Orca) -> i32 { o.bus.fd() }
+pub fn Orca.is_open(o: Orca) -> bool { o.bus.is_open() }
+pub fn Orca.has_pending_writes(o: Orca) -> bool { o.bus.has_pending_writes() }
+pub fn Orca.flush(mut o: Orca) needs { std.sys.Net, std.sys.Stdio } { o.bus.flush() }
+
+pub fn Orca.close(move o: Orca) needs { std.sys.Net } {
+    let Orca { bus, .. } = move o
+    bus.close()
+}
+
+/// Answers whatever the screen reader asked, without blocking. Returns what it wants done since the last call.
+pub fn Orca.pump(mut o: Orca) -> Vec<Wish> needs { std.sys.Net, std.sys.Stdio } {
+    o.bus.fill()
+    while o.bus.next_msg() is .Some(m) {
+        if m.kind == DBUS_CALL {
+            let reply = o.reply_to(m)
+            o.bus.answer(m, move reply)
+        }
+        if m.kind == DBUS_RETURN && m.reply_to == o.welcome && m.sig == "(so)" {
+            let r = std.bytes.Reader.new(m.body)
+            o.desktop = (bus_str(mut r) ?? "", bus_str(mut r) ?? SPI_NOWHERE)
+        }
+    }
+    o.bus.flush()
+    std.mem.take(mut o.wishes)
+}
+
+priv fn put_link(mut w: BusWriter, owner: str, path: str) {
+    w.align(8)
+    w.put_str(owner)
+    w.put_str(path)
+}
+
+priv fn put_int(mut w: BusWriter, n: u64) { w.put_i32(n.to_i32()) }
+
+priv fn put_nothing(mut w: BusWriter, align: u64) {
+    let none = w.open_array(align)
+    w.close_array(none)
+}
+
+/// Encodes an object of this program. An empty path stands for no object.
+priv fn Orca.put_own(o: Orca, mut w: BusWriter, path: str) {
+    if path.is_empty() { put_link(mut w, "", SPI_NOWHERE) } else { put_link(mut w, o.bus.own, path) }
+}
+
+priv fn Orca.path_of(o: Orca, t: Thing) -> str {
+    match t {
+        .Program => SPI_PROGRAM,
+        .Window => SPI_WINDOW,
+        .Part { index } => "$SPI_PART${o.known[index].id}",
+    }
+}
+
+priv fn Orca.find(o: Orca, path: str) -> Option<Thing> {
+    if path == SPI_PROGRAM { return .Some(.Program) }
+    if !o.shown { return .None }
+    if path == SPI_WINDOW { return .Some(.Window) }
+    if !path.starts_with(SPI_PART) { return .None }
+    let id = std.num.parse_u64(path[SPI_PART.len()..]) ?? 0
+    for i in 0..o.known.len() { if o.known[i].id == id { return .Some(.Part { index: i }) } }
+    .None
+}
+
+priv fn Orca.child_count(o: Orca, t: Thing) -> u64 {
+    match t {
+        .Program => if o.shown { 1 } else { 0 },
+        .Window => o.known.len(),
+        .Part { .. } => 0,
+    }
+}
+
+priv fn Orca.child(o: Orca, t: Thing, index: u64) -> str { if t == .Program { SPI_WINDOW } else { o.path_of(.Part { index }) } }
+
+priv fn Orca.role(o: Orca, t: Thing) -> (u32, str) {
+    match t {
+        .Program => (ROLE_APPLICATION, "application"),
+        .Window => (ROLE_FRAME, "frame"),
+        .Part { index } => match o.known[index].part.role {
+            .Text => (ROLE_LABEL, "label"),
+            .Button => (ROLE_BUTTON, "button"),
+            .Choice => (ROLE_RADIO_BUTTON, "radio button"),
+            .Input => (ROLE_ENTRY, "entry"),
+        },
+    }
+}
+
+priv fn Orca.interfaces(o: Orca, t: Thing) -> Vec<str> {
+    match t {
+        .Program => [SPI_ACCESSIBLE, SPI_APPLICATION],
+        .Window => [SPI_ACCESSIBLE, SPI_COMPONENT],
+        .Part { index } => match o.known[index].part.role {
+            .Text => [SPI_ACCESSIBLE, SPI_COMPONENT],
+            .Button | .Choice => [SPI_ACCESSIBLE, SPI_COMPONENT, SPI_ACTION],
+            .Input => [SPI_ACCESSIBLE, SPI_COMPONENT, SPI_TEXT],
+        },
+    }
+}
+
+priv fn Orca.states(o: Orca, t: Thing) -> Vec<u64> {
+    let on: Vec<u64> = [IS_SHOWING, IS_VISIBLE]
+    let .Part { index } = t else {
+        for s in [IS_ENABLED, IS_SENSITIVE] { on.push(s) }
+        if t == .Window && o.active { on.push(IS_ACTIVE) }
+        return on
+    }
+    let part = o.known[index].part.clone()
+    if part.enabled { for s in [IS_ENABLED, IS_SENSITIVE] { on.push(s) } }
+    if part.role != .Text {
+        on.push(IS_FOCUSABLE)
+        if o.active && o.known[index].id == o.focus { on.push(IS_FOCUSED) }
+    }
+    if part.role == .Choice {
+        on.push(IS_CHECKABLE)
+        if part.chosen { on.push(IS_CHECKED) }
+    }
+    if part.role == .Input {
+        for s in [IS_EDITABLE, IS_SINGLE_LINE, IS_SELECTABLE_TEXT] { on.push(s) }
+        if !part.hint.is_empty() { on.push(IS_INVALID) }
+    }
+    on
+}
+
+/// Where `t` lies in the window. A window on Wayland does not know its place on the screen.
+priv fn Orca.place(o: Orca, t: Thing) -> Rect {
+    if t is .Part { index } { o.known[index].part.at } else { Rect { x: 0.0, y: 0.0, w: PANEL_W, h: PANEL_H } }
+}
+
+priv fn rounded(v: f64) -> i32 { std.f64.round(v).to_i64().to_i32() }
+
+priv fn Rect.edges(r: Rect) -> [i32; 4] { [rounded(r.x), rounded(r.y), rounded(r.w), rounded(r.h)] }
+
+priv fn Orca.reply_to(mut o: Orca, m: BusMsg) -> BusReply {
+    if m.iface == PEER_IFACE && m.member == "Ping" { return BusReply {} }
+    let w = BusWriter.new()
+    if m.path == SPI_CACHE && m.member == "GetItems" {
+        // Nothing to hand out in advance. A screen reader then asks for each thing.
+        put_nothing(mut w, 8)
+        return BusReply.of("a((so)(so)(so)iiassusau)", move w)
+    }
+    let .Some(t) = o.find(m.path) else { return BusReply.fault(ERR_OBJECT, "No object at ${m.path}") }
+    if m.iface == PROPS_IFACE { return o.property_call(t, m) }
+    if !o.interfaces(t).contains(m.iface) { return BusReply.fault(ERR_INTERFACE, "No interface ${m.iface}") }
+    let r = std.bytes.Reader.new(m.body)
+    let sig = if m.iface == SPI_ACCESSIBLE { o.describe(t, m.member, mut r, mut w) }
+        else if m.iface == SPI_COMPONENT { o.locate(t, m.member, mut r, mut w) }
+        else if m.iface == SPI_ACTION { o.act(t, m.member, mut w) }
+        else if m.iface == SPI_TEXT { o.read_text(t, m.member, mut r, mut w) }
+        else { "" }
+    if sig.is_empty() { BusReply.fault(ERR_METHOD, "No method ${m.member} with these arguments") } else { BusReply.of(sig, move w) }
+}
+
+/// Answers a question about what `t` is. Returns the signature of the answer, or nothing for a question it does not know.
+priv fn Orca.describe(o: Orca, t: Thing, what: str, mut r: std.bytes.Reader, mut w: BusWriter) -> str {
+    match what {
+        "GetChildAtIndex" => {
+            let i = bus_i32(mut r) ?? -1
+            o.put_own(mut w, if i >= 0 && i.to_u64() < o.child_count(t) { o.child(t, i.to_u64()) } else { "" })
+            "(so)"
+        },
+        "GetChildren" => {
+            let list = w.open_array(8)
+            for i in 0..o.child_count(t) { o.put_own(mut w, o.child(t, i)) }
+            w.close_array(list)
+            "a(so)"
+        },
+        "GetIndexInParent" => {
+            w.put_i32(match t {
+                .Program => -1,
+                .Window => 0,
+                .Part { index } => index.to_i32(),
+            })
+            "i"
+        },
+        "GetRelationSet" => {
+            put_nothing(mut w, 8)
+            "a(ua(so))"
+        },
+        "GetRole" => {
+            w.put_u32(o.role(t).0)
+            "u"
+        },
+        "GetRoleName" | "GetLocalizedRoleName" => {
+            w.put_str(o.role(t).1)
+            "s"
+        },
+        "GetState" => {
+            let bits: u64 = 0
+            for s in o.states(t) { bits |= 1u64 << s }
+            let list = w.open_array(4)
+            w.put_u32((bits & 0xffffffff).to_u32())
+            w.put_u32((bits >> 32).to_u32())
+            w.close_array(list)
+            "au"
+        },
+        "GetAttributes" => {
+            put_nothing(mut w, 8)
+            "a{ss}"
+        },
+        "GetApplication" => {
+            o.put_own(mut w, SPI_PROGRAM)
+            "(so)"
+        },
+        "GetInterfaces" => {
+            let list = w.open_array(4)
+            for name in o.interfaces(t) { w.put_str(name) }
+            w.close_array(list)
+            "as"
+        },
+        _ => "",
+    }
+}
+
+/// Answers a question about where `t` lies, or moves the keyboard focus there.
+priv fn Orca.locate(mut o: Orca, t: Thing, what: str, mut r: std.bytes.Reader, mut w: BusWriter) -> str {
+    let at = o.place(t).edges()
+    match what {
+        "Contains" | "GetAccessibleAtPoint" => {
+            let x = bus_i32(mut r) ?? -1
+            let y = bus_i32(mut r) ?? -1
+            if what == "Contains" {
+                w.put_bool(o.place(t).has(x.to_f64(), y.to_f64()))
+                return "b"
+            }
+            let found = ""
+            for i in 0..o.known.len() { if o.known[i].part.at.has(x.to_f64(), y.to_f64()) { found = o.path_of(.Part { index: i }) } }
+            o.put_own(mut w, found)
+            "(so)"
+        },
+        "GetExtents" => {
+            w.align(8)
+            for v in at { w.put_i32(v) }
+            "(iiii)"
+        },
+        "GetPosition" => {
+            for v in at[..2] { w.put_i32(v) }
+            "ii"
+        },
+        "GetSize" => {
+            for v in at[2..] { w.put_i32(v) }
+            "ii"
+        },
+        "GetLayer" => {
+            w.put_u32(LAYER_WIDGET)
+            "u"
+        },
+        "GrabFocus" => {
+            w.put_bool(o.wish(t, false))
+            "b"
+        },
+        _ => "",
+    }
+}
+
+/// Remembers what the screen reader wants done with `t`. Returns whether that is possible.
+priv fn Orca.wish(mut o: Orca, t: Thing, press: bool) -> bool {
+    let .Part { index } = t else { return false }
+    let part = o.known[index].part.clone()
+    if part.target == .Nothing || !part.enabled { return false }
+    o.wishes.push(Wish { target: part.target, press })
+    true
+}
+
+/// Answers a question about the one thing that a button or a machine can do, or does it.
+priv fn Orca.act(mut o: Orca, t: Thing, what: str, mut w: BusWriter) -> str {
+    match what {
+        "GetName" | "GetLocalizedName" => {
+            w.put_str("click")
+            "s"
+        },
+        "GetDescription" | "GetKeyBinding" => {
+            w.put_str("")
+            "s"
+        },
+        "GetActions" => {
+            let list = w.open_array(8)
+            w.align(8)
+            for word in ["click", "", ""] { w.put_str(word) }
+            w.close_array(list)
+            "a(sss)"
+        },
+        "DoAction" => {
+            w.put_bool(o.wish(t, true))
+            "b"
+        },
+        _ => "",
+    }
+}
+
+/// The place of character `n` in a text of `end` characters. Any number below zero stands for the end.
+priv fn clip_text(n: i32, end: u64) -> u64 { if n < 0 { end } else { std.num.min(n.to_u64(), end) } }
+
+/// Answers a question about the text in a field, which holds single-byte characters only.
+priv fn Orca.read_text(o: Orca, t: Thing, what: str, mut r: std.bytes.Reader, mut w: BusWriter) -> str {
+    let .Part { index } = t else { return "" }
+    let part = o.known[index].part.clone()
+    let end = part.text.len()
+    let at = clip_text(bus_i32(mut r) ?? 0, end)
+    match what {
+        "GetText" => {
+            let to = std.num.max(clip_text(bus_i32(mut r) ?? -1, end), at)
+            w.put_str(part.text[at..to])
+            "s"
+        },
+        "GetStringAtOffset" | "GetTextAtOffset" => {
+            // One character, or everything, because a field holds a single word.
+            let (from, to) = if bus_u32(mut r) == .Some(0) { (at, std.num.min(at + 1, end)) } else { (0u64, end) }
+            w.put_str(part.text[from..to])
+            put_int(mut w, from)
+            put_int(mut w, to)
+            "sii"
+        },
+        "GetCharacterAtOffset" => {
+            w.put_i32(if at < end { std.bytes.of_str(part.text)[at].to_i32() } else { 0 })
+            "i"
+        },
+        "GetNSelections" => {
+            put_int(mut w, if part.from < part.to { 1 } else { 0 })
+            "i"
+        },
+        "GetSelection" => {
+            put_int(mut w, part.from)
+            put_int(mut w, part.to)
+            "ii"
+        },
+        "GetCharacterExtents" | "GetRangeExtents" => {
+            for v in part.at.edges() { w.put_i32(v) }
+            "iiii"
+        },
+        "GetAttributes" | "GetAttributeRun" => {
+            put_nothing(mut w, 8)
+            put_int(mut w, 0)
+            put_int(mut w, end)
+            "a{ss}ii"
+        },
+        "GetDefaultAttributes" | "GetDefaultAttributeSet" => {
+            put_nothing(mut w, 8)
+            "a{ss}"
+        },
+        "SetCaretOffset" | "AddSelection" | "RemoveSelection" | "SetSelection" => {
+            w.put_bool(false)
+            "b"
+        },
+        _ => "",
+    }
+}
+
+priv fn property_list(iface: str) -> Vec<str> {
+    if iface == SPI_ACCESSIBLE { return ["Name", "Description", "Parent", "ChildCount", "Locale", "AccessibleId", "HelpText"] }
+    if iface == SPI_APPLICATION { return ["ToolkitName", "Version", "ToolkitVersion", "AtspiVersion", "Id"] }
+    if iface == SPI_ACTION { return ["NActions"] }
+    if iface == SPI_TEXT { ["CharacterCount", "CaretOffset"] } else { [] }
+}
+
+priv fn Orca.property_call(mut o: Orca, t: Thing, m: BusMsg) -> BusReply {
+    let r = std.bytes.Reader.new(m.body)
+    let iface = bus_str(mut r) ?? ""
+    if !o.interfaces(t).contains(iface) { return BusReply.fault(ERR_INTERFACE, "No interface $iface") }
+    let w = BusWriter.new()
+    if m.member == "GetAll" {
+        let all = w.open_array(8)
+        for name in property_list(iface) {
+            w.align(8)
+            w.put_str(name)
+            o.put_property(t, name, mut w)
+        }
+        w.close_array(all)
+        return BusReply.of("a{sv}", move w)
+    }
+    let name = bus_str(mut r) ?? ""
+    if !property_list(iface).contains(name) { return BusReply.fault(ERR_PROPERTY, "No property $name") }
+    if m.member == "Get" {
+        o.put_property(t, name, mut w)
+        return BusReply.of("v", move w)
+    }
+    // The desktop numbers its programs.
+    if name != "Id" || bus_sig(mut r) != .Some("i") { return BusReply.fault(ERR_READ_ONLY, "$name is read-only") }
+    o.number = bus_i32(mut r) ?? 0
+    BusReply {}
+}
+
+priv fn Orca.put_property(o: Orca, t: Thing, name: str, mut w: BusWriter) {
+    let part = if t is .Part { index } { o.known[index].part.clone() } else { Part { key: "", role: .Text, name: "Vial", at: o.place(t) } }
+    match name {
+        "Name" => w.put_str_variant("s", part.name),
+        "Description" | "HelpText" => w.put_str_variant("s", part.hint),
+        "AccessibleId" => w.put_str_variant("s", part.key),
+        "Locale" => w.put_str_variant("s", "en_US"),
+        "ToolkitName" => w.put_str_variant("s", "Vial"),
+        "Version" | "ToolkitVersion" => w.put_str_variant("s", ""),
+        "AtspiVersion" => w.put_str_variant("s", "2.1"),
+        "Parent" => {
+            w.put_sig("(so)")
+            match t {
+                .Program => put_link(mut w, o.desktop.0, o.desktop.1),
+                .Window => o.put_own(mut w, SPI_PROGRAM),
+                .Part { .. } => o.put_own(mut w, SPI_WINDOW),
+            }
+        },
+        _ => {
+            w.put_sig("i")
+            w.put_i32(match name {
+                "ChildCount" => o.child_count(t).to_i32(),
+                "CharacterCount" => part.text.len().to_i32(),
+                "CaretOffset" => part.to.to_i32(),
+                "NActions" => 1,
+                _ => o.number,
+            })
+        },
+    }
+}
+
+priv fn Orca.report(mut o: Orca, e: Event) needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(e.detail)
+    w.put_i32(e.a)
+    w.put_i32(e.b)
+    match e.load {
+        .None => {
+            w.put_sig("i")
+            w.put_i32(0)
+        },
+        .Text { text } => w.put_str_variant("s", text),
+        .Link { path } => {
+            w.put_sig("(so)")
+            o.put_own(mut w, path)
+        },
+    }
+    put_nothing(mut w, 8)
+    let _ = o.bus.post(BusMsg { kind: DBUS_SIGNAL, flags: DBUS_NO_REPLY, path: e.path.clone(), iface: e.iface.clone(), member: e.what.clone(), sig: "siiva{sv}", body: w.finish() })
+}
+
+priv fn Orca.report_state(mut o: Orca, path: str, state: str, on: bool) needs { std.sys.Stdio } {
+    o.report(Event { path: path.clone(), what: "StateChanged", detail: state.clone(), a: if on { 1 } else { 0 } })
+}
+
+/// Takes note of whether the window is open.
+pub fn Orca.show(mut o: Orca, on: bool) needs { std.sys.Stdio } {
+    if on == o.shown { return }
+    if !on { o.activate(false) }
+    o.shown = on
+    o.report(Event { path: SPI_PROGRAM, what: "ChildrenChanged", detail: if on { "add" } else { "remove" }, load: .Link { path: SPI_WINDOW } })
+    o.report(Event { path: SPI_WINDOW, iface: SPI_WINDOW_EVENT, what: if on { "Create" } else { "Destroy" } })
+    if !on {
+        o.known = []
+        o.focus = 0
+    }
+}
+
+/// Takes note of whether the window has the keyboard.
+pub fn Orca.activate(mut o: Orca, on: bool) needs { std.sys.Stdio } {
+    if on == o.active || !o.shown { return }
+    if !on { o.report_focus(false) }
+    o.active = on
+    o.report(Event { path: SPI_WINDOW, iface: SPI_WINDOW_EVENT, what: if on { "Activate" } else { "Deactivate" } })
+    o.report_state(SPI_WINDOW, "active", on)
+    if on { o.report_focus(true) }
+}
+
+priv fn Orca.report_focus(mut o: Orca, on: bool) needs { std.sys.Stdio } {
+    let at: Option<str> = .None
+    for i in 0..o.known.len() { if o.known[i].id == o.focus { at = .Some(o.path_of(.Part { index: i })) } }
+    if at is .Some(path) { o.report_state(path, "focused", on) }
+}
+
+priv fn Orca.report_name(mut o: Orca, path: str, name: str) needs { std.sys.Stdio } {
+    o.report(Event { path: path.clone(), what: "PropertyChange", detail: "accessible-name", load: .Text { text: name.clone() } })
+}
+
+/// A name without its numbers.
+priv fn words(name: str) -> str {
+    let out = ""
+    for c: u32 in name.chars() { if c < '0' || c > '9' { std.text.push_char(mut out, std.text.Char(c)) } }
+    out
+}
+
+/// Reports what is different about a part that stays.
+priv fn Orca.report_part(mut o: Orca, id: u64, was: Part, is: Part) needs { std.sys.Stdio } {
+    let path = "$SPI_PART$id"
+    // The machine where the reader stands changes its load every few seconds, and Orca would read it aloud each time.
+    if was.name != is.name && !(id == o.focus && words(was.name) == words(is.name)) { o.report_name(path, is.name) }
+    if was.hint != is.hint {
+        o.report(Event { path: path.clone(), what: "PropertyChange", detail: "accessible-description", load: .Text { text: is.hint.clone() } })
+        o.report_state(path, "invalid-entry", !is.hint.is_empty())
+    }
+    if was.enabled != is.enabled {
+        o.report_state(path, "enabled", is.enabled)
+        o.report_state(path, "sensitive", is.enabled)
+    }
+    if was.chosen != is.chosen { o.report_state(path, "checked", is.chosen) }
+    if was.text != is.text { o.report_edit(path, was.text, is.text) }
+    if was.to != is.to || was.text != is.text { o.report(Event { path: path.clone(), what: "TextCaretMoved", a: is.to.to_i32() }) }
+    if (was.from < was.to || is.from < is.to) && (was.from != is.from || was.to != is.to) { o.report(Event { path: path.clone(), what: "TextSelectionChanged" }) }
+}
+
+/// Reports which characters left a field and which ones came.
+priv fn Orca.report_edit(mut o: Orca, path: str, was: str, is: str) needs { std.sys.Stdio } {
+    let (a, b) = (std.bytes.of_str(was), std.bytes.of_str(is))
+    let least = std.num.min(a.len(), b.len())
+    let front: u64 = 0
+    while front < least && a[front] == b[front] { front += 1 }
+    let back: u64 = 0
+    while back < least - front && a[a.len() - 1 - back] == b[b.len() - 1 - back] { back += 1 }
+    for (what, text) in [("delete", was.clone()), ("insert", is.clone())] {
+        let end = text.len() - back
+        if end > front { o.report(Event { path: path.clone(), what: "TextChanged", detail: what.clone(), a: front.to_i32(), b: (end - front).to_i32(), load: .Text { text: text[front..end].clone() } }) }
+    }
+}
+
+/// Brings the screen reader up to date with what the panel shows. A part that stays keeps its number.
+pub fn Orca.update(mut o: Orca, p: Panel) needs { std.sys.Stdio } {
+    let old = std.mem.take(mut o.known)
+    let from = earlier([k.part.key.clone() for k in old], p.parts)
+    for i in 0..from.len() {
+        let id = if from[i] is .Some(k) { old[k].id } else { std.mem.replace(mut o.next_id, o.next_id + 1) }
+        o.known.push(Known { id, part: p.parts[i].clone() })
+    }
+    o.report_moves([k.id for k in old], from)
+    for i in 0..from.len() {
+        if from[i] is .Some(k) && old[k].part != p.parts[i] { o.report_part(old[k].id, old[k].part, p.parts[i]) }
+    }
+    o.move_focus(p.standing())
+}
+
+/// Reports which parts went and which ones came. A part that moved forward does both, because AT-SPI has no word for moving.
+priv fn Orca.report_moves(mut o: Orca, old: Vec<u64>, from: Vec<Option<u64>>) needs { std.sys.Stdio } {
+    let stays: Vec<bool> = [false for _ in old]
+    let came: Vec<u64> = []
+    let last: u64 = 0
+    for i in 0..from.len() {
+        if from[i] is .Some(k) && k >= last {
+            stays[k] = true
+            last = k
+        } else { came.push(i) }
+    }
+    let at: i32 = 0
+    for k in 0..old.len() {
+        if stays[k] { at += 1 } else { o.report(Event { path: SPI_WINDOW, what: "ChildrenChanged", detail: "remove", a: at, load: .Link { path: "$SPI_PART${old[k]}" } }) }
+    }
+    for i in came { o.report(Event { path: SPI_WINDOW, what: "ChildrenChanged", detail: "add", a: i.to_i32(), load: .Link { path: o.path_of(.Part { index: i }) } }) }
+}
+
+/// Takes note of the part where the reader stands from now on.
+priv fn Orca.move_focus(mut o: Orca, key: str) needs { std.sys.Stdio } {
+    let focus: u64 = 0
+    for k in o.known { if k.part.key == key { focus = k.id } }
+    if focus == o.focus { return }
+    if o.active { o.report_focus(false) }
+    let left = std.mem.replace(mut o.focus, focus)
+    if o.active { o.report_focus(true) }
+    // Nobody heard yet how its numbers changed while the reader stood there.
+    for i in 0..o.known.len() { if o.known[i].id == left { o.report_name(o.path_of(.Part { index: i }), o.known[i].part.name.clone()) } }
+}
+
+/// Speaks `text` at once, unless a field already says it about itself.
+pub fn Orca.announce(mut o: Orca, text: str) needs { std.sys.Stdio } {
+    for k in o.known { if k.part.hint == text { return } }
+    if o.shown { o.report(Event { path: SPI_WINDOW, what: "Announcement", a: SPI_SPEAK_NOW, load: .Text { text: text.clone() } }) }
+}

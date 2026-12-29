@@ -1,0 +1,320 @@
+/// Plays a screen reader that asks the panel questions and listens to what it reports.
+namespace serum
+
+priv const TEST_HOME: str = "/org/a11y/atspi/accessible/"
+priv const TEST_ACCESSIBLE: str = "org.a11y.atspi.Accessible"
+priv const TEST_COMPONENT: str = "org.a11y.atspi.Component"
+priv const TEST_ACTION: str = "org.a11y.atspi.Action"
+priv const TEST_TEXT: str = "org.a11y.atspi.Text"
+priv const TEST_PROPS: str = "org.freedesktop.DBus.Properties"
+
+/// Signs the panel in as `:1.7`, with the replies of the bus already waiting in the socket.
+priv fn orca_on(move sock: std.os.Fd, peer: std.os.Fd) -> Option<Orca> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
+    let _ = try std.sys.Net.send(peer, std.bytes.of_str("OK 0123456789abcdef\r\n"))
+    let _ = bus_send(peer, BusMsg { kind: 2, serial: 1, reply_to: 1, sender: TEST_BUS, sig: "s", body: bus_strings([":1.7"]) })
+    let made = Orca.open(move sock)
+    if move made is .Some(o) {
+        o.flush()
+        let sent = bus_inbox(peer)
+        assert sent.len() == 2 && sent[0].member == "Hello" && sent[1].member == "Embed" && sent[1].dest == "org.a11y.atspi.Registry"
+        assert link_of(sent[1].body) == (":1.7", "root")
+        let w = BusWriter.new()
+        for s in [":1.0", "/desktop"] { w.put_str(s) }
+        assert bus_send(peer, BusMsg { kind: 2, serial: 2, reply_to: sent[1].serial, sender: ":1.0", sig: "(so)", body: w.finish() })
+        return .Some(move o)
+    }
+    .None
+}
+
+priv fn short(path: str) -> str { path.replace(TEST_HOME, "") }
+
+priv fn link_of(body: Vec<u8>) -> (str, str) {
+    let r = std.bytes.Reader.new(body)
+    (bus_str(mut r) ?? "?", short(bus_str(mut r) ?? "?"))
+}
+
+/// An event in one line, such as `part/4 StateChanged focused 1 0`.
+priv fn told(m: BusMsg) -> str {
+    assert m.kind == 4 && m.sig == "siiva{sv}" && bus_fits(m.sig, m.body)
+    let r = std.bytes.Reader.new(m.body)
+    let detail = bus_str(mut r) ?? "?"
+    let a = bus_i32(mut r) ?? -9
+    let b = bus_i32(mut r) ?? -9
+    let value = match bus_sig(mut r) ?? "?" {
+        "s" => " '${bus_str(mut r) ?? "?"}'",
+        "(so)" => {
+            let _ = bus_align(mut r, 8)
+            assert bus_str(mut r) == .Some(":1.7")
+            " ${short(bus_str(mut r) ?? "?")}"
+        },
+        _ => "",
+    }
+    "${short(m.path)} ${m.member}${if detail.is_empty() { "" } else { " $detail" }} $a $b$value"
+}
+
+/// What the panel reported since the last time.
+priv fn heard(mut o: Orca, peer: std.os.Fd) -> Vec<str> needs { std.sys.Net, std.sys.Stdio } {
+    o.flush()
+    [told(m) for m in bus_inbox(peer)]
+}
+
+/// Asks one question about the object at `path` and returns the answer.
+priv fn ask_orca(mut o: Orca, peer: std.os.Fd, path: str, iface: str, member: str, sig: str, move body: Vec<u8>) -> BusMsg needs { std.sys.Net, std.sys.Stdio } {
+    let _ = heard(mut o, peer)
+    let m = BusMsg { kind: 1, serial: 77, path: "$TEST_HOME$path", iface: iface.clone(), member: member.clone(), sender: ":1.5", sig: sig.clone(), body: move body }
+    assert bus_send(peer, m)
+    let _ = o.pump()
+    let got = bus_inbox(peer)
+    assert got.len() == 1
+    let reply = got.pop() ?? BusMsg { kind: 0 }
+    assert reply.reply_to == 77 && reply.dest == ":1.5" && bus_fits(reply.sig, reply.body)
+    reply
+}
+
+priv fn numbers(values: [i32]) -> Vec<u8> {
+    let w = BusWriter.new()
+    for v in values { w.put_i32(v) }
+    w.finish()
+}
+
+/// The numbers or the text in an answer, in one line.
+priv fn plain(m: BusMsg) -> str {
+    if m.kind == 3 { return m.error.replace("org.freedesktop.DBus.Error.", "") }
+    let r = std.bytes.Reader.new(m.body)
+    let sig = if m.sig == "v" { bus_sig(mut r) ?? "?" } else { m.sig.clone() }
+    let words: Vec<str> = []
+    if sig.starts_with("a") {
+        let stop = (bus_u32(mut r) ?? 0).to_u64()
+        let _ = bus_align(mut r, if sig.starts_with("a(") || sig.starts_with("a{") { 8 } else { 4 })
+        let end = r.pos() + stop
+        while r.pos() < end {
+            if sig == "a(so)" {
+                let _ = bus_align(mut r, 8)
+                assert bus_str(mut r) == .Some(":1.7")
+            }
+            words.push(if sig == "au" { "${bus_u32(mut r) ?? 0}" } else { short(bus_str(mut r) ?? "?") })
+        }
+        return std.text.join(words, " ")
+    }
+    if sig.starts_with("(") { let _ = bus_align(mut r, 8) }
+    for c: u32 in sig.chars() {
+        match c {
+            's' | 'o' => words.push(short(bus_str(mut r) ?? "?")),
+            'i' | 'u' | 'b' => words.push("${bus_i32(mut r) ?? -99}"),
+            _ => (),
+        }
+    }
+    std.text.join(words, " ")
+}
+
+priv fn fact(mut o: Orca, peer: std.os.Fd, path: str, iface: str, name: str) -> str needs { std.sys.Net, std.sys.Stdio } {
+    plain(ask_orca(mut o, peer, path, TEST_PROPS, "Get", "ss", bus_strings([iface.clone(), name.clone()])))
+}
+
+/// The states of an object by their numbers in AT-SPI.
+priv fn states_of(mut o: Orca, peer: std.os.Fd, path: str) -> Vec<u64> needs { std.sys.Net, std.sys.Stdio } {
+    let words = plain(ask_orca(mut o, peer, path, TEST_ACCESSIBLE, "GetState", "", [])).split(" ")
+    let on: Vec<u64> = []
+    for i in 0..words.len() { for bit in 0..32 { if (std.num.parse_u64(words[i]) ?? 0) >> bit & 1 == 1 { on.push(i * 32 + bit) } } }
+    on
+}
+
+/// Finds an object by its name, the way a person who listens would.
+priv fn named(mut o: Orca, peer: std.os.Fd, name: str) -> str needs { std.sys.Net, std.sys.Stdio } {
+    for path in plain(ask_orca(mut o, peer, "window", TEST_ACCESSIBLE, "GetChildren", "", [])).split(" ") {
+        if fact(mut o, peer, path, TEST_ACCESSIBLE, "Name") == name { return path.clone() }
+    }
+    "nothing"
+}
+
+test "a screen reader walks through the panel" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let made = orca_on(move sock, peer)
+        let ok = made.is_some()
+        if move made is .Some(o) {
+            assert plain(ask_orca(mut o, peer, "root", TEST_ACCESSIBLE, "GetChildren", "", [])).is_empty()
+            assert fact(mut o, peer, "root", TEST_ACCESSIBLE, "Parent") == ":1.0 /desktop"
+            s.draw(mut p)
+            o.show(true)
+            o.update(p)
+            o.activate(true)
+            let news = heard(mut o, peer)
+            assert news[..3] == ["root ChildrenChanged add 0 0 window", "window Create 0 0", "window ChildrenChanged add 0 0 part/1"]
+            assert news[news.len() - 3..] == ["window Activate 0 0", "window StateChanged active 1 0", "part/4 StateChanged focused 1 0"]
+
+            assert plain(ask_orca(mut o, peer, "root", TEST_ACCESSIBLE, "GetChildAtIndex", "i", numbers([0]))) == ":1.7 window"
+            assert plain(ask_orca(mut o, peer, "window", TEST_ACCESSIBLE, "GetChildAtIndex", "i", numbers([99]))) == " /org/a11y/atspi/null"
+            assert fact(mut o, peer, "window", TEST_ACCESSIBLE, "ChildCount") == "${p.parts.len()}"
+            assert fact(mut o, peer, "window", TEST_ACCESSIBLE, "Parent") == ":1.7 root"
+            let children = plain(ask_orca(mut o, peer, "window", TEST_ACCESSIBLE, "GetChildren", "", [])).split(" ")
+            assert [fact(mut o, peer, c, TEST_ACCESSIBLE, "Name") for c in children] == [part.name.clone() for part in p.parts]
+            for i in 0..children.len() {
+                assert plain(ask_orca(mut o, peer, children[i], TEST_ACCESSIBLE, "GetIndexInParent", "", [])) == "$i"
+                let at = p.parts[i].at
+                assert plain(ask_orca(mut o, peer, "window", TEST_COMPONENT, "GetAccessibleAtPoint", "iiu", numbers([at.cx().to_i64().to_i32(), at.cy().to_i64().to_i32(), 1]))) == ":1.7 ${children[i]}"
+            }
+
+            let web = named(mut o, peer, "web, Running, 50% RAM")
+            assert plain(ask_orca(mut o, peer, web, TEST_ACCESSIBLE, "GetRoleName", "", [])) == "radio button"
+            assert states_of(mut o, peer, web) == [4, 8, 11, 12, 24, 25, 30, 41]
+            let lab = named(mut o, peer, "lab, Stopped")
+            assert states_of(mut o, peer, lab) == [8, 11, 24, 25, 30, 41]
+            assert states_of(mut o, peer, named(mut o, peer, "CPU 40%")) == [8, 24, 25, 30]
+            assert states_of(mut o, peer, "window") == [1, 8, 24, 25, 30]
+            assert plain(ask_orca(mut o, peer, web, TEST_COMPONENT, "GetExtents", "u", numbers([1]))) == "23 115 113 184"
+            assert plain(ask_orca(mut o, peer, web, TEST_ACTION, "GetActions", "", [])) == "click  "
+
+            assert plain(ask_orca(mut o, peer, lab, TEST_COMPONENT, "GrabFocus", "", [])) == "1"
+            assert plain(ask_orca(mut o, peer, lab, TEST_ACTION, "DoAction", "i", numbers([0]))) == "1"
+            assert plain(ask_orca(mut o, peer, named(mut o, peer, "CPU 40%"), TEST_COMPONENT, "GrabFocus", "", [])) == "0"
+            assert o.pump().is_empty()
+            let grab = BusMsg { kind: 1, serial: 5, path: "$TEST_HOME$lab", iface: TEST_COMPONENT, member: "GrabFocus", sender: ":1.5" }
+            let press = BusMsg { kind: 1, serial: 6, path: "$TEST_HOME$lab", iface: TEST_ACTION, member: "DoAction", sender: ":1.5", sig: "i", body: numbers([0]) }
+            assert bus_send(peer, grab) && bus_send(peer, press)
+            let lab_at = Target.Vial { index: 1 }
+            assert o.pump() == [Wish { target: lab_at, press: false }, Wish { target: lab_at, press: true }]
+            o.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+/// The list of parts as a screen reader keeps it, which only ever hears what changed.
+priv struct Mirror { parts: Vec<(str, str)> }
+
+priv fn Mirror.follow(mut m: Mirror, events: Vec<str>, mut o: Orca, peer: std.os.Fd) needs { std.sys.Net, std.sys.Stdio } {
+    for e in events {
+        let words = e.split(" ")
+        if words[1] == "ChildrenChanged" && words[0] == "window" {
+            let i = std.num.parse_u64(words[3]) ?? 99
+            if words[2] == "remove" {
+                assert m.parts[i].0 == words[5]
+                let _ = try m.parts.remove(i)
+            } else { let _ = try m.parts.insert(i, (words[5].clone(), fact(mut o, peer, words[5], TEST_ACCESSIBLE, "Name"))) }
+        }
+        if e.contains("PropertyChange accessible-name") {
+            for i in 0..m.parts.len() { if m.parts[i].0 == words[0] { m.parts[i].1 = e.split("'")[1].clone() } }
+        }
+    }
+}
+
+test "a screen reader that hears only what changed knows the whole panel" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let made = orca_on(move sock, peer)
+        let ok = made.is_some()
+        if move made is .Some(o) {
+            let _ = heard(mut o, peer)
+            o.show(true)
+            let _ = heard(mut o, peer)
+            let m = Mirror { parts: [] }
+            let api = WEB.replace("},{\"name\":\"job\"", "},{\"name\":\"new\",\"id\":\"c0c0c0c0c0c0\",\"state\":\"running\",\"ports\":\"\",\"cpu\":1,\"used\":5},{\"name\":\"job\"")
+            let twin = WEB.replace("ba9876543210", "0123456789ab")
+            let lists: Vec<Vec<str>> = [[WEB, LAB], [LAB, WEB], [LAB.replace("lab", "a"), api, LAB], [twin], [], [LAB, LAB.replace("lab", "b"), LAB.replace("lab", "a")], [WEB]]
+            for machines in lists {
+                let at = p.clock() + 4000.0
+                p.tick(at)
+                p.receive(list(machines), "", at)
+                s.draw(mut p)
+                o.update(p)
+                m.follow(heard(mut o, peer), mut o, peer)
+                assert [q.1.clone() for q in m.parts] == [part.name.clone() for part in p.parts]
+                let paths = plain(ask_orca(mut o, peer, "window", TEST_ACCESSIBLE, "GetChildren", "", []))
+                assert [q.0.clone() for q in m.parts] == paths.split(" ")
+                let seen: Vec<str> = []
+                for q in m.parts {
+                    assert !seen.contains(q.0)
+                    seen.push(q.0.clone())
+                }
+            }
+            o.show(false)
+            let gone = heard(mut o, peer)
+            assert gone[gone.len() - 2..] == ["root ChildrenChanged remove 0 0 window", "window Destroy 0 0"]
+            assert plain(ask_orca(mut o, peer, "window", TEST_ACCESSIBLE, "GetChildren", "", [])) == "UnknownObject"
+            o.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
+
+test "a screen reader follows the focus, the typing, and the news" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        s.draw(mut p)
+        let (sock, peer) = std.sys.Unix.pair_nonblocking()?
+        let made = orca_on(move sock, peer)
+        let ok = made.is_some()
+        if move made is .Some(o) {
+            o.show(true)
+            o.update(p)
+            o.activate(true)
+            let _ = heard(mut o, peer)
+            let web = named(mut o, peer, "web, Running, 50% RAM")
+            let _ = p.receive("", "", 0.0)
+            p.tick(4000.0)
+            p.receive(list([WEB.replace("4096", "5000"), LAB]), "", 4000.0)
+            s.draw(mut p)
+            o.update(p)
+            assert !std.text.join(heard(mut o, peer), " ").contains("web, Running")
+            assert fact(mut o, peer, web, TEST_ACCESSIBLE, "Name") == "web, Running, 61% RAM"
+            p.reach(.New)
+            s.draw(mut p)
+            o.update(p)
+            assert heard(mut o, peer) == ["$web StateChanged focused 0 0", "${named(mut o, peer, "New profile")} StateChanged focused 1 0", "$web PropertyChange accessible-name 0 0 'web, Running, 61% RAM'"]
+
+            let _ = p.use_focus()
+            s.draw(mut p)
+            o.update(p)
+            let news = heard(mut o, peer)
+            let field = named(mut o, peer, "Profile name")
+            assert news[news.len() - 1] == "$field StateChanged focused 1 0"
+            for c: u32 in "bax".chars() { p.text(c, 0.0) }
+            s.draw(mut p)
+            o.update(p)
+            assert heard(mut o, peer) == ["$field TextChanged insert 0 3 'bax'", "$field TextCaretMoved 3 0"]
+            let _ = p.key(0xff51, false, 0.0)
+            let _ = p.key(0xff08, false, 0.0)
+            p.text('o', 0.0)
+            s.draw(mut p)
+            o.update(p)
+            assert heard(mut o, peer) == ["$field TextChanged delete 1 1 'a'", "$field TextChanged insert 1 1 'o'", "$field TextCaretMoved 2 0"]
+            let _ = p.key('a', true, 0.0)
+            s.draw(mut p)
+            o.update(p)
+            assert heard(mut o, peer) == ["$field TextCaretMoved 3 0", "$field TextSelectionChanged 0 0"]
+            assert states_of(mut o, peer, field) == [7, 8, 11, 12, 24, 25, 26, 30, 38]
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetText", "ii", numbers([0, -1]))) == "box"
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetText", "ii", numbers([2, 1]))).is_empty()
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetStringAtOffset", "iu", numbers([1, 0]))) == "o 1 2"
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetStringAtOffset", "iu", numbers([3, 0]))) == " 3 3"
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetStringAtOffset", "iu", numbers([1, 3]))) == "box 0 3"
+            assert plain(ask_orca(mut o, peer, field, TEST_TEXT, "GetSelection", "i", numbers([0]))) == "0 3"
+            assert fact(mut o, peer, field, TEST_TEXT, "CharacterCount") == "3"
+
+            p.text('W', 0.0)
+            let _ = p.key(0xff0d, false, 0.0)
+            s.draw(mut p)
+            o.update(p)
+            let why = "Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit."
+            assert heard(mut o, peer).contains("$field PropertyChange accessible-description 0 0 '$why'")
+            assert states_of(mut o, peer, field).contains(36)
+            o.announce(p.news)
+            assert heard(mut o, peer).is_empty()
+            o.announce("Starting lab…")
+            assert heard(mut o, peer) == ["window Announcement 2 0 'Starting lab…'"]
+            o.activate(false)
+            assert heard(mut o, peer) == ["$field StateChanged focused 0 0", "window Deactivate 0 0", "window StateChanged active 0 0"]
+            o.close()
+        }
+        std.sys.Net.close(move peer) ?? ()
+        assert ok
+    }
+}
