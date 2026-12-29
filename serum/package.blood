@@ -23,6 +23,13 @@ Package {
             "performClose:", "contentView", "screen", "frame", "visibleFrame", "backingScaleFactor", "occlusionState", "makeKeyWindow", "addItemWithTitle:action:keyEquivalent:",
             "popUpMenuPositioningItem:atLocation:inView:", "arrowCursor", "pointingHandCursor", "IBeamCursor", "set", "sharedWorkspace",
             "accessibilityDisplayShouldReduceMotion", "vial_icon_pressed", "vial_quit_chosen", "vial_popover_closed", "vial_reopened",
+            "NSAccessibilityElement", "NSMutableArray", "array", "addObject:", "release", "setAccessibilityElement:", "setAccessibilityRole:", "setAccessibilityParent:",
+            "accessibilityParent", "setAccessibilityChildren:", "setAccessibilityFrameInParentSpace:", "setAccessibilityEnabled:",
+            "setAccessibilityValue:", "setAccessibilityHelp:", "setAccessibilityNumberOfCharacters:", "setAccessibilitySelectedTextRange:",
+            "NSAccessibilityPostNotification", "NSAccessibilityPostNotificationWithUserInfo", "objc_setAssociatedObject", "objc_getAssociatedObject",
+            "data1", "makeFirstResponder:", "vial_view_takes_keys", "vial_view_focus", "vial_part_has_focus", "vial_part_reached", "vial_part_pressed",
+            "accessibilityValue", "accessibilityFrame", "length", "substringWithRange:", "setAccessibilitySelectedText:", "NSAccessibilityUnignoredAncestor",
+            "vial_field_letters", "vial_field_line", "vial_field_span", "vial_field_place",
             "sel_registerName", "objc_allocateClassPair", "objc_registerClassPair", "class_addMethod", "objc_autoreleasePoolPush",
             "objc_autoreleasePoolPop", "CFDataCreate", "CFRelease", "CGColorSpaceCreateWithName", "CGDataProviderCreateWithCFData", "CGImageCreate",
         ]

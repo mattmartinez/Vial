@@ -358,9 +358,8 @@ test "the keyboard reaches every button and stays on its machine when the order 
             p.tap(0xff09)
             reached.push(p.focus)
         }
-        assert reached == [Target.Vial { index: 0 }, Target.Vial { index: 1 }, Target.Container { index: 0 }, Target.Container { index: 1 }, .New, .Close, .Ssh, .Restart, .Power]
+        assert reached == [Target.Vial { index: 1 }, Target.Container { index: 0 }, Target.Container { index: 1 }, .Ssh, .Restart, .Power, .New, .Close, Target.Vial { index: 0 }]
         assert p.ring
-        p.tap(0xff09)
         p.tap(0xff09)
         assert p.focus == (Target.Vial { index: 1 })
         p.receive("", "", 0.0)
@@ -371,7 +370,7 @@ test "the keyboard reaches every button and stays on its machine when the order 
         p.tap(' ')
         assert p.selected == "lab"
         let _ = p.key(0xfe20, false, 4000.0)
-        assert p.focus == .Power
+        assert p.focus == .Close
     }
 }
 
@@ -491,6 +490,104 @@ test "blood fills running vials to their memory use and leaves the window withou
             }
         }
         assert red[0] > 20 && red[0] < 60 && red[1] == 0
+    }
+}
+
+priv fn Panel.spoken(p: Panel) -> Vec<str> { [part.name.clone() for part in p.parts] }
+
+priv fn Panel.part(p: Panel, key: str) -> Part {
+    for part in p.parts { if part.key == key { return part.clone() } }
+    Part { key: "missing", role: .Text, name: "", at: p.rack }
+}
+
+test "a screen reader finds everything in the order of the window" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        s.draw(mut p)
+        assert p.spoken() == [
+            "1 running, 2 profiles", "New profile", "Close", "web, Running, 50% RAM", "lab, Stopped",
+            "web, 4 CPUs, 8 GiB, x86_64", "CPU 40%", "Memory 4 of 8 GiB", "Disk 8.8 of 60 GiB",
+            "Containers (2)", "api, running, port 8080, 7% CPU, 64 MiB", "Stop api", "job, exited", "Start job",
+            "SSH to web", "Restart web", "Stop web",
+        ]
+        for spot in p.spots {
+            if spot.target == .Nothing || spot.target == .Header { continue }
+            let part = p.part(p.key_of(spot.target))
+            assert part.target == spot.target && part.at == spot.at && part.enabled
+        }
+        assert p.part("vial web").chosen && !p.part("vial lab").chosen && p.part("vial web").role == .Choice && p.standing() == "vial web"
+        p.reach(.Power)
+        assert p.standing() == "power"
+        for on in [false, true] { p.set_visible(on, 0.0) }
+        assert p.standing() == "vial web" && !p.ring
+        let _ = p.click(mut s, Target.Vial { index: 1 })
+        s.draw(mut p)
+        assert p.part("vial lab").chosen && !p.part("ssh").enabled && p.part("power").name == "Start lab"
+        assert p.part("CPU").name == "CPU unknown" && p.part("hint").name == "Start the profile to see its containers."
+        let none = opened([])
+        s.draw(mut none)
+        assert none.spoken() == ["0 running, 0 profiles", "New profile", "Close", "No profiles yet. Create a Linux VM to run Docker locally.", "New profile"]
+        assert none.standing() == "new"
+    }
+}
+
+test "a screen reader hears what a command does and how it ended" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        assert p.news.is_empty()
+        let _ = p.click(mut s, .Power)
+        s.draw(mut p)
+        assert std.mem.take(mut p.news) == "Stopping web…" && p.part("status").name == "Stopping web…" && !p.part("power").enabled
+        p.receive("", "", 0.0)
+        assert p.news.is_empty()
+        p.receive(list([WEB.replace("Running", "Stopped"), LAB]), "", 0.0)
+        assert std.mem.take(mut p.news) == "Done. 0 running, 2 profiles"
+        let _ = p.click(mut s, .Power)
+        let _ = std.mem.take(mut p.news)
+        p.receive("", "no  space\nleft", 0.0)
+        assert std.mem.take(mut p.news) == "no space left"
+        p.receive(list([WEB, LAB]), "", 0.0)
+        s.draw(mut p)
+        assert p.news.is_empty() && p.part("error").name == "no space left" && p.part("dismiss").role == .Button
+        p.tap(0xff1b)
+        for at in [4000.0f64, 8000.0] {
+            p.tick(at)
+            p.receive("", "no answer", at)
+        }
+        assert std.mem.take(mut p.news) == "no answer"
+        p.tick(12000.0)
+        p.receive("", "no answer", 12000.0)
+        assert p.news.is_empty()
+    }
+}
+
+test "a screen reader reads the dialog alone, and fills it in" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        let _ = p.click(mut s, .New)
+        s.draw(mut p)
+        assert [part.key.clone() for part in p.parts] == ["dialog", "input 0", "name note", "input 1", "input 2", "input 3", "boot note", "cancel", "create"]
+        assert p.standing() == "input 0"
+        p.write("web")
+        p.tap(0xff51)
+        s.draw(mut p)
+        let name = p.part("input 0")
+        assert name.name == "Profile name" && name.role == .Input && name.text == "web" && name.from == 2 && name.to == 2
+        p.reach(Target.Input { index: 1 })
+        for on in [false, true] { p.set_visible(on, 0.0) }
+        s.draw(mut p)
+        assert p.standing() == "input 1" && p.part("input 1").from == 0 && p.part("input 1").to == 1
+        p.tap(0xff0d)
+        s.draw(mut p)
+        assert std.mem.take(mut p.news) == "That profile already exists."
+        assert p.part("input 0").hint == "That profile already exists." && p.part("name note").name == "That profile already exists." && p.part("input 1").hint.is_empty()
+        p.reach(.Cancel)
+        assert p.use_focus() == .Nothing && !p.form.open
+        p.reach(Target.Input { index: 0 })
+        assert p.focus == .Nothing
     }
 }
 

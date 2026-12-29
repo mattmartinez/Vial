@@ -115,6 +115,11 @@ pub struct Panel {
     pub bars: Vec<BarView> = []
     /// Where the error notice and the tooltip lie, shadows included.
     pub floats: Vec<Rect> = []
+    pub parts: Vec<Part> = []
+    /// Whether `parts` is newer than what the screen reader knows.
+    pub retold: bool = false
+    /// What a screen reader should say at once.
+    pub news: str = ""
     /// The whole window needs drawing again.
     pub dirty: bool = true
     now: f64 = 0.0
@@ -155,6 +160,7 @@ pub fn Panel.act(mut p: Panel, move args: Vec<str>) {
         _ => "Stopping a container in",
     }
     p.notice = "$doing ${args[1]}…"
+    p.news = p.notice.clone()
     p.dirty = true
     if p.pending.is_empty() { p.send(move args) } else { p.queued = move args }
 }
@@ -186,17 +192,21 @@ pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
     if !problem.is_empty() { p.fail_with(problem) } else if p.poll_failed { p.error = "" }
     p.poll_failed = !problem.is_empty()
     p.notice = ""
+    if p.busy && p.error.is_empty() { p.news = "Done. ${p.status()}" }
     p.busy = false
     p.refresh_at = .Some(now + REFRESH_MS)
 }
 
 priv fn Panel.fail_with(mut p: Panel, text: str) {
-    p.error = std.text.join(text.split_whitespace(), " ")
+    let said = std.text.join(text.split_whitespace(), " ")
+    // A list that keeps failing says so only once.
+    if said != p.error { p.news = said.clone() }
+    p.error = said
     p.notice = ""
 }
 
 /// The name of a machine or the ID of a container.
-priv fn Panel.name_at(p: Panel, t: Target) -> str {
+fn Panel.name_at(p: Panel, t: Target) -> str {
     let i = p.current_index()
     match t {
         .Vial { index } if index < p.profiles.len() => p.profiles[index].name.clone(),
@@ -269,6 +279,10 @@ pub fn Panel.set_visible(mut p: Panel, on: bool, now: f64) {
     p.dirty = true
     p.pointer = .None
     p.hover = .Nothing
+    if !p.form.open {
+        p.focus = .Nothing
+        p.ring = false
+    }
     p.drop_tip()
     if on { p.refresh() } else { p.refresh_at = .None }
 }
@@ -515,6 +529,7 @@ priv fn Panel.submit(mut p: Panel) {
     if p.objection() is .Some(no) {
         p.form.wrong = no.0
         p.form.problem = no.1.clone()
+        p.news = no.1.clone()
         p.focus = .Input { index: no.0 }
         p.show_caret()
         return
@@ -534,18 +549,37 @@ priv fn Panel.place_caret(mut p: Panel, index: u64, x: f64, focused: bool) {
     p.form.fields[index].point(p.form.fields[index].from.to_f64() + std.f64.round((x - left) / INPUT_ADVANCE))
 }
 
-/// Moves the keyboard focus to the next thing that can be used.
+/// Whether a click on `t` does anything.
+priv fn Panel.is_usable(p: Panel, t: Target) -> bool {
+    for s in p.spots { if s.target == t && s.enabled { return true } }
+    false
+}
+
+/// Moves the keyboard focus to the next thing that can be used, in the order in which a screen reader reads the window.
 priv fn Panel.step_focus(mut p: Panel, back: bool) {
+    let key = p.standing()
     let list: Vec<Target> = []
-    for s in p.spots { if s.enabled && !(s.target is .Nothing) && !(s.target is .Header) { list.push(s.target) } }
-    if list.is_empty() { return }
+    let at: Option<u64> = .None
+    for q in p.parts {
+        if q.target == .Nothing { continue }
+        if q.key == key { at = .Some(list.len()) } else if !p.is_usable(q.target) { continue }
+        list.push(q.target)
+    }
     let n = list.len()
-    let to = if back { n - 1 } else { 0 }
-    for i in 0..n { if list[i] == p.focus { to = if back { (i + n - 1) % n } else { (i + 1) % n } } }
-    p.focus = list[to]
-    p.reveal = list[to]
+    if n == 0 { return }
+    let from = at ?? if back { 0 } else { n - 1 }
+    p.reach(list[(from + if back { n - 1 } else { 1 }) % n])
+}
+
+/// Moves the keyboard focus to `t` and scrolls it into view.
+pub fn Panel.reach(mut p: Panel, t: Target) {
+    if t is .Input { index } {
+        if !p.form.open { return }
+        if p.focus != t { p.form.fields[index].select_all() }
+    }
+    p.focus = t
+    p.reveal = t
     p.ring = true
-    if list[to] is .Input { index } { p.form.fields[index].select_all() }
     p.show_caret()
 }
 
@@ -625,11 +659,13 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
         p.show_caret()
         return .Nothing
     }
-    if !enter && sym != ' ' { return .Nothing }
+    if enter || sym == ' ' { p.use_focus() } else { .Nothing }
+}
+
+/// Does what a click on the thing with the keyboard focus does.
+pub fn Panel.use_focus(mut p: Panel) -> Effect {
     let focus = p.focus
-    let usable = false
-    for s in p.spots { if s.target == focus && s.enabled { usable = true } }
-    if usable { p.activate(focus) } else { .Nothing }
+    if p.is_usable(focus) { p.activate(focus) } else { .Nothing }
 }
 
 /// Passes on what the pointer or the keyboard did.

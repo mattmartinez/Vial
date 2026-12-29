@@ -1,0 +1,109 @@
+/// What a screen reader finds in the panel, in reading order. `layout.blood` collects it while it draws.
+namespace serum
+
+@derive(Copy, Eq)
+pub enum Role { Text, Button, Choice, Input }
+
+/// One stop for a screen reader.
+@derive(Eq)
+pub struct Part {
+    /// Stays the same while the panel shows the same thing, so that a screen reader keeps its place.
+    pub key: str
+    pub role: Role
+    pub name: str
+    pub hint: str = ""
+    pub at: Rect
+    pub target: Target = .Nothing
+    pub enabled: bool = true
+    /// Whether this is the machine in view.
+    pub chosen: bool = false
+    /// What a field holds, and which characters are selected. With none selected, both numbers give the caret.
+    pub text: str = ""
+    pub from: u64 = 0
+    pub to: u64 = 0
+}
+
+/// For each part of `now`, its place in the list that `old` names by its keys. No two get the same place, whatever a guest reports.
+fn earlier(old: Vec<str>, now: Vec<Part>) -> Vec<Option<u64>> {
+    let places: Map<str, u64> = Map.new()
+    for i in 0..old.len() { places.insert(old[i].clone(), i) }
+    let from: Vec<Option<u64>> = []
+    for q in now { from.push(places.remove(q.key)) }
+    from
+}
+
+/// Names what `t` acts on, wherever it lies in the list.
+fn Panel.key_of(p: Panel, t: Target) -> str {
+    match t {
+        .Nothing | .Header => "",
+        .New => "new",
+        .Close => "close",
+        .Vial { .. } => "vial ${p.name_at(t)}",
+        .Container { .. } => "container ${p.name_at(t)}",
+        .Ssh => "ssh",
+        .Restart => "restart",
+        .Power => "power",
+        .First => "first",
+        .Dismiss => "dismiss",
+        .Input { index } => "input $index",
+        .Cancel => "cancel",
+        .Create => "create",
+    }
+}
+
+/// The part where a screen reader stands. That is the one with the keyboard focus, or else the machine in view.
+pub fn Panel.standing(p: Panel) -> str {
+    let focused = p.key_of(p.focus)
+    for q in p.parts { if q.key == focused { return focused } }
+    if p.form.open || !p.loaded { return "" }
+    for q in p.parts { if q.chosen { return q.key.clone() } }
+    if p.profiles.is_empty() { p.key_of(.New) } else { "" }
+}
+
+fn Panel.tell(mut p: Panel, key: str, name: str, at: Rect) { p.parts.push(Part { key: key.clone(), role: .Text, name: name.clone(), at }) }
+
+/// Takes clicks at `s`, which a screen reader calls `name`.
+fn Panel.offer(mut p: Panel, move s: Spot, name: str) {
+    let part = Part { key: p.key_of(s.target), role: .Button, name: name.clone(), at: s.at, target: s.target, enabled: s.enabled }
+    match s.target {
+        .Vial { index } => {
+            part.role = .Choice
+            part.chosen = p.profiles[index].name == p.selected
+        },
+        .Input { index } => {
+            let f = p.form.fields[index].clone()
+            part.role = .Input
+            part.from = if f.all { 0 } else { f.caret }
+            part.to = f.caret
+            part.text = f.text
+            if p.form.wrong == index { part.hint = p.form.problem.clone() }
+        },
+        _ => (),
+    }
+    p.parts.push(move part)
+    p.spots.push(move s)
+}
+
+/// How many machines run and how many there are.
+pub fn Panel.count(p: Panel) -> (u64, str) {
+    let on: u64 = 0
+    for q in p.profiles { if q.is_on() { on += 1 } }
+    (on, "${p.profiles.len()} ${if p.profiles.len() == 1 { "profile" } else { "profiles" }}")
+}
+
+/// The line below the title.
+pub fn Panel.status(p: Panel) -> str {
+    if !p.notice.is_empty() { return p.notice.clone() }
+    let (on, all) = p.count()
+    "$on running, $all"
+}
+
+pub fn Profile.spoken(p: Profile) -> str { if p.sampled { "${p.name}, ${p.state}, ${p.label()}" } else { "${p.name}, ${p.state}" } }
+
+pub fn Container.spoken(c: Container) -> str {
+    let words: Vec<str> = [c.name.clone(), c.state.clone()]
+    let ports = published(c.ports)
+    if ports != "—" { words.push("port ${ports.replace(":", "")}") }
+    if c.is_on() { words.push(c.usage().replace(" ·", ",")) }
+    std.text.join(words, ", ")
+}

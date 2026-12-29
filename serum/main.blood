@@ -190,7 +190,7 @@ priv fn mac_command(args: Vec<str>) -> u8 needs { MacDesktop, std.tasks.Tasks } 
 
 pub fn main() -> u8 {
     if std.os.target() is .MacOs {
-        return provide { std.sys.Host, std.tasks.PoolTasks, Cocoa, Runtime, Graphics } { mac_command(std.os.args()) }
+        return provide { std.sys.Host, std.tasks.PoolTasks, Access, Cocoa, Runtime, Graphics } { mac_command(std.os.args()) }
     }
     provide { std.Unsafe } {
         provide { std.sys.Host, std.tasks.PoolTasks, WireOs } { command(std.os.args()) }
