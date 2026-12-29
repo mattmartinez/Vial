@@ -1,0 +1,107 @@
+namespace agent
+
+// The kernel has the drivers for a machine's disk built in, so GRUB can leave out the initial RAM disk. If the kernel does not find the disk that way, the
+// guest resets itself, and GRUB loads the RAM disk after all.
+//
+// A machine's console is a file. Ubuntu's image writes to it through a serial port, one byte at a time, which takes the kernel and systemd most of a second in
+// each start. hvc0 takes whole lines, but it misses the kernel's first half second. So the try after a failed start gets the serial port too, which Macs do not
+// have. GRUB's `initrdfail` is 1 in that try and empty in all others.
+//
+// The file never answers when systemd asks for the console's type and size, and systemd waits a third of a second each time. systemd also takes in only 5 new
+// mounts per second by default.
+const GRUB_FILE: str = "/etc/default/grub.d/95-vial.cfg"
+const GRUB_BODY: str = r#"GRUB_FORCE_PARTUUID=$(findmnt -n -o PARTUUID /)
+GRUB_CMDLINE_LINUX_DEFAULT="$(echo "$GRUB_CMDLINE_LINUX_DEFAULT" | sed 's/\(^\| \)console=[^ ]*//g') console=tty1"
+if grep -qs PNP0501 /sys/bus/pnp/devices/*/id; then
+  GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=ttyS0 8250.nr_uarts=0\$initrdfail"
+fi
+GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT console=hvc0 systemd.tty.term.console=vt220 systemd.tty.rows.console=24 systemd.tty.columns.console=80 SYSTEMD_DEFAULT_MOUNT_RATE_LIMIT_BURST=50"
+"#
+const GRUB_LIST: str = "/boot/grub/grub.cfg"
+const GRUB_DRAFT: str = "/boot/grub/vial.cfg"
+// For about a second, the kernel checks whether another computer has the same IPv6 address, and Docker waits for that. On Linux each machine has a network of its
+// own. On a Mac the address comes from the hardware address, which Vial makes different for each machine.
+//
+// A guest whose kernel has crashed resets itself. GRUB asks for that too, but only in a start without the RAM disk.
+const SYSCTL_FILE: str = "/etc/sysctl.d/vial.conf"
+const SYSCTL_BODY: str = "net.ipv6.conf.en*.accept_dad = 0\nkernel.panic = -1\n"
+// cloud-init ties the machine's settings for the network to its hardware address. On a Mac that address comes from the path of the machine's folder, so it is
+// another one if the folder has moved. The RAM disk brought a file like this one for such a case.
+const NETWORK_FILE: str = "/etc/systemd/network/zz-vial.network"
+const NETWORK_BODY: str = "[Match]\nKind=!*\nType=!loopback\n\n[Network]\nDHCP=yes\n"
+const CLOUD_INIT_DONE: str = "/var/lib/cloud/instance/boot-finished"
+const CLOUD_INIT_SCRIPTS: str = "/var/lib/cloud/scripts/per-boot"
+const CLOUD_INIT_OFF: str = "/etc/cloud/cloud-init.disabled"
+const CLOUD_INIT_NOTE: str = "Vial needs cloud-init only for the first start of a machine. To run it in each start, delete this file.\n"
+const TUNED: str = "/var/lib/vial/tuned"
+const DISK: str = "/sys/class/block/vda/size"
+const DISK_SEEN: str = "/var/lib/vial/disk-size"
+
+/// Writes a file that is still there after a power cut.
+fn keep(path: str, body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let ok = (try std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")).is_ok() && (try std.sys.write_text(path, body)).is_ok()
+    if !ok { log("cannot write $path") }
+    ok
+}
+
+/// `vial start --disk` can have made the disk larger. cloud-init looks for that in each start, until `tune` turns it off.
+fn grow_root() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let size = read(DISK)
+    if size == read(DISK_SEEN) { return true }
+    // growpart ends with 1 if the partition already has the whole disk.
+    let cmd = std.sys.argv_command(["growpart", "/dev/vda", "1"])
+    let grown = match try std.sys.Process.run_status(cmd) {
+        .Ok(r) => r.status is .Code { code: 0 } || r.status is .Code { code: 1 },
+        .Err(_) => false,
+    }
+    if !grown { log("cannot give the rest of the disk to the root partition") }
+    grown && repair_step(["resize2fs", "/dev/vda1"]) && keep(DISK_SEEN, size)
+}
+
+/// `update-grub` writes over the list that GRUB reads, so a power cut at that moment would leave a machine that does not start. This replaces it in one step.
+/// While apt or dpkg runs, kernels come and go, and it writes a list of its own.
+fn replace_grub_list() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let ok = !packages_busy()
+        && repair_step(["grub-mkconfig", "-o", GRUB_DRAFT])
+        && repair_step(["sync", "--file-system", "/boot"])
+        && !packages_busy()
+        && (try std.sys.Fs.rename(GRUB_DRAFT, GRUB_LIST)).is_ok()
+    if ok { show_grub_the_changes() } else {
+        log("GRUB keeps its list")
+        let _ = (try std.sys.Fs.remove(GRUB_DRAFT)).is_ok()
+    }
+    ok
+}
+
+fn retire_cloud_init() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if !(std.sys.Fs.exists(CLOUD_INIT_DONE) ?? false) { log("cloud-init has not set up this machine yet"); return false }
+    // Someone can have put scripts there that it runs in each start.
+    if !names(CLOUD_INIT_SCRIPTS).is_empty() { return true }
+    grow_root() && keep(CLOUD_INIT_OFF, CLOUD_INIT_NOTE)
+}
+
+/// All that `tune` sets up. If a later version of Vial brings other settings, it runs again. Until then it leaves alone what someone changes in these files.
+fn start_settings() -> str { "$GRUB_BODY$SYSCTL_BODY$NETWORK_BODY$LOOKUPS_BODY" }
+
+/// Makes the next starts of this machine faster.
+fn tune() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    log("preparing faster starts")
+    let ok = keep(GRUB_FILE, GRUB_BODY)
+        && keep(SYSCTL_FILE, SYSCTL_BODY)
+        && keep(NETWORK_FILE, NETWORK_BODY)
+        // The service for the network does not run as root.
+        && repair_step(["chmod", "644", NETWORK_FILE])
+        && (!on_apple() || set_up_lookups())
+        && replace_grub_list()
+        && retire_cloud_init()
+        && keep(TUNED, start_settings())
+    log(if ok { "the next start is faster" } else { "the next start tries this again" })
+    if ok { 0 } else { 1 }
+}
+
+/// Lets `tune` run once Docker and cloud-init have started, so that it does not hold them up.
+fn tune_later() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    if read(TUNED) == start_settings() { return }
+    let after = "--property=After=docker.service cloud-final.service"
+    if !run_quiet(["systemd-run", "--quiet", "--no-block", "--collect", "--unit=vial-tune", after, PROGRAM, "tune"]) { log("cannot prepare faster starts") }
+}

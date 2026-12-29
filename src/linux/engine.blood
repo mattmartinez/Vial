@@ -31,6 +31,9 @@ fn read_local_agent() -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
     (try std.sys.Fs.read(path)).ok()
 }
 
+/// Whether the script in the guest got to its end. A message of the kernel can cut one of systemd's characters in two, so the console's log is not always text.
+fn base_is_ready(log: [u8]) -> bool { std.text.from_utf8_lossy(log).contains("VIAL_BASE_OK") }
+
 fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     let .Some(agent_bytes) = read_local_agent() else {
         return Reply { code: 1, err: "Missing ${agent_file()} beside vial. Run tools/build.sh first." }
@@ -77,8 +80,7 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
         return Reply { code: 1, err: "Timed out building the native base disk. See $draft/serial.log and $qlog." }
     }
     let _ = (try child.wait()).is_ok()
-    let serial = std.sys.Fs.read_text(std.path.join(draft, "serial.log")) ?? ""
-    if !serial.contains("VIAL_BASE_OK") {
+    if !base_is_ready((std.sys.Fs.read(std.path.join(draft, "serial.log")) ?? []).view_of()) {
         return Reply { code: 1, err: "Native base provisioning failed. See $draft/serial.log and $qlog." }
     }
     let base_disk = native_base_disk()

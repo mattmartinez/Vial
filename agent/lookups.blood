@@ -1,0 +1,183 @@
+/// A machine on a Mac has its network before macOS answers its questions for names. For up to two and a half seconds, macOS still checks whether another
+/// computer uses the network's IPv6 address, and it drops all questions until then. Ubuntu's resolver asks again only after five seconds. So this sends the
+/// questions that got no answer again, just as they were, until macOS answers.
+namespace agent
+
+const AF_PACKET: i32 = 17
+// Linux wants these two in the byte order of the network.
+const EVERY_FRAME: u16 = 0x0300
+const IPV4_FRAME: u16 = 0x0008
+const FRAME_ADDR_LEN: u32 = 20
+const ETHERNET: u16 = 1
+const OUTGOING: u8 = 4
+const IPV4: u16 = 0x0800
+const UDP: u8 = 17
+const NAME_PORT: u16 = 53
+const MAX_FRAME: u64 = 2048
+const MAX_QUESTIONS: u64 = 256
+const ASK_AGAIN_NS: u64 = 100_000_000
+const LOOK_NS: u64 = 20_000_000
+const LOOKUPS_NS: u64 = 10 * SECOND
+const LOOKUPS_FILE: str = "/etc/systemd/system/vial-lookups.service"
+const LOOKUPS_BODY: str = r#"[Unit]
+Description=Vial repeats lost lookups
+DefaultDependencies=no
+Before=systemd-networkd.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+ExecStart=-/usr/local/bin/vial-agent lookups
+
+[Install]
+WantedBy=sysinit.target
+"#
+
+/// The network card of a frame and the way that it goes, as in Linux' `sockaddr_ll`.
+@repr(C)
+@derive(Copy)
+struct FrameAddr {
+    family: u16 = 0
+    protocol: u16 = 0
+    card: i32 = 0
+    kind: u16 = 0
+    way: u8 = 0
+    addr_len: u8 = 0
+    addr: u32 = 0
+    addr_rest: u32 = 0
+}
+
+shareable extern service FrameSys {
+    fn recvfrom(fd: i32, mut to: [u8], flags: i32, mut from: FrameAddr, @ptr mut len: [u32]) -> i64 fails { std.os.Errno } = "recvfrom"
+    fn sendto(fd: i32, frame: [u8], flags: i32, to: FrameAddr, len: u32) -> i64 fails { std.os.Errno } = "sendto"
+}
+
+@derive(Copy, Eq)
+struct Lookup {
+    server: u32
+    port: u16
+    number: u16
+}
+
+struct Frame {
+    card: i32
+    bytes: Vec<u8>
+}
+
+struct Question {
+    lookup: Lookup
+    frame: Frame
+    next: u64
+    last: bool = false
+}
+
+struct Lookups {
+    waiting: Vec<Question> = []
+    repeats: u64 = 0
+    answered: bool = false
+}
+
+/// Reads a question to a name server, or an answer from one. The other value is true for a question.
+fn lookup_in(frame: [u8]) -> Option<(Lookup, bool)> {
+    if frame.len < 34 || std.bytes.load_u16_be(frame, 12) != IPV4 || frame[23] != UDP || std.bytes.load_u16_be(frame, 20) & 0x1fff != 0 { return .None }
+    let udp = udp_in(frame)
+    if frame.len < udp + 20 { return .None }
+    let (from, to) = (std.bytes.load_u16_be(frame, udp), std.bytes.load_u16_be(frame, udp + 2))
+    let number = std.bytes.load_u16_be(frame, udp + 8)
+    if to == NAME_PORT && from != NAME_PORT { return .Some((Lookup { server: std.bytes.load_u32_be(frame, 30), port: from, number: number }, true)) }
+    if from == NAME_PORT && to != NAME_PORT { return .Some((Lookup { server: std.bytes.load_u32_be(frame, 26), port: to, number: number }, false)) }
+    .None
+}
+
+fn udp_in(frame: [u8]) -> u64 { 14 + (frame[14] & 15).to_u64() * 4 }
+
+/// The network card would have filled in the checksum of the datagram. A zero says that it has none.
+fn without_checksum(frame: [u8]) -> Vec<u8> {
+    let own = frame.to_vec()
+    own.put_u16_be(udp_in(frame) + 6, 0)
+    own
+}
+
+/// Once a server has answered one question, it answers all, so its others go out for the last time.
+fn Lookups.take(mut l: Lookups, from: FrameAddr, frame: [u8], now: u64) {
+    let .Some((lookup, asks)) = lookup_in(frame) else { return }
+    let known = l.waiting.any({ q => q.lookup == lookup })
+    if !asks && known {
+        l.answered = true
+        l.waiting.retain({ q => q.lookup != lookup })
+        for q in mut l.waiting { if q.lookup.server == lookup.server { q.last = true } }
+    }
+    if asks && !known && from.way == OUTGOING && from.kind == ETHERNET && l.waiting.len() < MAX_QUESTIONS {
+        l.waiting.push(Question { lookup, frame: Frame { card: from.card, bytes: without_checksum(frame) }, next: now + ASK_AGAIN_NS })
+    }
+}
+
+/// The questions that have to go out again now.
+fn Lookups.due(mut l: Lookups, now: u64) -> Vec<Frame> {
+    let due: Vec<Frame> = []
+    for q in mut l.waiting {
+        if !q.last && now < q.next { continue }
+        q.next = now + ASK_AGAIN_NS
+        due.push(q.frame.clone())
+    }
+    l.waiting.retain({ q => !q.last })
+    l.repeats += due.len()
+    due
+}
+
+fn send_frame(fd: i32, frame: Frame) needs { FrameSys } {
+    let to = FrameAddr { family: AF_PACKET.to_u16(), protocol: IPV4_FRAME, card: frame.card }
+    let _ = (try FrameSys.sendto(fd, frame.bytes.view_of(), 0, to, FRAME_ADDR_LEN)).is_ok()
+}
+
+fn Lookups.receive(mut l: Lookups, fd: i32, now: u64) needs { FrameSys } {
+    let frame: [u8; 2048] = [0; 2048]
+    for _ in 0..MAX_QUESTIONS {
+        let from = FrameAddr {}
+        let len: [u32; 1] = [FRAME_ADDR_LEN]
+        let Ok(n) = try FrameSys.recvfrom(fd, mut frame, 0, mut from, mut len) else { return }
+        l.take(from, frame[0..std.num.min(n.to_u64(), MAX_FRAME)], now)
+    }
+}
+
+fn watch_frames() -> std.os.Fd needs { VsockListenSys } fails { std.sys.IoError } {
+    if !(std.os.target() is .Linux) { fail std.sys.io_of(std.os.ENOTSUP, "network frames") }
+    let raw = try { VsockListenSys.socket(AF_PACKET, SOCK_RAW | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, EVERY_FRAME.to_i32())? } catch {
+        std.os.Errno { code } => fail std.sys.io_of(code, "network frames"),
+    }
+    std.os.from_raw(raw)
+}
+
+/// Sends unanswered questions again. It ends as soon as a server has answered and no question is left, because from then on none gets lost.
+fn repeat_lookups() -> Lookups needs { VsockListenSys, FrameSys, std.sys.Clock, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let fd = watch_frames()?
+    defer std.sys.close_quiet(move fd)
+    let poller = std.sys.Poll.open()?
+    defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
+    std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+    let l = Lookups {}
+    let events: Vec<std.sys.PollEvent> = []
+    let end = std.sys.Clock.now() + LOOKUPS_NS
+    while std.sys.Clock.now() < end && !(l.answered && l.waiting.is_empty()) {
+        let _ = std.sys.Poll.wait(mut poller, mut events, .Some(LOOK_NS))?
+        let now = std.sys.Clock.now()
+        l.receive(fd.borrow().raw_fd(), now)
+        for frame in l.due(now) { send_frame(fd.borrow().raw_fd(), frame) }
+    }
+    l
+}
+
+fn lookups() -> u8 needs { VsockListenSys, FrameSys, std.sys.Clock, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let start = std.sys.Clock.now()
+    let l = try { repeat_lookups()? } catch {
+        std.sys.IoError { kind, path } => { log("cannot repeat lookups: ${std.sys.IoKind.message(kind)} at $path"); return 1 },
+    }
+    let ms = (std.sys.Clock.now() - start) / 1_000_000
+    let found = if l.answered { "names work after $ms ms" } else { "no name server has answered in $ms ms" }
+    log("$found, sent ${l.repeats} lookups again")
+    0
+}
+
+/// Lets `lookups` start before the network in each start of the machine from now on.
+fn set_up_lookups() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    keep(LOOKUPS_FILE, LOOKUPS_BODY) && repair_step(["chmod", "644", LOOKUPS_FILE]) && repair_step(["systemctl", "--quiet", "enable", "vial-lookups"])
+}

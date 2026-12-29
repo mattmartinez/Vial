@@ -9,6 +9,15 @@ const PACKAGE_LOCK: str = "/var/lib/dpkg/lock-frontend"
 
 fn is_locked(locks: str, inode: u64) -> bool { locks.contains(":$inode ") }
 
+fn packages_busy() -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    let busy = match try std.sys.Fs.stat(PACKAGE_LOCK) {
+        .Ok(file) => is_locked(read("/proc/locks"), file.inode),
+        .Err(_) => false,
+    }
+    if busy { log("apt or dpkg is running") }
+    busy
+}
+
 /// Finds the packages that have to be unpacked again, in lines such as "install reinstreq half-installed libc6:amd64". dpkg takes "reinstreq" away
 /// if it fails to unpack them a second time, for example because the disk is full.
 fn half_unpacked(states: str) -> Vec<str> {
@@ -91,12 +100,8 @@ fn settle_boot_files() needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
 /// power cut that file can be empty. dpkg then calls the kernel installed, although no machine would ever start it. So each kernel that is not in GRUB's
 /// list at first is set up once more by its own package.
 fn repair() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let busy = match try std.sys.Fs.stat(PACKAGE_LOCK) {
-        .Ok(file) => is_locked(read("/proc/locks"), file.inode),
-        .Err(_) => false,
-    }
     // Then the temporary files in /boot are still in use.
-    if busy { log("apt or dpkg is running, so nothing is repaired now"); return 1 }
+    if packages_busy() { log("nothing is repaired now"); return 1 }
     settle_boot_files()
     let unlisted = unlisted_kernels(names("/boot").view_of(), read("/boot/grub/grub.cfg"))
     show_grub_the_changes()

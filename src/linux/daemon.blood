@@ -605,6 +605,22 @@ fn sweep_daemon_pending(mut st: DaemonState, mut poller: std.sys.Poller, now: u6
     sweep_host_side(mut st.host, mut poller, now)
 }
 
+/// How large the log of a guest's console may get. On macOS there is no limit, because Apple's framework does not always write at the end of the file.
+fn console_limit() -> u64 { if std.os.target() is .MacOs { std.u64.MAX } else { 16 << 20 } }
+
+/// Whoever is root in a guest can write to its console without end, so a log that is too large starts over.
+fn limit_console(path: str, limit: u64, mut told: bool) needs { std.sys.Fs, std.sys.Stdio } {
+    let news = try {
+        if std.sys.Fs.stat(path)?.len <= limit { return }
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.truncate(fd, 0)?
+        "the guest has written more than ${limit >> 20} MiB to its console, so $path starts over each time"
+    } catch { std.sys.IoError { kind, .. } => "cannot limit the size of $path. ${std.sys.IoKind.message(kind)}" }
+    if !told { daemon_log(news) }
+    told = true
+}
+
 fn daemon_loop(
     m: Machine,
     watch: std.sys.SignalWatcher,
@@ -626,6 +642,8 @@ fn daemon_loop(
     defer close_daemon_state(mut st, mut poller)
     let events: Vec<std.sys.PollEvent> = []
     let next_look: u64 = 0
+    let console = std.path.join(m.dir, "serial.log")
+    let told = false
     loop {
         let now = std.sys.Clock.now()
         // Not at each event, because a busy connection has a hundred thousand of them a second.
@@ -635,6 +653,7 @@ fn daemon_loop(
                 code = end
                 return .None
             }
+            limit_console(console, console_limit(), mut told)
         }
         let stuck = st.docker_relay.tick(mut poller, now) + st.port_relay.tick(mut poller, now)
         if stuck > 0 { daemon_log("closed connections that one side had left and the other one no longer read: $stuck") }

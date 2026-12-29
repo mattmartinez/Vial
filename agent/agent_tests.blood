@@ -207,3 +207,134 @@ test "the repair sees that apt or dpkg is running" {
     assert is_locked(locks, 100885)
     assert !is_locked(locks, 885) && !is_locked(locks, 10088) && !is_locked("", 100885)
 }
+
+/// Writes down each program that would run, and lets those fail whose name stands in /fails.
+layer Steps: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
+    fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
+        std.sys.write_text("/steps", "${read("/steps")}${cmd.program} ${std.text.join(cmd.args, " ")}\n")?
+        if cmd.program == "grub-mkconfig" { std.sys.write_text(cmd.args[1], "new list")? }
+        std.sys.Output { status: .Code { code: if read("/fails").contains(cmd.program) { 1 } else { 0 } }, stdout: "", stderr: "" }
+    }
+    ..
+}
+
+test "faster starts are prepared once, and never with a broken list for GRUB" {
+    // What fails, whether cloud-init has finished, and someone's own script for it. Then GRUB's list, whether cloud-init is off, and whether all is done.
+    let cases: [(str, bool, bool, str, bool, bool); 8] = [
+        ("", true, false, "new list", true, true),
+        ("", true, true, "new list", false, true),
+        ("", false, false, "new list", false, false),
+        ("chmod", true, false, "old list", false, false),
+        ("grub-mkconfig", true, false, "old list", false, false),
+        ("sync", true, false, "old list", false, false),
+        ("resize2fs", true, false, "new list", false, false),
+        ("apt", true, false, "old list", false, false),
+    ]
+    for (fails, finished, own_script, list, off, done) in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+            put(GRUB_LIST, "old list")?
+            put(DISK, "125829120\n")?
+            put("/fails", fails)?
+            if finished { put(CLOUD_INIT_DONE, "")? }
+            if own_script { put("$CLOUD_INIT_SCRIPTS/mine", "")? }
+            put(PACKAGE_LOCK, "")?
+            if fails == "apt" { put("/proc/locks", "7: POSIX  ADVISORY  WRITE 9736 fd:01:${std.sys.Fs.stat(PACKAGE_LOCK)?.inode} 0 EOF\n")? }
+            assert (tune() == 0) == done
+            assert read(GRUB_LIST) == list && read(GRUB_DRAFT) == ""
+            assert std.sys.Fs.exists(CLOUD_INIT_OFF)? == off
+            assert (read(TUNED) == start_settings()) == done
+            for (path, body) in [(GRUB_FILE, GRUB_BODY), (SYSCTL_FILE, SYSCTL_BODY), (NETWORK_FILE, NETWORK_BODY)] { assert read(path) == body }
+            put("/steps", "")?
+            tune_later()
+            assert read("/steps").contains("$PROGRAM tune") == !done
+        }
+    }
+}
+
+test "only a machine on a Mac repeats lost lookups" {
+    for (vendor, repeats) in [("Apple Inc.\n", true), ("QEMU\n", false)] {
+        provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+            put("/sys/class/dmi/id/sys_vendor", vendor)?
+            put(GRUB_LIST, "old list")?
+            put(DISK, "125829120\n")?
+            put("/fails", "")?
+            put(CLOUD_INIT_DONE, "")?
+            put(PACKAGE_LOCK, "")?
+            assert tune() == 0
+            assert read(LOOKUPS_FILE) == (if repeats { LOOKUPS_BODY } else { "" })
+            assert read("/steps").contains("systemctl --quiet enable vial-lookups") == repeats
+        }
+    }
+}
+
+test "the root file system grows with the disk" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+        for size in ["125829120\n", "167772160\n"] {
+            put(DISK, size)?
+            put("/steps", "")?
+            // growpart ends with 1 if there is nothing to do.
+            put("/fails", "growpart")?
+            assert grow_root() && read("/steps") == "growpart /dev/vda 1\nresize2fs /dev/vda1\n"
+            put("/steps", "")?
+            assert grow_root() && read("/steps") == ""
+        }
+    }
+}
+
+fn lookup_frame(server: u8, asks: bool, port: u16, number: u16) -> Vec<u8> {
+    let (here, there): ([u8; 4], [u8; 4]) = ([192, 168, 64, 5], [192, 168, 64, server])
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 8, 0, 0x45, 0, 0, 57, 0, 0, 0x40, 0, 64, 17, 0, 0])
+    out.push_bytes(if asks { here } else { there })
+    out.push_bytes(if asks { there } else { here })
+    out.push_u16_be(if asks { port } else { 53 })
+    out.push_u16_be(if asks { 53 } else { port })
+    out.push_bytes([0, 37, 0xbe, 0xef])
+    out.push_u16_be(number)
+    out.push_bytes(b"\x01\0\0\x01\0\0\0\0\0\0\x07example\x03com\0\0\x01\0\x01")
+    out.into_vec()
+}
+
+/// The card, the port, and the checksum of each question that goes out again.
+fn due_at(mut l: Lookups, now: u64) -> Vec<str> {
+    ["${f.card} ${std.bytes.load_u16_be(f.bytes, 34)} ${std.bytes.load_u16_be(f.bytes, 40)}" for f in l.due(now)]
+}
+
+test "a question for a name goes out again until its server answers" {
+    let out = FrameAddr { card: 2, kind: ETHERNET, way: OUTGOING }
+    let back = FrameAddr { card: 2, kind: ETHERNET }
+    let l = Lookups {}
+    l.take(out, lookup_frame(1, true, 4001, 7), 0)
+    l.take(out, lookup_frame(1, true, 4002, 7), 30_000_000)
+    l.take(out, lookup_frame(1, true, 4001, 7), 40_000_000)
+    l.take(out, lookup_frame(8, true, 4003, 7), 50_000_000)
+    assert due_at(mut l, 99_000_000).is_empty()
+    assert due_at(mut l, 100_000_000) == ["2 4001 0"]
+    assert due_at(mut l, 160_000_000) == ["2 4002 0", "2 4003 0"]
+    assert due_at(mut l, 200_000_000) == ["2 4001 0"]
+    l.take(back, lookup_frame(1, false, 4001, 8), 210_000_000)
+    assert !l.answered && l.waiting.len() == 3
+    l.take(back, lookup_frame(1, false, 4001, 7), 210_000_000)
+    assert l.answered && due_at(mut l, 211_000_000) == ["2 4002 0"]
+    assert due_at(mut l, 400_000_000) == ["2 4003 0"]
+    l.take(back, lookup_frame(8, false, 4003, 7), 410_000_000)
+    assert l.waiting.is_empty() && l.repeats == 6
+}
+
+test "only the guest's own questions to name servers are kept" {
+    let l = Lookups {}
+    let question = lookup_frame(1, true, 4001, 7)
+    l.take(FrameAddr { card: 3, kind: ETHERNET }, question, 0)
+    l.take(FrameAddr { card: 1, kind: 772, way: OUTGOING }, question, 0)
+    let out = FrameAddr { card: 2, kind: ETHERNET, way: OUTGOING }
+    for end in 0..54 { l.take(out, question[0..end], 0) }
+    let others: [(u64, u8); 4] = [(12, 0x86), (21, 1), (23, 6), (37, 54)]
+    for (at, value) in others {
+        let other = question.clone()
+        other[at] = value
+        l.take(out, other, 0)
+    }
+    assert l.waiting.is_empty() && !l.answered
+    l.take(out, question, 0)
+    assert l.waiting.len() == 1
+}

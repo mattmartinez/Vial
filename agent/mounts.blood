@@ -136,5 +136,8 @@ fn setup_guest_runtime() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.St
 }
 
 fn mount_cmd() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if setup_guest_runtime() { 0 } else { 1 }
+    let ok = setup_guest_runtime()
+    if std.sys.Fs.exists(CLOUD_INIT_OFF) ?? false { let _ = grow_root() }
+    tune_later()
+    if ok { 0 } else { 1 }
 }
