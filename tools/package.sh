@@ -1,6 +1,7 @@
 #!/bin/bash
 # Builds the release archive for this system. Run it on both Macs first and put their archives in dist.
-# On Arch Linux, it then writes the checksums, pins the recipe to those exact bytes, and builds the package.
+# On Arch Linux, it then writes the checksums, pins the recipes to those exact bytes, and builds the package. Copy PKGBUILD and
+# .SRCINFO from dist/arch into the AUR repository, and dist/vial-vm.rb into the Homebrew tap.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 022
@@ -45,13 +46,23 @@ tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric
 	-C "$stage" -czf "dist/$name.tar.gz" "$name"
 cd dist
 sha256sum "vial-v$version"-*.tar.gz > SHA256SUMS.txt
+# Puts the version and the checksum of each archive into a recipe.
+fill() {
+	local edits=(-e "s/@VERSION@/$version/g") sum file
+	while read -r sum file; do
+		file=${file#"vial-v$version-"}
+		edits+=(-e "s/@${file%.tar.gz}@/$sum/")
+	done < SHA256SUMS.txt
+	sed "${edits[@]}" "$1"
+}
+fill ../packaging/homebrew/vial-vm.rb.in > vial-vm.rb
 for mac in macos-arm64 macos-x86_64; do
-	[ -e "vial-v$version-$mac.tar.gz" ] || echo "SHA256SUMS.txt lacks $mac. Build that archive on a Mac, put it in dist, and run this again." >&2
+	[ -e "vial-v$version-$mac.tar.gz" ] || echo "SHA256SUMS.txt and vial-vm.rb lack $mac. Build that archive on a Mac, put it in dist, and run this again." >&2
 done
 command -v makepkg >/dev/null || { echo "No makepkg here, so there is no Arch package."; exit; }
 mkdir -p arch
-sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$(sha256sum "$name.tar.gz" | cut -d' ' -f1)/" \
-	../packaging/arch/PKGBUILD.in > arch/PKGBUILD
+fill ../packaging/arch/PKGBUILD.in > arch/PKGBUILD
 export SRCDEST="$PWD"
 cd arch
 makepkg --cleanbuild --force --clean
+makepkg --printsrcinfo > .SRCINFO

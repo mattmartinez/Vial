@@ -1,3 +1,4 @@
+# Maintainer: Matt Martinez <contact at mattkm dot com>
 pkgname=vial-vm-bin
 pkgver=@VERSION@
 pkgrel=1
@@ -10,9 +11,11 @@ optdepends=(
   'docker-compose: docker compose support'
   'lima: run older Lima profiles with VIAL_ENGINE=lima'
 )
+provides=("vial-vm=$pkgver")
+conflicts=('vial-vm')
 options=('!strip' '!debug')
 source=("$url/releases/download/v$pkgver/vial-v$pkgver-linux-x86_64.tar.gz")
-sha256sums=('@SHA256@')
+sha256sums=('@linux-x86_64@')
 
 package() {
   cd "vial-v$pkgver-linux-x86_64"
