@@ -10,6 +10,8 @@ shareable extern service VsockListenSys {
     fn listen(fd: i32, backlog: i32) -> i32 fails { std.os.Errno } = "listen"
     fn getpeername(fd: i32, @ptr mut addr: [u32], @ptr mut len: [u32]) -> i32 = "getpeername"
     fn getsockopt(fd: i32, level: i32, name: i32, @ptr mut value: [u32], @ptr mut len: [u32]) -> i32 = "getsockopt"
+    fn setsockopt(fd: i32, level: i32, name: i32, @ptr value: [i32], len: u32) -> i32 = "setsockopt"
+    fn setns(fd: i32, kind: i32) -> i32 fails { std.os.Errno } = "setns"
 }
 
 fn vsock_listen(cid: u32, port: u32, backlog: i32, nonblock: bool) -> std.os.Fd needs { VsockListenSys, std.sys.Fs } fails { std.sys.IoError } {
@@ -44,11 +46,15 @@ fn peer_words(fd: std.os.Fd) -> [u32; 4] needs { VsockListenSys } {
     words
 }
 
-/// The IPv4 address of a TCP client and the port that it wanted before the firewall sent it here, or 0. The port that it
-/// comes from is no help: if it used the same one for another port a short time ago, the kernel has replaced it.
-fn wanted_by(client: std.os.Fd) -> u64 needs { VsockListenSys } {
+/// What a TCP client wanted before the firewall sent it here. The port that it comes from is no help: if it used the same
+/// one for another port a short time ago, the kernel has replaced it.
+fn wanted_by(client: std.os.Fd) -> Option<Wish> needs { VsockListenSys } {
     let wanted: [u32; 4] = [0, 0, 0, 0]
     let len: [u32; 1] = [16]
-    if VsockListenSys.getsockopt(client.borrow().raw_fd(), SOL_IP, SO_ORIGINAL_DST, mut wanted, mut len) != 0 { return 0 }
-    peer_words(client)[1].to_u64() << 16 | (wanted[0] >> 16).to_u16().swap_bytes().to_u64()
+    if VsockListenSys.getsockopt(client.borrow().raw_fd(), SOL_IP, SO_ORIGINAL_DST, mut wanted, mut len) != 0 { return .None }
+    .Some(Wish {
+        from: std.sys.Ipv4Addr.from_bits(peer_words(client)[1].swap_bytes())
+        to: std.sys.Ipv4Addr.from_bits(wanted[1].swap_bytes())
+        port: (wanted[0] >> 16).to_u16().swap_bytes()
+    })
 }

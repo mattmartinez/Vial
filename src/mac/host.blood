@@ -1,15 +1,21 @@
 /// Lets the guest reach services that listen only on this Mac's loopback address, as QEMU's network does on Linux.
-/// The daemon keeps some connections to the guest's agent open. For each client in the guest, the agent writes a port
-/// number on one of them. The daemon answers whether the port is open, and connects that one to it.
+/// The daemon keeps some connections to the guest's agent open. For each client in the guest, the agent writes an address
+/// and a port on one of them. The daemon answers whether the port is open, and connects that one to it. While macOS passes
+/// no packets of the guest on, the agent also asks for the ports of other computers.
 namespace vial
 
 const TOK_OPENING_BASE: u64 = 3000
 const TOK_SPARE_BASE: u64 = 3100
 const SPARES: u64 = 16
-const TOK_HOST_DIAL_BASE: u64 = 4000
-const MAX_HOST_DIALS: u64 = 256
+const TOK_HOST_DIAL_BASE: u64 = 10_000
+/// A computer that does not answer takes a place for 15 seconds.
+const MAX_HOST_DIALS: u64 = 1024
 const HOST_LINE: u64 = 64
 const NEXT_TRY_NS: u64 = 1_000_000_000
+
+const DARWIN_TCP: i32 = 6
+const DARWIN_KEEP_ALIVE: i32 = 8
+const DARWIN_IDLE_SECONDS: i32 = 0x10
 
 struct HostSide {
     opening: [i32; 16] = [-1; 16]
@@ -48,34 +54,50 @@ fn add_spare(mut h: HostSide, mut poller: std.sys.Poller, m: Machine, slot: u64,
     else { std.sys.close_quiet(move guest) }
 }
 
-fn refuse_guest(asker: i32) needs { std.sys.Net, std.sys.Fs } {
+fn turn_away(asker: i32, answer: u8) needs { std.sys.Net, std.sys.Fs } {
     let guest = std.os.from_raw(asker)
-    let _ = (try std.sys.Net.send(guest, [vm.HOST_CLOSED])).is_ok()
+    let _ = (try std.sys.Net.send(guest, [answer])).is_ok()
     std.sys.close_quiet(move guest)
 }
 
-fn finish_host_dial(mut st: DaemonState, mut poller: std.sys.Poller, done: Option<vm.Dialed>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+/// Sends small pieces at once, as they came from the guest. The client's own checks for a dead connection end in the
+/// guest, so macOS makes such checks here after a minute of silence.
+fn tune_far_socket(raw: i32) needs { VsockConnectSys } {
+    let _ = VsockConnectSys.setsockopt(raw, DARWIN_TCP, std.os.TCP_NODELAY, [1], 4)
+    let _ = VsockConnectSys.setsockopt(raw, DARWIN_TCP, DARWIN_IDLE_SECONDS, [60], 4)
+    let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, DARWIN_KEEP_ALIVE, [1], 4)
+}
+
+fn finish_host_dial(mut st: DaemonState, mut poller: std.sys.Poller, done: Option<vm.Dialed>) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let .Some(d) = done else { return }
-    if d.target < 0 { refuse_guest(d.asker); return }
+    if d.target < 0 { turn_away(d.asker, vm.HOST_CLOSED); return }
+    tune_far_socket(d.target)
     let guest = std.os.from_raw(d.asker)
     let target = std.os.from_raw(d.target)
     if (try std.sys.Net.send(guest, [vm.HOST_OPEN])).is_err() { std.sys.close_quiet(move guest); std.sys.close_quiet(move target); return }
     st.port_relay.join(mut poller, move guest, move target, d.tail.view_of())
 }
 
-/// Reads the port that a client in the guest wants.
-fn use_spare(mut st: DaemonState, mut poller: std.sys.Poller, tok: u64, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+/// The address and the port that a client in the guest wants.
+fn read_ask(line: str) -> Option<(std.sys.Ipv4Addr, u16)> {
+    let words = line.trim().split(" ")
+    let port = if words.len() == 2 { number(words[1]) } else { 0 }
+    if port < 1 || port > 65535 { return .None }
+    let .Ok(address) = try std.sys.Ipv4Addr.parse(words[0]) else { return .None }
+    .Some((address, port.to_u16()))
+}
+
+fn use_spare(mut st: DaemonState, mut poller: std.sys.Poller, tok: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let before = st.host.spares.active_count()
     let .Some(ask) = st.host.spares.step(mut poller, tok) else {
         if st.host.spares.active_count() < before { st.host.try_at = now + NEXT_TRY_NS }
         return
     }
-    let port = number(ask.line.trim())
-    if port < 1 || port > 65535 || !st.port_relay.has_room(st.fwd_pool.active + st.fwd_pool.waiting.len() + st.host.dialer.active_count()) {
-        refuse_guest(ask.raw)
-        return
-    }
-    let done = st.host.dialer.start(mut poller, ask.raw, port.to_u16(), ask.tail, now)
+    let room = st.port_relay.has_room(st.fwd_pool.active + st.fwd_pool.waiting.len() + st.host.dialer.active_count())
+    let wish: Option<(std.sys.Ipv4Addr, u16)> = if room { read_ask(ask.line) } else { .None }
+    let .Some((address, port)) = wish else { turn_away(ask.raw, vm.HOST_CLOSED); return }
+    let done = if address.text() == vm.HOST_ADDRESS { st.host.dialer.start(mut poller, ask.raw, port, ask.tail, now) }
+        else { st.host.dialer.start_far(mut poller, ask.raw, address, port, ask.tail, now) }
     finish_host_dial(mut st, mut poller, done)
 }
 
@@ -93,7 +115,7 @@ fn host_event(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, tok: 
 }
 
 fn sweep_host_side(mut h: HostSide, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    for raw in h.dialer.sweep(mut poller, now) { refuse_guest(raw) }
+    for raw in h.dialer.sweep(mut poller, now) { turn_away(raw, vm.HOST_SILENT) }
 }
 
 fn drop_spares(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {

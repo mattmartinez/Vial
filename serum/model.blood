@@ -32,6 +32,13 @@ pub struct Profile {
 pub fn Profile.is_on(p: Profile) -> bool { p.state == "Running" }
 pub fn Container.is_on(c: Container) -> bool { c.state == "running" }
 
+/// What the list says while it is empty.
+pub fn Profile.empty_hint(p: Profile) -> str {
+    if !p.is_on() { "Start the profile to see its containers." }
+    else if p.warning.contains("Docker unavailable") { "Waiting for Docker…" }
+    else { "No containers yet." }
+}
+
 /// Guest text can be any length. This much fills a tooltip.
 priv const MAX_TEXT: u64 = 400
 

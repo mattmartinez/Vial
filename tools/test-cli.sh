@@ -421,6 +421,8 @@ else
 	{ nrun doctor || true; } 2>&1 | grep "QEMU emulator version 9.0.0" >/dev/null
 fi
 if { nrun doctor || true; } 2>&1 | grep -i "limactl"; then exit 1; fi
+# macOS turns IP forwarding on when the first machine starts, so without one it is no news.
+if { nrun doctor || true; } 2>&1 | grep 'IP forwarding'; then exit 1; fi
 mkdir -p "$nstub/vms/web/sock"
 printf '{"name":"web","cid":10,"arch":"%s","cpu":2,"memory":3,"disk":20,"mounts":["/work/a b","/data"]}\n' "$arch" > "$nstub/vms/web/config.json"
 : > "$nstub/vms/web/disk.img"

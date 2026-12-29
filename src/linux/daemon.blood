@@ -267,13 +267,15 @@ fn sync_guest_clock(m: Machine, guest_at: u64) needs { std.sys.Clock, std.sys.Ne
     }
 }
 
-fn guest_poller_worker(m: Machine, stop_ch: std.sync.Channel<u8>, ports_ch: std.sync.Channel<vm.AgentStatus>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+fn guest_poller_worker(m: Machine, stop_ch: std.sync.Channel<u8>, ports_ch: std.sync.Channel<vm.AgentStatus>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
+    let steering = Steering {}
     loop {
         match std.sync.Channel.recv_timeout(stop_ch, 1_000_000_000) {
             .Ok(_) => return,
             .Err(.Closed) => return,
             .Err(_) => (),
         }
+        steer_guest(m, mut steering)
         let .Some(raw_json) = native_control_query(m, "status", 2_000_000_000) else { continue }
         let .Some(status) = (try std.json.decode<vm.AgentStatus>(raw_json.trim())).ok() else { continue }
         sync_guest_clock(m, status.at)
@@ -654,13 +656,14 @@ fn daemon_loop(
                 return .None
             }
             limit_console(console, console_limit(), mut told)
+            sweep_far(mut st.udp, mut poller, now)
         }
         let stuck = st.docker_relay.tick(mut poller, now) + st.port_relay.tick(mut poller, now)
         if stuck > 0 { daemon_log("closed connections that one side had left and the other one no longer read: $stuck") }
         while std.sync.Channel.try_recv(ports_ch) is .Ok(wanted) {
             notice_boot(mut st, mut poller, wanted, now)
             reconcile_forwards(mut st, mut poller, wanted.ports.view_of())
-            reconcile_udp(mut st, mut poller, m, wanted.udp.view_of(), now)
+            reconcile_udp(mut st, mut poller, m, wanted, now)
         }
         sweep_daemon_pending(mut st, mut poller, now)
         start_waiting(mut st, mut poller, m, now)

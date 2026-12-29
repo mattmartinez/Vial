@@ -332,8 +332,7 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     e.put_right(SMALL, "Port", RIGHT - 34.0, y + 15.3, DIM)
     y += 30.0
     if q.containers.is_empty() {
-        let hint = if !q.is_on() { "Start the profile to see its containers." } else if q.warning.is_empty() { "No containers yet." } else { "Waiting for Docker…" }
-        e.put(SMALL, hint, LEFT, y + 9.0, MUTED)
+        e.put(SMALL, q.empty_hint(), LEFT, y + 9.0, MUTED)
         return y + 22.0
     }
     for i in 0..q.containers.len() { p.draw_service(mut e, q.containers[i], i, y + 30.0 * i.to_f64()) }

@@ -1,27 +1,22 @@
-/// Serves the guest's UDP ports on this computer's loopback address.
+/// Serves the guest's UDP ports on this computer's loopback address, and sends datagrams of the guest to other computers.
 namespace vial
 
 const DAEMON_TOK_UDP_BASE: u64 = 5000
 const DAEMON_TOK_UDP_LINE: u64 = 6000
 const UDP_AT_ONCE: u64 = 64
 
-@derive(Copy)
-struct UdpClient {
-    from: std.sys.SocketAddr
-    seen: u64
-    // The guest has heard of this client and not only of the last one with its number.
-    known: bool = false
-}
-
 struct UdpDoor {
     port: u16 = 0
     raw: i32 = -1
-    clients: Vec<UdpClient> = []
+    clients: Vec<vm.Client> = []
 }
 
 struct UdpSide {
     line: vm.DatagramLine = vm.DatagramLine.none()
     doors: Vec<UdpDoor> = []
+    // For each client in the guest that sends to other computers. The guest has used this once `far_used` is true.
+    far: Vec<FarSocket> = []
+    far_used: bool = false
 }
 
 fn close_door(mut d: UdpDoor, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
@@ -31,7 +26,13 @@ fn close_door(mut d: UdpDoor, mut poller: std.sys.Poller) needs { std.sys.Poll, 
 
 fn close_udp(mut u: UdpSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
     for d in mut u.doors { close_door(mut d, mut poller) }
+    for s in mut u.far { close_far(mut s, mut poller) }
     u.line.close(mut poller)
+}
+
+/// macOS sends no more than 9,216 bytes at once until the socket has a larger buffer.
+fn take_large(raw: i32) needs { VsockConnectSys } {
+    if std.os.target() is .MacOs { let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_SNDBUF, [(2 * vm.MAX_DATAGRAM).to_i32()], 4) }
 }
 
 fn open_door(mut u: UdpSide, mut poller: std.sys.Poller, port: u16) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
@@ -41,8 +42,7 @@ fn open_door(mut u: UdpSide, mut poller: std.sys.Poller, port: u16) -> bool need
     let at = std.sys.SocketAddr.V4 { ip: port_address(port), port: port }
     let raw = match try std.sys.bind_udp(at) { .Ok(fd) => vm.watch_socket(mut poller, move fd, DAEMON_TOK_UDP_BASE + slot), .Err(_) => -1 }
     if raw < 0 { return false }
-    // macOS sends no more than 9,216 bytes at once until the socket has a larger buffer.
-    if std.os.target() is .MacOs { let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_SNDBUF, [(2 * vm.MAX_DATAGRAM).to_i32()], 4) }
+    take_large(raw)
     if slot == u.doors.len() { u.doors.push(UdpDoor {}) }
     u.doors[slot] = UdpDoor { port: port, raw: raw }
     true
@@ -55,19 +55,6 @@ fn open_udp_line(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, no
     st.udp.line = vm.DatagramLine.open(mut poller, move ours, DAEMON_TOK_UDP_LINE)
 }
 
-/// The number of a client. A new one gets the number that nobody has used for the longest time once all are taken.
-fn udp_client(mut clients: Vec<UdpClient>, from: std.sys.SocketAddr, now: u64) -> u64 {
-    let oldest: u64 = 0
-    for i in 0..clients.len() {
-        if clients[i].from == from { clients[i].seen = now; return i }
-        if clients[i].seen < clients[oldest].seen { oldest = i }
-    }
-    let new = UdpClient { from: from, seen: now }
-    if clients.len() < vm.MAX_CLIENTS { clients.push(new); return clients.len() - 1 }
-    clients[oldest] = new
-    oldest
-}
-
 fn from_here(from: std.sys.SocketAddr) -> bool { match from { .V4 { ip, .. } => ip.octets()[0] == 127, .V6 { .. } => false } }
 
 fn take_datagrams(mut u: UdpSide, slot: u64, now: u64) needs { std.sys.Net } {
@@ -77,14 +64,15 @@ fn take_datagrams(mut u: UdpSide, slot: u64, now: u64) needs { std.sys.Net } {
         data.clear()
         let info = match try std.sys.Net.recv_from(door, mut data, vm.MAX_DATAGRAM) { .Ok(info) => info, .Err(_) => break }
         if !from_here(info.addr) { continue }
-        let i = udp_client(mut u.doors[slot].clients, info.addr, now)
+        let i = vm.client_number(mut u.doors[slot].clients, info.addr, now)
         if u.line.put(u.doors[slot].port, i, !u.doors[slot].clients[i].known, data.view_of()) { u.doors[slot].clients[i].known = true }
     }
     let _ = std.os.into_raw(move door)
 }
 
-fn return_datagrams(mut u: UdpSide) needs { std.sys.Net } {
+fn return_datagrams(mut u: UdpSide, mut poller: std.sys.Poller, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     for d in u.line.take() {
+        if d.port == vm.FAR_PORT { send_far(mut u, mut poller, d, now); continue }
         for to in u.doors {
             if to.raw < 0 || to.port != d.port || d.client >= to.clients.len() { continue }
             let door = std.os.from_raw(to.raw)
@@ -95,30 +83,33 @@ fn return_datagrams(mut u: UdpSide) needs { std.sys.Net } {
 }
 
 /// Answers with false if the event belongs to something else.
-fn udp_event(mut u: UdpSide, mut poller: std.sys.Poller, ev: std.sys.PollEvent, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn udp_event(mut u: UdpSide, mut poller: std.sys.Poller, ev: std.sys.PollEvent, now: u64) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let tok = ev.token.raw
-    if tok < DAEMON_TOK_UDP_BASE || tok > DAEMON_TOK_UDP_LINE { return false }
+    let far = tok >= TOK_FAR_BASE && tok < TOK_FAR_BASE + vm.MAX_CLIENTS
+    if !far && (tok < DAEMON_TOK_UDP_BASE || tok > DAEMON_TOK_UDP_LINE) { return false }
     let alive = true
-    if tok < DAEMON_TOK_UDP_LINE {
+    if far { hear_far(mut u, tok - TOK_FAR_BASE, now) }
+    else if tok < DAEMON_TOK_UDP_LINE {
         let slot = tok - DAEMON_TOK_UDP_BASE
         if slot < u.doors.len() && u.doors[slot].raw >= 0 { take_datagrams(mut u, slot, now) }
     } else if u.line.is_open() && (ev.readable || ev.hangup || ev.error) {
         alive = u.line.fill()
-        return_datagrams(mut u)
+        return_datagrams(mut u, mut poller, now)
     }
     if !alive || !u.line.flush(mut poller) { u.line.close(mut poller) }
     true
 }
 
-fn reconcile_udp(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, wanted: [u16], now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, VsockConnectSys } {
-    for d in mut st.udp.doors { if d.raw >= 0 && !holds(wanted, d.port) { close_door(mut d, mut poller) } }
-    for port in wanted {
+fn reconcile_udp(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, guest: vm.AgentStatus, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio, VsockConnectSys } {
+    for d in mut st.udp.doors { if d.raw >= 0 && !holds(guest.udp.view_of(), d.port) { close_door(mut d, mut poller) } }
+    for port in guest.udp {
         let open = for d in st.udp.doors { if d.port == port { break true } } else { false }
         if open || port < min_host_port() { continue }
         let served = open_door(mut st.udp, mut poller, port)
         note_port(mut st, "UDP port $port", served)
     }
-    let used = for d in st.udp.doors { if d.raw >= 0 { break true } } else { false }
+    if guest.far { st.udp.far_used = true }
+    let used = st.udp.far_used || for d in st.udp.doors { if d.raw >= 0 { break true } } else { false }
     if used && !st.udp.line.is_open() { open_udp_line(mut st, mut poller, m, now) }
     if !used { st.udp.line.close(mut poller) }
 }

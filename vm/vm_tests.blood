@@ -352,6 +352,17 @@ test "a dialer reaches ports of both loopback addresses and reports a closed one
     }
 }
 
+fn local_port(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + n).to_u16()) }
+
+test "a new UDP client gets the number that nobody has used for the longest time" {
+    let clients: Vec<Client> = []
+    for n in 0..MAX_CLIENTS { assert client_number(mut clients, local_port(n), n) == n }
+    clients[1].known = true
+    assert client_number(mut clients, local_port(0), 5_000) == 0
+    assert client_number(mut clients, local_port(9_000), 5_001) == 1
+    assert !clients[1].known && clients.len() == MAX_CLIENTS
+}
+
 test "datagrams keep their port, client, and size on one connection, and a full line drops them" {
     provide { std.sys.Host } {
         let poller = std.sys.Poll.open()?

@@ -559,6 +559,16 @@ test "numbers and ports read the way people write them" {
     for good in ["a", "0web", "my_box-2", "x".repeat(32)] { assert is_profile_name(good) }
 }
 
+test "an empty list waits for Docker only while Docker does not answer" {
+    let rows: [(str, str, str); 4] = [
+        ("Running", "", "No containers yet."),
+        ("Running", "This machine has no internet. Run vial doctor to see why.", "No containers yet."),
+        ("Running", "Guest metrics unavailable. Docker unavailable. Check the CLI and guest socket.", "Waiting for Docker…"),
+        ("Stopped", "", "Start the profile to see its containers."),
+    ]
+    for r in rows { assert Profile { name: "web", state: r.0.clone(), warning: r.1.clone() }.empty_hint() == r.2 }
+}
+
 test "commands reach the vial program as plain arguments, and failures explain themselves" {
     provide { std.sys.Host } {
         let e = Errands { vial: "/bin/echo", path: "" }

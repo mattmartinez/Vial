@@ -1,0 +1,100 @@
+/// Connects machines to other computers while macOS does not. Their packets need the IP forwarding of macOS, and some VPN
+/// clients turn that off until they disconnect. Vial never turns it on again, because that takes root, and the VPN client
+/// has its reasons. Instead, the guest's agent hands over new connections and datagrams, and the daemon makes them itself,
+/// as any other program on this Mac.
+namespace vial
+
+const TOK_FAR_BASE: u64 = 12_000
+const FAR_IDLE_NS: u64 = 90_000_000_000
+
+/// Whether macOS passes on nothing that machines send to other computers. QEMU on Linux makes their connections itself.
+fn is_cut_off() -> bool needs { VsockConnectSys } {
+    if !(std.os.target() is .MacOs) { return false }
+    let forwards: [i32; 1] = [1]
+    let len: [u64; 1] = [4]
+    VsockConnectSys.sysctl(std.bytes.of_str("net.inet.ip.forwarding\0"), mut forwards, mut len, 0, 0) == 0 && forwards[0] == 0
+}
+
+/// Whether the guest's agent hands new connections over, and what it last said if it cannot.
+struct Steering {
+    far: bool = false
+    problem: str = ""
+}
+
+/// Tells the guest's agent whether new connections have to come here. While they do, the agent hears it again each second,
+/// because the guest can start again.
+fn steer_guest(m: Machine, mut s: Steering) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
+    let need = is_cut_off()
+    if !need && !s.far { return }
+    let .Some(said) = native_control_query(m, if need { "far on" } else { "far off" }, 5_000_000_000) else { return }
+    if !said.starts_with("ok") {
+        if said != s.problem { daemon_log("the guest cannot change the way of its connections: ${said.trim()}") }
+        s.problem = said
+        return
+    }
+    if need != s.far { daemon_log(if need { "IP forwarding is off, so this process makes the machine's new connections" } else { "IP forwarding is on again, so macOS passes the machine's new connections on" }) }
+    s = Steering { far: need }
+}
+
+/// The answer to a base disk that could not be built. Its machine has no agent that could hand connections over.
+fn base_problem(text: str) -> Reply needs { VsockConnectSys } {
+    let why = if is_cut_off() { " IP forwarding is off on this Mac, so the build had no internet. Some VPN clients turn it off until you disconnect." } else { "" }
+    Reply { code: 1, err: "$text$why" }
+}
+
+/// This computer's side of one client in the guest.
+@derive(Copy)
+struct FarSocket {
+    raw: i32 = -1
+    seen: u64 = 0
+}
+
+fn close_far(mut s: FarSocket, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    vm.deregister_and_close(mut poller, s.raw)
+    s.raw = -1
+}
+
+fn sweep_far(mut u: UdpSide, mut poller: std.sys.Poller, now: u64) needs { std.sys.Poll, std.sys.Fs } {
+    for s in mut u.far { if s.raw >= 0 && now >= s.seen + FAR_IDLE_NS { close_far(mut s, mut poller) } }
+}
+
+fn open_far(mut poller: std.sys.Poller, tok: u64) -> i32 needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let any = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: 0 }
+    let raw = match try std.sys.bind_udp(any) { .Ok(fd) => vm.watch_socket(mut poller, move fd, tok), .Err(_) => -1 }
+    if raw >= 0 { take_large(raw) }
+    raw
+}
+
+/// Sends a datagram of the guest to another computer. Each client in the guest has a port of its own here.
+fn send_far(mut u: UdpSide, mut poller: std.sys.Poller, d: vm.Datagram, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if d.client >= vm.MAX_CLIENTS || d.data.len() < vm.FAR_HEAD { return }
+    if u.far.is_empty() { u.far = Vec.filled(vm.MAX_CLIENTS, FarSocket {}) }
+    if d.fresh { close_far(mut u.far[d.client], mut poller) }
+    if u.far[d.client].raw < 0 { u.far[d.client].raw = open_far(mut poller, TOK_FAR_BASE + d.client) }
+    if u.far[d.client].raw < 0 { return }
+    u.far[d.client].seen = now
+    let frame = d.data.view_of()
+    let to = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(frame, 0)), port: std.bytes.load_u16_be(frame, 4) }
+    let fd = std.os.from_raw(u.far[d.client].raw)
+    let _ = (try std.sys.Net.send_to(fd, to, frame[vm.FAR_HEAD..frame.len])).is_ok()
+    let _ = std.os.into_raw(move fd)
+}
+
+/// Passes on what other computers answered to a client in the guest.
+fn hear_far(mut u: UdpSide, client: u64, now: u64) needs { std.sys.Net } {
+    if client >= u.far.len() || u.far[client].raw < 0 { return }
+    u.far[client].seen = now
+    let fd = std.os.from_raw(u.far[client].raw)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..UDP_AT_ONCE {
+        data.clear()
+        let info = match try std.sys.Net.recv_from(fd, mut data, vm.MAX_DATAGRAM) { .Ok(info) => info, .Err(_) => break }
+        let .V4 { ip, port } = info.addr else { continue }
+        let frame = std.bytes.Bytes.new()
+        frame.push_u32_be(ip.bits())
+        frame.push_u16_be(port)
+        frame.push_bytes(data.view_of())
+        let _ = u.line.put(vm.FAR_PORT, client, false, frame.view_of())
+    }
+    let _ = std.os.into_raw(move fd)
+}

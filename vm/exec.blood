@@ -44,6 +44,8 @@ pub struct AgentStatus {
     pub containers: Vec<AgentLoad> = []
     pub ports: Vec<u16> = []
     pub udp: Vec<u16> = []
+    /// New connections to other computers go through this one.
+    pub far: bool = false
 }
 
 pub struct Frame {

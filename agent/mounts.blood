@@ -2,7 +2,7 @@ namespace agent
 
 const CIDATA_MOUNT: str = "/mnt/cidata"
 const HOSTS_FILE: str = "/etc/hosts"
-const HOST_ALIAS: str = "$HOST_ADDRESS host.docker.internal"
+const HOST_ALIAS: str = "${vm.HOST_ADDRESS} host.docker.internal"
 const RESOLVED_DIR: str = "/etc/systemd/resolved.conf.d"
 const RESOLVED_BODY: str = "[Resolve]\nDNSStubListenerExtra=172.17.0.1\n"
 // Ubuntu installs its security updates in the background. Until they are in, the guest would refuse its power button.
@@ -56,7 +56,7 @@ fn ensure_host_alias() needs { std.sys.Fs, std.sys.Process } {
 /// alone that Vial has not written.
 fn with_host_gateway(conf: str) -> str {
     if conf.contains("host-gateway") { return conf.clone() }
-    conf.replace(DOCKER_DNS, "$DOCKER_DNS  \"host-gateway-ips\": [\"$HOST_ADDRESS\"],\n")
+    conf.replace(DOCKER_DNS, "$DOCKER_DNS  \"host-gateway-ips\": [\"${vm.HOST_ADDRESS}\"],\n")
 }
 
 fn ensure_host_gateway() needs { std.sys.Fs } {

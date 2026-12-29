@@ -1,0 +1,231 @@
+/// The guest's way to other computers while macOS does not pass its packets on, because a VPN client has turned that off.
+/// The firewall takes the packets out at the network card, as the last step, so all rules of Docker and Kubernetes still
+/// count. They go to a network namespace that has nothing but sockets of this agent. There, the agent takes the place of
+/// all other computers, and the computer connects to the real ones.
+namespace agent
+
+const TOK_FAR_DOOR: u64 = 9
+const TOK_FAR_QUEUE: u64 = 10
+const TOK_FAR_UDP: u64 = 11
+const FAR_TCP_QUEUE: u16 = 5651
+const FAR_UDP_QUEUE: u16 = 5652
+const FAR_SPACE: str = "/run/netns/vial"
+/// The address of the namespace's network card. A packet needs it, or the kernel there takes it for someone else's.
+const FAR_CARD: str = "02:76:69:61:6c:01"
+/// A bit that neither Docker nor Kubernetes uses.
+const FAR_MARK: str = "0x1000"
+
+const CLONE_NEWNET: i32 = 0x40000000
+const AF_INET: i32 = 2
+const IPPROTO_RAW: i32 = 255
+const SOL_SOCKET: i32 = 1
+const SO_RCVBUFFORCE: i32 = 33
+/// Datagrams come in bursts, and what does not fit is lost.
+const FAR_UDP_ROOM: i32 = 4 << 20
+const MAX_QUEUED: u64 = 1 << 17
+const NEXT_STEER_NS: u64 = 10_000_000_000
+
+struct FarSide {
+    door: i32 = -1
+    queue: Queue = Queue { number: FAR_TCP_QUEUE }
+    queue_armed: bool = false
+    on: bool = false
+    // Why the last attempt to change this failed, and when to try again.
+    problem: str = ""
+    try_at: u64 = 0
+}
+
+/// Makes the namespace, and the pair of network cards that leads there.
+fn space_steps() -> [str; 8] {
+    [
+        "ip netns add vial",
+        "ip link add vial0 mtu 65535 type veth peer name vial1 mtu 65535 address $FAR_CARD netns vial",
+        "ip address add 192.0.0.1/30 dev vial0",
+        "ip link set vial0 up",
+        "ip -n vial address add 192.0.0.2/30 dev vial1",
+        "ip -n vial link set lo up",
+        "ip -n vial link set vial1 up",
+        "ip -n vial route add default via 192.0.0.1",
+    ]
+}
+
+/// In the namespace, the agent gets the first packet of each connection and all datagrams.
+fn space_rules() -> str {
+    "table ip vial {
+        chain hold {
+            type filter hook prerouting priority mangle
+            tcp flags & (fin | syn | rst | ack) == syn queue num $FAR_TCP_QUEUE bypass
+            meta l4proto udp queue num $FAR_UDP_QUEUE bypass
+        }
+        chain door {
+            type nat hook prerouting priority dstnat
+            meta l4proto tcp redirect to :${vm.HOST_DOOR}
+        }
+        chain refuse {
+            type filter hook input priority filter
+            meta mark $CLOSED_MARK reject with tcp reset
+        }
+    }"
+}
+
+/// Hands every marked packet to the namespace instead of the network card.
+fn exit_tables(device: str) -> str {
+    "table ip vial {
+        chain out {
+            type filter hook postrouting priority srcnat + 50
+        }
+    }
+    table netdev vial {
+        chain out {
+            type filter hook egress device \"$device\" priority 0
+            meta mark & $FAR_MARK == $FAR_MARK ether daddr set $FAR_CARD fwd to \"vial0\"
+        }
+    }"
+}
+
+/// Marks the connections that leave the computer's own network. If `on` is false, only those go on that have the mark
+/// already.
+fn exit_rules(device: str, routes: str, on: bool) -> str {
+    let rules = "flush chain ip vial out\n"
+    if on {
+        for line in routes.lines() {
+            let cols = line.split("\t")
+            if cols.len() < 8 || cols[0] != device || cols[1] == "00000000" || cols[2] != "00000000" { continue }
+            rules.push("add rule ip vial out ip daddr & ${route_address(cols[7]).text()} == ${route_address(cols[1]).text()} return\n")
+        }
+        rules.push("add rule ip vial out oifname \"$device\" ip daddr < 224.0.0.0 meta l4proto { tcp, udp } ct mark set ct mark | $FAR_MARK\n")
+    }
+    rules.push("add rule ip vial out ct mark & $FAR_MARK == $FAR_MARK meta mark set meta mark | $FAR_MARK\n")
+    rules
+}
+
+fn remove_space() needs { std.sys.Process } {
+    for step in ["nft delete table netdev vial", "nft delete table ip vial", "ip link delete vial0", "ip netns delete vial"] {
+        let _ = run_quiet([w.clone() for w in step.split(" ")])
+    }
+}
+
+/// Takes this thread to a network namespace.
+fn go_to(space: std.os.Fd) needs { VsockListenSys } fails { std.sys.IoError } {
+    let _ = try { VsockListenSys.setns(space.borrow().raw_fd(), CLONE_NEWNET)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, FAR_SPACE) }
+}
+
+/// Opens the agent's sockets in the namespace. A socket stays where it was made, so this thread comes back at once.
+fn open_far_sockets(mut st: ServeState) needs { std.sys.Net, std.sys.Fs, std.sys.Stdio, std.sys.Process, VsockListenSys } fails { std.sys.IoError } {
+    let home = std.sys.Fs.open("/proc/thread-self/ns/net", .Read)?
+    defer std.sys.close_quiet(move home)
+    let space = std.sys.Fs.open(FAR_SPACE, .Read)?
+    defer std.sys.close_quiet(move space)
+    go_to(space)?
+    let door = try open_guest_door()
+    st.far.queue.raw = open_queue(FAR_TCP_QUEUE, KNOCK_BYTES)
+    st.udp.far_queue.raw = open_queue(FAR_UDP_QUEUE, 65535)
+    st.udp.far_sender = try { VsockListenSys.socket(AF_INET, SOCK_RAW | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, IPPROTO_RAW)? } catch { std.os.Errno { .. } => -1 }
+    if (try go_to(home)).is_err() {
+        log("cannot come back from the network namespace, so this process starts again")
+        std.sys.Process.exit(1)
+    }
+    st.far.door = door?
+    if st.far.queue.raw < 0 || st.udp.far_queue.raw < 0 || st.udp.far_sender < 0 { fail std.sys.io_of(std.os.EPERM, FAR_SPACE) }
+    let _ = VsockListenSys.setsockopt(st.udp.far_queue.raw, SOL_SOCKET, SO_RCVBUFFORCE, [FAR_UDP_ROOM], 4)
+}
+
+fn close_far_side(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for raw in [st.far.door, st.far.queue.raw, st.udp.far_queue.raw, st.udp.far_sender] { vm.deregister_and_close(mut poller, raw) }
+    st.far = FarSide {}
+    st.udp.far_queue.raw = -1
+    st.udp.far_sender = -1
+}
+
+/// Answers with the step that failed, or with nothing.
+fn open_far_side(mut st: ServeState, mut poller: std.sys.Poller, device: str) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process, VsockListenSys } {
+    remove_space()
+    for step in space_steps() { if !run_quiet([w.clone() for w in step.split(" ")]) { return step.clone() } }
+    if !run_quiet(["ip", "netns", "exec", "vial", "nft", space_rules()]) { return "nft in the namespace" }
+    if !run_quiet(["nft", exit_tables(device)]) { return "nft" }
+    try {
+        open_far_sockets(mut st)?
+        std.sys.Poll.register(mut poller, st.far.door, std.sys.Token { raw: TOK_FAR_DOOR }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register(mut poller, st.udp.far_queue.raw, std.sys.Token { raw: TOK_FAR_UDP }, std.sys.Interest.of(.Readable))?
+        ""
+    } catch { std.sys.IoError { kind, path } => { close_far_side(mut st, mut poller); "$path: ${std.sys.IoKind.message(kind)}" } }
+}
+
+/// Sends new connections to other computers through this one, or stops that. The others keep their way. The computer asks
+/// for it each second.
+fn steer(mut st: ServeState, mut poller: std.sys.Poller, on: bool, now: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, std.sys.Process, VsockListenSys } {
+    if on == st.far.on { return "ok\n" }
+    if now < st.far.try_at { return "err ${st.far.problem}\n" }
+    let routes = read("/proc/net/route")
+    let .Some((device, _)) = default_route(routes) else { return "err no network yet\n" }
+    let problem = if st.far.door < 0 { open_far_side(mut st, mut poller, device) } else { "" }
+    if problem.is_empty() && !run_quiet(["nft", exit_rules(device, routes, on)]) { problem = "nft" }
+    if !problem.is_empty() {
+        if problem != st.far.problem { log("cannot change the way to other computers. This step failed: $problem") }
+        st.far.problem = problem.clone()
+        st.far.try_at = now + NEXT_STEER_NS
+        return "err $problem\n"
+    }
+    st.far.on = on
+    st.far.problem = ""
+    log(if on { "macOS does not pass packets on, so new connections go through the computer" } else { "macOS passes packets on again" })
+    "ok\n"
+}
+
+/// The sender of a datagram, and a frame with it for the computer. The kernel cuts the last 4 bytes off the largest one,
+/// so that one is lost.
+fn read_letter(packet: [u8]) -> Option<(std.sys.SocketAddr, std.bytes.Bytes)> {
+    let .Some(k) = read_knock(0, packet) else { return .None }
+    let start = (packet[0] & 15).to_u64() * 4 + 8
+    if packet[9] != UDP || packet.len < start || packet.len != std.bytes.load_u16_be(packet, 2).to_u64() { return .None }
+    let frame = std.bytes.Bytes.new()
+    frame.push_u32_be(k.wish.to.bits())
+    frame.push_u16_be(k.wish.port)
+    frame.push_bytes(packet[start..packet.len])
+    .Some((std.sys.SocketAddr.V4 { ip: k.wish.from, port: k.from_port }, frame))
+}
+
+/// Takes the datagrams that go to other computers out of the firewall's queue, and gives them to the computer.
+fn hear_far(mut s: UdpSide, now: u64) needs { std.sys.Net } {
+    let queue = std.os.from_raw(s.far_queue.raw)
+    let data = std.bytes.Bytes.new()
+    for _ in 0..UDP_AT_ONCE {
+        data.clear()
+        if ((try std.sys.Net.recv_upto(queue, mut data, MAX_QUEUED)).ok() ?? 0) == 0 { break }
+        for p in read_queued(data.view_of()).0 {
+            decide(s.far_queue, p.id, NF_DROP, 0)
+            let .Some((from, frame)) = read_letter(data.view_range(p.start, p.end)) else { continue }
+            let i = vm.client_number(mut s.far_clients, from, now)
+            if s.line.put(vm.FAR_PORT, i, !s.far_clients[i].known, frame.view_of()) { s.far_clients[i].known = true }
+        }
+    }
+    let _ = std.os.into_raw(move queue)
+}
+
+/// An IPv4 packet with a datagram from another computer. The kernel fills in the checksum of the packet, and a zero says
+/// that the datagram has none.
+fn letter_packet(frame: [u8], to: std.sys.Ipv4Addr, port: u16) -> std.bytes.Bytes {
+    let len = (frame.len - vm.FAR_HEAD + 8).to_u16()
+    let out = std.bytes.Bytes.new()
+    out.push_bytes([0x45, 0])
+    out.push_u16_be(20 + len)
+    out.push_bytes([0, 0, 0, 0, 64, UDP, 0, 0])
+    out.push_bytes(frame[0..4])
+    out.push_u32_be(to.bits())
+    out.push_bytes(frame[4..6])
+    out.push_u16_be(port)
+    out.push_u16_be(len)
+    out.push_bytes([0, 0])
+    out.push_bytes(frame[vm.FAR_HEAD..frame.len])
+    out
+}
+
+/// Gives an answer of another computer to its client, as if it came straight from there.
+fn return_far(s: UdpSide, d: vm.Datagram) needs { std.sys.Net } {
+    if s.far_sender < 0 || d.client >= s.far_clients.len() || d.data.len() < vm.FAR_HEAD { return }
+    let .V4 { ip, port } = s.far_clients[d.client].from else { return }
+    let packet = letter_packet(d.data.view_of(), ip, port)
+    let sender = std.os.from_raw(s.far_sender)
+    let _ = (try std.sys.Net.send_to(sender, std.sys.SocketAddr.V4 { ip: ip, port: 0 }, packet.view_of())).is_ok()
+    let _ = std.os.into_raw(move sender)
+}

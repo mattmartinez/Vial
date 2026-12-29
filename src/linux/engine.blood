@@ -34,7 +34,7 @@ fn read_local_agent() -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
 /// Whether the script in the guest got to its end. A message of the kernel can cut one of systemd's characters in two, so the console's log is not always text.
 fn base_is_ready(log: [u8]) -> bool { std.text.from_utf8_lossy(log).contains("VIAL_BASE_OK") }
 
-fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, VsockConnectSys } {
     let .Some(agent_bytes) = read_local_agent() else {
         return Reply { code: 1, err: "Missing ${agent_file()} beside vial. Run tools/build.sh first." }
     }
@@ -77,11 +77,11 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
     let waited = (try child.wait_within(360_000_000_000)).ok() ?? .None
     if waited is .None {
         child.abort()
-        return Reply { code: 1, err: "Timed out building the native base disk. See $draft/serial.log and $qlog." }
+        return base_problem("Timed out building the native base disk. See $draft/serial.log and $qlog.")
     }
     let _ = (try child.wait()).is_ok()
     if !base_is_ready((std.sys.Fs.read(std.path.join(draft, "serial.log")) ?? []).view_of()) {
-        return Reply { code: 1, err: "Native base provisioning failed. See $draft/serial.log and $qlog." }
+        return base_problem("Native base provisioning failed. See $draft/serial.log and $qlog.")
     }
     let base_disk = native_base_disk()
     if (try std.sys.Fs.rename(disk, base_disk)).is_err() {
@@ -124,7 +124,7 @@ fn validate_host_mounts(mounts: Option<Vec<str>>) -> Option<str> needs { std.sys
     .None
 }
 
-fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     if validate_host_mounts(c.mounts) is .Some(msg) {
         return Reply { code: 1, err: msg }
     }
@@ -144,7 +144,7 @@ fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs,
     }
 }
 
-fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks } {
+fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     let arch = host_arch()
     if native_problem(arch) is .Some(msg) { return Reply { code: 1, err: msg } }
     let dir = native_dir(name)
@@ -444,17 +444,18 @@ fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs 
     Reply { code: 0 }
 }
 
+fn ask_status(dir: str) -> Option<vm.AgentStatus> needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+    let .Some(m) = find_machine(dir) else { return .None }
+    let .Some(text) = native_control_query(m, "status", 2_000_000_000) else { return .None }
+    (try std.json.decode<vm.AgentStatus>(text)).ok()
+}
+
 fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
     let p = row.clone()
     if p.state != "Running" { return p }
-    let dir = std.path.join(root, p.name)
-    let status: Option<vm.AgentStatus> = match find_machine(dir) {
-        .Some(m) => match native_control_query(m, "status", 2_000_000_000) {
-            .Some(text) => (try std.json.decode<vm.AgentStatus>(text)).ok(),
-            .None => .None,
-        },
-        .None => .None,
-    }
+    let trouble: Vec<str> = []
+    let status = ask_status(std.path.join(root, p.name))
+    if status is .Some(st) && !st.far && is_cut_off() { trouble.push("This machine has no internet. Run vial doctor to see why.") }
     if status is .Some(st) && st.sampled {
         p.cpu = st.cpu
         p.used = st.used
@@ -462,7 +463,7 @@ fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, s
         p.uptime = st.uptime
         p.sampled = true
     } else {
-        p.warning = "Guest metrics unavailable. "
+        trouble.push("Guest metrics unavailable.")
     }
     let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
     if ps.code == 0 {
@@ -475,8 +476,9 @@ fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, s
             }
         }
     } else {
-        p.warning.push("Docker unavailable. Check the CLI and guest socket.")
+        trouble.push("Docker unavailable. Check the CLI and guest socket.")
     }
+    p.warning = std.text.join(trouble, " ")
     p
 }
 

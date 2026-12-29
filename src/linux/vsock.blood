@@ -16,6 +16,7 @@ shareable extern service VsockConnectSys {
     fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit"
     fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit"
     fn set_class(class: u32, offset: i32) -> i32 = "pthread_set_qos_class_self_np"
+    fn sysctl(@ptr name: [u8], @ptr mut value: [i32], @ptr mut len: [u64], new: u64, new_len: u64) -> i32 = "sysctlbyname"
     fn recvmsg(fd: i32, mut message: vm.DarwinMessage, flags: i32) -> i64 = "recvmsg"
     fn malloc(size: u64) -> u64 = "malloc"
     fn free(at: u64) = "free"
