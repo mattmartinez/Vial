@@ -10,7 +10,7 @@
 - [ ] Build an archive for Linux on ARM.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
-## After v0.3.0
+## After v0.4.0
 
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
@@ -23,7 +23,7 @@ The goal is to beat Colima and Docker Desktop in every row, and to get as close 
 
 - [ ] Run `tools/bench.sh` before each release. Treat a row that gets more than 10% slower as a bug.
 
-The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with changes that came after version 0.3.0.
+The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with the code of version 0.4.0.
 
 The rows where Vial is furthest behind Colima come first.
 
