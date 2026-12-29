@@ -6,6 +6,8 @@ fn usage() -> str {
   vial start [name] [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]...
   vial stop [name]       Shut down without removing data
   vial restart [name]    Reboot an existing profile
+  vial fork NAME COPY [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]...
+                         Copy a VM with its images, containers and volumes
   vial delete [name] --force
                          Remove the VM with its images, containers and volumes
   vial status [name]     Show live usage, socket and containers
@@ -138,6 +140,7 @@ fn describe(p: Profile) -> str {
     msg.push("\nsocket       ${p.socket}")
     if !p.kubeconfig.is_empty() { msg.push("\nkubeconfig   ${p.kubeconfig}") }
     if !p.mounts.is_empty() { msg.push("\nmounts       ${std.text.join(p.mounts, "\n             ")}") }
+    if !p.kept_ports.is_empty() { msg.push("\nports        ${p.kept_ports}") }
     if !p.warning.is_empty() { msg.push("\n${p.warning}") }
     if p.state == "Running" && !p.warning.contains("Docker unavailable") {
         let count: u64 = 0
@@ -189,7 +192,7 @@ fn power(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sy
     start(p.name)
 }
 
-fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, VsockConnectSys } {
+fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, VsockConnectSys } {
     let native = use_native()
     if op == "status" {
         if std.sys.Stdio.is_tty(1) { say(banner()) }
@@ -202,6 +205,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     if op == "kubernetes" { return kubernetes(p, args) }
     if op == "stop" || op == "restart" || op == "start" { return power(p, op, args) }
     if op == "delete" { return remove(p, args) }
+    if op == "fork" { return fork_profile(p, args) }
     attach(p, op, args)
 }
 
@@ -274,6 +278,8 @@ fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.S
     start(p.name)
 }
 
+fn name_help() -> str { "Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit." }
+
 fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path." }
 
 fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
@@ -301,7 +307,7 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
     if op == "--version" { say("vial 0.4.0"); return 0 }
     if op == "doctor" { return doctor() }
     if op == "ui" { return launch_panel() }
-    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart", "kubernetes", "kubectl"]
+    let commands: Vec<str> = ["list", "start", "stop", "restart", "ssh", "socket", "docker", "status", "delete", "use", "history", "autostart", "kubernetes", "kubectl", "fork"]
     if !commands.contains(op) {
         return error("Unknown command. Run vial --help.")
     }
@@ -317,9 +323,9 @@ fn cli(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env
         name = args[1].clone()
         i = 2
     }
-    if !valid_name(name) { return error("Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit.") }
+    if !valid_name(name) { return error(name_help()) }
     let json = op == "list" && args.len() == 2 && args[1] == "--json"
-    let flexible: Vec<str> = ["start", "ssh", "docker", "delete", "history", "autostart", "kubernetes", "kubectl"]
+    let flexible: Vec<str> = ["start", "ssh", "docker", "delete", "history", "autostart", "kubernetes", "kubectl", "fork"]
     if !json && !flexible.contains(op) && i < args.len() {
         return error("Unexpected options for $op")
     }
@@ -341,6 +347,7 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
         if std.sys.Fs.exists(access) ?? false { p.kubeconfig = access }
     }
     if op == "list" { list_all(rows, json); return 0 }
+    if op == "fork" && rest.is_empty() { return error("Name a machine and its copy, for example vial fork default agent-1.") }
     for p in rows {
         if p.name == name {
             return control(p, op, rest.view_of())

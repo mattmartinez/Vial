@@ -1,0 +1,126 @@
+/// The command `vial fork`, and what a copy needs after its first start.
+namespace vial
+
+struct Member {
+    id: str
+    name: str
+    up: bool
+    // Empty for a container that Compose does not start with the others of its project.
+    project: str = ""
+    service: str = ""
+    folders: Vec<str> = []
+}
+
+/// Compose starts only containers that have its hash. Some other programs set just its label for a project.
+const MEMBER_ROW: str = r#"{{.ID}}|{{.Names}}|{{.State}}|{{.Label "com.docker.compose.oneoff"}}|{{.Label "com.docker.compose.config-hash"}}|{{.Label "com.docker.compose.project"}}|{{.Label "com.docker.compose.service"}}|{{.Mounts}}"#
+
+/// Docker lists the newest container first, but the older ones have to start before it.
+fn parse_members(rows: str) -> Vec<Member> {
+    let all: Vec<Member> = []
+    for line in rows.lines() {
+        let a = std.text.splitn(line, "|", 8)
+        // Kubernetes starts its containers itself.
+        if a.len() != 8 || a[1].starts_with("k8s_") { continue }
+        let alone = a[3] == "True" || a[4].is_empty()
+        all.push(Member {
+            id: a[0].clone(), name: a[1].split(",")[0].clone(), up: a[2] == "running" || a[2] == "restarting"
+            project: if alone { "" } else { a[5].clone() }, service: a[6].clone(), folders: a[7].split(",")
+        })
+    }
+    all.reverse()
+    all
+}
+
+fn members(name: str, socket: str) -> Vec<Member> needs { std.sys.Process, std.sys.Stdio } {
+    let r = run(["docker", "--host", socket.clone(), "ps", "-a", "--no-trunc", "--format", MEMBER_ROW], false)
+    if r.code != 0 { let _ = error("Could not list the containers of $name. ${r.err}") }
+    parse_members(r.out)
+}
+
+/// Runs a command of Docker for some containers at once.
+fn docker_each(socket: str, command: [str], ids: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    if ids.is_empty() { return }
+    let argv: Vec<str> = ["docker", "--host", socket.clone()]
+    for word in command { argv.push(word.clone()) }
+    for id in ids { argv.push(id.clone()) }
+    let r = run(argv, false)
+    if r.code != 0 { let _ = finish(r) }
+}
+
+fn is_inside(path: str, folders: [str]) -> bool { folders.any(|f| path == f || path.starts_with("$f/")) }
+
+/// Whether a container uses a folder of the computer that the first machine shares and its copy does not.
+fn lacks_folder(m: Member, old: [str], new: [str]) -> bool { m.folders.any(|f| is_inside(f, old) && !is_inside(f, new)) }
+
+/// Compose starts the containers of a project in the right order and waits for those that have to be healthy first.
+fn start_argv(m: Member, all: [Member]) -> Vec<str> {
+    if m.project.is_empty() { return ["docker", "start", m.id.clone()] }
+    let argv: Vec<str> = ["docker", "compose", "-p", m.project.clone(), "start"]
+    for other in all { if other.project == m.project && !argv.contains(other.service) { argv.push(other.service.clone()) } }
+    argv
+}
+
+/// Starts the containers that ran in the first machine. Answers with the names of those that stay off, because they would find an empty folder.
+fn wake(name: str, socket: str, ran: [Member], old: [str], new: [str]) -> Vec<str> needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio, VsockConnectSys } {
+    let off: Vec<str> = []
+    let early: Vec<str> = []
+    let wanted: Vec<Member> = []
+    for m in members(name, socket) {
+        let ran_before = ran.any(|r| r.up && r.id == m.id)
+        if lacks_folder(m, old, new) {
+            if m.up { early.push(m.id.clone()) }
+            if m.up || ran_before { off.push(m.name.clone()) }
+        } else if ran_before && !m.up { wanted.push(m.clone()) }
+    }
+    // Docker has already started these, because of their restart policy.
+    docker_each(socket, ["update", "--restart=no"], early)
+    docker_each(socket, ["kill"], early)
+    let started: Vec<str> = []
+    for m in wanted {
+        if !m.project.is_empty() && started.contains(m.project) { continue }
+        started.push(m.project.clone())
+        let r = native_exec_capture(name, start_argv(m, wanted.view_of()), [])
+        if r.code != 0 { let _ = error("Could not start ${if m.project.is_empty() { m.name } else { m.project }} in $name. ${r.err}") }
+    }
+    off
+}
+
+/// The ports that a machine opens under the same number after each start, without those of its cluster, because the cluster of a copy has its own. From 32768
+/// to 60999, Linux hands out ports by chance. Those that a container asks for there come from Docker's own files.
+fn lasting_ports(status: vm.AgentStatus, cluster: u64) -> Vec<u16> {
+    let ports = status.ports.clone()
+    ports.append_move(status.udp.clone())
+    [port for port in ports if port.to_u64() != cluster && port.to_u64() != cluster + 1 && (port < 32_768 || port > 60_999)]
+}
+
+fn guest_status(name: str) -> vm.AgentStatus needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
+    let .Some(m) = find_machine(native_dir(name)) else { return vm.AgentStatus {} }
+    (try std.json.decode<vm.AgentStatus>(native_control_query(m, "status", 2_000_000_000) ?? "")).ok() ?? vm.AgentStatus {}
+}
+
+fn fork_profile(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Random, std.sys.Signals, VsockConnectSys } {
+    if !valid_name(args[0]) { return error(name_help()) }
+    if args[0] == p.name { return error("The copy needs a name of its own.") }
+    if !use_native() { return error("vial fork needs Vial's own engine. Unset VIAL_ENGINE.") }
+    let .Some(cfg) = configure(args[1..args.len]) else { return error(option_help()) }
+    if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }
+    let name = args[0]
+    let running = p.state == "Running"
+    let ran = if running { members(p.name, p.socket) } else { [] }
+    let ports = if running { lasting_ports(guest_status(p.name), cluster_port(std.sys.Fs.read_text(p.kubeconfig) ?? "")) } else { [] }
+    let f = Fork { source: p.name.clone(), name: name.clone(), options: cfg, ports }
+    let made = native_fork(f)
+    if made.code != 0 { return finish(made) }
+    let begun = start(name)
+    if begun != 0 { return begun }
+    let copy = Profile { name: name.clone(), state: "Running", socket: "unix://${native_dir(name)}/sock/docker.sock", mounts: f.options.mounts.clone() ?? [] }
+    let off = wake(name, copy.socket, ran.view_of(), p.mounts.view_of(), copy.mounts.view_of())
+    let code = if p.kubeconfig.is_empty() { 0 } else { kubernetes(copy, []) }
+    let missing = [f.clone() for f in p.mounts if !is_inside(f, copy.mounts.view_of())]
+    if !missing.is_empty() { say("$name does not share the folders of ${p.name}: ${std.text.join(missing, ", ")}") }
+    if !off.is_empty() { say("These containers need them and stay off: ${std.text.join(off, ", ")}") }
+    if read_native_config(native_dir(name)) is .Some(made) && !made.their_ports.is_empty() {
+        say("Ports of this computer: ${kept_ports(native_root(), made)}")
+    }
+    code
+}

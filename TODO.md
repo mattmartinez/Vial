@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Copy a whole machine with `vial fork dev agent-1`, so that each coding agent gets its own containers and databases. Give each copy its own identity, and let it use its own project folder.
 - [ ] Ship a skill file that teaches coding agents to use these copies.
 - [ ] Let a machine sleep when no container runs, and wake it with the next `docker` command. A sleeping machine uses no memory.
 - [ ] Show container logs in the panel, and group containers by Compose project.

@@ -1,0 +1,331 @@
+/// Copies a whole machine for `vial fork`. The copy grows up in a folder of its own and moves to its place at the very end, so nobody ever sees half of it.
+namespace vial
+
+const DRAFTS: str = "_fork"
+
+struct Fork {
+    source: str
+    name: str
+    options: Config
+    /// Ports of this computer that a running source uses at the moment.
+    ports: Vec<u16>
+}
+
+fn Fork.drafts(f: Fork) -> str needs { std.sys.Env, std.sys.Fs } { std.path.join(native_root(), DRAFTS) }
+fn Fork.draft(f: Fork) -> str needs { std.sys.Env, std.sys.Fs } { std.path.join(f.drafts(), f.name) }
+
+/// Holds back all writes in the guest while the computer copies its disk. The copy is then like a machine whose power went out right after it had written
+/// everything down, which also keeps a database whole that never waits for the disk. The guest goes on by itself if the copy takes too long, and also when this
+/// session ends early. The agent kills all that belongs to such a session, but `setsid` keeps the shell out of its reach.
+const STAND_STILL: str = r#"trap 'exit 1' HUP INT TERM
+trap 'fsfreeze -u /; mountpoint -q /boot && fsfreeze -u /boot' EXIT
+sync
+if mountpoint -q /boot; then fsfreeze -f /boot; fi
+fsfreeze -f / && echo still && read -r -t 10 _"#
+
+@derive(Copy)
+enum Heard { Still, End { code: u8 }, Nothing }
+
+/// Waits until the guest stands still, or until the end of its command. `said` gets the error messages.
+fn listen(fd: std.os.Fd, mut said: std.bytes.Bytes) -> Heard needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    loop {
+        let .Some(frame) = vm.read_frame_timeout(fd, 60_000_000_000) else { return .Nothing }
+        if frame.tag == vm.FRAME_EXIT { return .End { code: if frame.data.is_empty() { 0 } else { frame.data[0] } } }
+        if frame.tag == vm.FRAME_STDOUT { return .Still }
+        if frame.tag == vm.FRAME_STDERR || frame.tag == vm.FRAME_ERR { said.push_bytes(frame.data.view_of()) }
+        if frame.tag == vm.FRAME_ERR { return .End { code: 1 } }
+    }
+}
+
+struct NotCopied { why: str, code: u8 = 1 }
+
+const CANCELLED: u8 = 130
+const SILENT: str = "It does not answer, so it may be starting or stopping. Try again in a moment."
+
+/// Whether somebody has pressed Ctrl-C. That also ends the command that is running at that moment.
+fn is_cancelled(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { ((try std.sys.Signals.try_recv(watch)).ok() ?? .None) is .Some(_) }
+
+/// Makes the guest hold back all writes, until `go_on` lets it write again.
+fn stand_still(m: Machine) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } fails { NotCopied } {
+    let .Some(fd) = (try vsock_session(m, vm.PORT_EXEC)).ok() else { fail NotCopied { why: SILENT } }
+    errdefer std.sys.close_quiet(move fd)
+    let ask = vm.ExecRequest { token: m.token.clone(), argv: ["setsid", "--wait", "/bin/bash", "-c", STAND_STILL] }
+    if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(ask)}\n").view_of())).is_err() { fail NotCopied { why: SILENT } }
+    let said = std.bytes.Bytes.new()
+    if !(listen(fd, mut said) is .Still) { fail NotCopied { why: "It cannot hold back its writes. ${said.into_str_lossy().trim()}" } }
+    fd
+}
+
+/// Lets the guest write again. Answers whether it has written nothing until now.
+fn go_on(move fd: std.os.Fd) -> bool needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.close_quiet(move fd)
+    let _ = (try vm.write_frame(fd, vm.FRAME_STDIN, std.bytes.of_str("go\n").view_of())).is_ok()
+    let said = std.bytes.Bytes.new()
+    listen(fd, mut said) is .End { code: 0 }
+}
+
+fn copy_at_once(m: Machine, from: str, to: str) needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, VsockConnectSys } fails { NotCopied } {
+    let fd = stand_still(m)?
+    let copied = run(copy_argv(from, to), false)
+    let still = go_on(move fd)
+    if !still { fail NotCopied { why: "Its disk takes longer to copy than a running machine can stand still. Stop it first." } }
+    if copied.code != 0 { fail NotCopied { why: copied.err } }
+}
+
+// QEMU knows the first disk of a machine as virtio0. Whatever these commands add has the name vial-copy.
+const NOTE_CHANGES: str = r#"{"execute":"block-dirty-bitmap-add","arguments":{"node":"virtio0","name":"vial-copy"}}"#
+const OPEN_COPY: str = r#"{"execute":"blockdev-add","arguments":{"node-name":"vial-copy","driver":"raw","file":{"driver":"file","filename":FILE}}}"#
+const COPY_CHANGES: str = r#"{"execute":"blockdev-backup","arguments":{"job-id":"vial-copy","device":"virtio0","target":"vial-copy","sync":"incremental","bitmap":"vial-copy","auto-dismiss":false}}"#
+const LIST_JOBS: str = r#"{"execute":"query-jobs"}"#
+const CANCEL_COPY: str = r#"{"execute":"block-job-cancel","arguments":{"device":"vial-copy","force":true}}"#
+const FORGET_COPY: [str; 3] = [
+    r#"{"execute":"job-dismiss","arguments":{"id":"vial-copy"}}"#
+    r#"{"execute":"blockdev-del","arguments":{"node-name":"vial-copy"}}"#
+    r#"{"execute":"block-dirty-bitmap-remove","arguments":{"node":"virtio0","name":"vial-copy"}}"#
+]
+
+fn qmp_do(qmp: str, command: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { NotCopied } {
+    let .Some(answer) = qmp_ask(qmp, command) else { fail NotCopied { why: SILENT } }
+    if answer.starts_with("{\"error\"") { fail NotCopied { why: "QEMU refuses: $answer" } }
+    answer
+}
+
+/// Answers with the jobs of QEMU once the copy has ended, whether it worked or not.
+fn finished_job(qmp: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { NotCopied } {
+    let jobs = qmp_do(qmp, LIST_JOBS)?
+    if !jobs.contains("vial-copy") || jobs.contains("concluded") { return .Some(jobs) }
+    std.sys.Clock.sleep(std.time.millis(20))
+    .None
+}
+
+/// Leaves nothing of a copy in QEMU, also of one that was cut off.
+fn forget_copy(qmp: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+    let _ = qmp_ask(qmp, CANCEL_COPY)
+    while (try finished_job(qmp)).ok() is .Some(.None) {}
+    for command in FORGET_COPY { let _ = qmp_ask(qmp, command) }
+}
+
+/// Copies a disk whose blocks the two files cannot share. That takes long, so the guest works meanwhile, and QEMU notes what it changes. Then the guest stands
+/// still for just a moment, and QEMU copies the changes as they are at that moment, even if it needs longer for it.
+fn copy_in_two_steps(m: Machine, dir: str, from: str, to: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, VsockConnectSys } fails { NotCopied } {
+    let qmp = std.path.join(dir, "qmp.sock")
+    forget_copy(qmp)
+    qmp_do(qmp, NOTE_CHANGES)?
+    defer forget_copy(qmp)
+    if copy_disk(from, to).code != 0 { fail NotCopied { why: "Its disk could not be read or written." } }
+    qmp_do(qmp, OPEN_COPY.replace("FILE", std.json.encode(to)))?
+    let fd = stand_still(m)?
+    let begun = try qmp_do(qmp, COPY_CHANGES)
+    let still = go_on(move fd)
+    begun?
+    if !still { fail NotCopied { why: "It did not stand still for long enough. Stop it first." } }
+    let end = loop {
+        if is_cancelled(watch) { fail NotCopied { why: "Cancelled.", code: CANCELLED } }
+        if finished_job(qmp)? is .Some(jobs) { break jobs }
+    }
+    if !end.contains("concluded") || end.contains("\"error\"") { fail NotCopied { why: "QEMU did not finish: $end" } }
+}
+
+/// Whether a file in one folder can share its blocks with one in the other. The seed disk is small, and the copy gets its own one later.
+fn shares_blocks(dir: str, draft: str) -> bool needs { std.sys.Process } {
+    std.os.target() is .MacOs || run(["cp", "--reflink=always", std.path.join(dir, "cidata.iso"), std.path.join(draft, "cidata.iso")], false).code == 0
+}
+
+fn first_number(text: str) -> u64 {
+    for word in std.text.split_whitespace(text) { if number(word) > 0 { return number(word) } }
+    0
+}
+
+/// The bytes that a file takes up, and those that are free in a folder. None if the commands do not know.
+fn room(file: str, folder: str) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let used = run(["du", "-B1", file.clone()], false)
+    let free = run(["df", "-B1", "--output=avail", folder.clone()], false)
+    if used.code != 0 || free.code != 0 { return .None }
+    .Some((first_number(used.out), first_number(free.out)))
+}
+
+/// What keeps a full copy from fitting into a folder. The copy also needs some room to start in. On a full disk, all machines would stop.
+fn lacks_room(used: u64, free: u64) -> Option<str> {
+    let need = (used >> 30) + 2
+    if need <= free >> 30 { .None } else { .Some("The copy needs $need GiB, but only ${free >> 30} GiB is free.") }
+}
+
+/// Copies the disk of a machine, whether it runs or not. While a machine is off, a `vial start` waits for the end of its copy.
+fn copy_source(name: str, dir: str, draft: str, watch: std.sys.SignalWatcher) -> Reply needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, std.sys.Stdio, VsockConnectSys } {
+    let (from, to) = (std.path.join(dir, "disk.img"), std.path.join(draft, "disk.img"))
+    let shared = shares_blocks(dir, draft)
+    if !shared && room(from, draft) is .Some((used, free)) {
+        if lacks_room(used, free) is .Some(why) { return Reply { code: 1, err: "Could not copy $name. $why" } }
+        say("This file system cannot share data between files, so this copies ${(used >> 30) + 1} GiB.")
+    }
+    if is_native_running(dir) {
+        let .Some(m) = find_machine(dir) else { return Reply { code: 1, err: "No native profile $name." } }
+        return try {
+            if shared { copy_at_once(m, from, to)? } else { copy_in_two_steps(m, dir, from, to, watch)? }
+            Reply { code: 0 }
+        } catch {
+            NotCopied { why, code } => Reply { code, err: "Could not copy $name. $why" },
+        }
+    }
+    let .Some(lock) = vm.take_lock(std.path.join(dir, "daemon.lock")) else { return Reply { code: 1, err: "$name is starting. Try again in a moment." } }
+    defer std.sys.close_quiet(move lock)
+    // On macOS, a `vial stop` takes the process in this file for the holder of the lock, and it would kill that one.
+    remove_file_quiet(std.path.join(dir, "daemon.meta"))
+    copy_disk(from, to)
+}
+
+fn cluster_port(kubeconfig: str) -> u64 {
+    for line in kubeconfig.lines() {
+        let word = "server: https://127.0.0.1:"
+        let text = line.trim()
+        if text.starts_with(word) { return number(text[word.len()..text.len()]) }
+    }
+    0
+}
+
+/// Each cluster uses its port and the one after it.
+fn free_cluster_port(taken: [u64], first: u64) -> u64 {
+    let port = first
+    while taken.any(|t| t + 1 >= port && port + 1 >= t) { port = 20_000 + (port - 19_998) % 9_998 }
+    port
+}
+
+/// Chooses a port for the cluster of a copy, and writes down how to reach it. With the same port, `kubectl` for the copy would change the cluster of the first
+/// machine without a word, because both trust the same keys.
+fn plan_cluster(f: Fork) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Random } {
+    let root = native_root()
+    let taken: Vec<u64> = []
+    for folder in [root.clone(), f.drafts()] {
+        for entry in std.sys.Fs.list(folder) ?? [] { taken.push(cluster_port(std.sys.Fs.read_text("$folder/${entry.name}/kubeconfig.yaml") ?? "")) }
+    }
+    let chance = std.sys.Random.bytes(2) ?? [0, 0]
+    let port = free_cluster_port(taken.view_of(), 20_000 + (chance[0].to_u64() * 256 + chance[1].to_u64()) % 9_998)
+    let access = std.sys.Fs.read_text("$root/${f.source}/kubeconfig.yaml") ?? ""
+    if !access.is_empty() {
+        let moved = access.replace("https://127.0.0.1:${cluster_port(access)}", "https://127.0.0.1:$port").replace("vial-${f.source}", "vial-${f.name}")
+        let _ = write_private_file(std.path.join(f.draft(), "kubeconfig.yaml"), std.bytes.of_str(moved))
+    }
+    port
+}
+
+/// Starts the copy once, so that the agent in it can make it a machine of its own.
+fn settle_draft(f: Fork, cfg: NativeConfig, port: u64) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let .Some(agent_bytes) = read_local_agent() else { return Reply { code: 1, err: "Missing ${agent_file()} beside vial. Run tools/build.sh first." } }
+    let iso = std.path.join(f.draft(), "cidata.iso")
+    let seed = SeedIso {
+        path: iso.clone()
+        // In a machine that has never been tuned, cloud-init still runs. This start must be nothing new to it, and the next one a new machine.
+        instance_id: "vial-${f.source}"
+        hostname: "vial-${f.source}"
+        user_data: profile_user_data()
+        copy: .Some(vm.CopyOrder { host: "vial-${f.name}", port: port.to_u16() })
+    }
+    if !write_cidata_iso(seed, move agent_bytes) { return Reply { code: 1, err: "Could not write $iso." } }
+    let settled = run_to_end(f.draft(), cfg, .Copy, machine_firmware(cfg.arch), vm.COPY_DONE)
+    if settled.code != 0 { settled.err = "Could not give ${f.name} an identity of its own. ${settled.err}" }
+    settled
+}
+
+/// Gives the finished copy its settings and moves it to its place.
+fn publish_draft(f: Fork, mut cfg: NativeConfig) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    let (dir, draft) = (native_dir(f.name), f.draft())
+    try {
+        let lock = hold_creation()?
+        defer std.sys.close_quiet(move lock)
+        if std.sys.Fs.exists(dir)? { return Reply { code: 1, err: "$dir is already there." } }
+        cfg.cid = allocate_cid(native_root())
+        if !write_native_config(draft, cfg) || !write_profile_seed(draft, f.name, cfg, read_local_agent() ?? []) { return Reply { code: 1, err: "Could not write the settings of ${f.name}." } }
+        harden_vm_permissions(draft)
+        std.sys.Fs.rename(draft, dir)?
+        Reply { code: 0 }
+    } catch {
+        std.sys.IoError { kind, path } => Reply { code: 1, err: "Could not move ${f.name} to $dir. ${std.sys.IoKind.message(kind)} at $path" },
+    }
+}
+
+/// Each running `vial fork` holds a share of this lock. One that gets all of it for a moment removes what others have left behind.
+fn hold_drafts(drafts: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(std.path.join(drafts, "lock"), .ReadWriteCreate)?
+    errdefer std.sys.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() {
+        for entry in std.sys.Fs.list(drafts)? {
+            if entry.name != "lock" { std.sys.Fs.remove_tree(std.path.join(drafts, entry.name))? }
+        }
+    }
+    std.sys.Fs.lock(fd, .Shared)?
+    fd
+}
+
+/// What a copy keeps from the settings of its source, and what it gets in place of the rest.
+fn copied_config(f: Fork, source: NativeConfig, published: str) -> NativeConfig needs { std.sys.Random } {
+    let cfg = source.clone()
+    let c = f.options
+    cfg.name = f.name.clone()
+    cfg.token = generate_token()
+    if c.cpu > 0 { cfg.cpu = c.cpu }
+    if c.memory > 0 { cfg.memory = c.memory }
+    if c.disk > 0 { cfg.disk = c.disk }
+    // Two databases that write to the same files would destroy them, so a copy shares only what its own options name.
+    cfg.mounts = c.mounts.clone() ?? []
+    cfg.copied_from = [f.source.clone()]
+    cfg.copied_from.append_move(source.copied_from.clone())
+    let ports = [port.to_u64() for port in f.ports]
+    for word in std.text.split_whitespace(published) { ports.push(number(word)) }
+    for port in ports {
+        if port > 0 && port < 65_536 && !cfg.their_ports.contains(port.to_u16()) { cfg.their_ports.push(port.to_u16()) }
+    }
+    cfg.their_ports.sort()
+    cfg
+}
+
+fn fill_draft(f: Fork, move turn: std.os.Fd, watch: std.sys.SignalWatcher) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, VsockConnectSys } {
+    let home = native_dir(f.source)
+    let port = {
+        defer std.sys.close_quiet(move turn)
+        let copied = copy_source(f.source, home, f.draft(), watch)
+        if copied.code != 0 { return copied }
+        plan_cluster(f)
+    }
+    let .Some(cfg) = read_native_config(home) else { return Reply { code: 1, err: "No native profile ${f.source}." } }
+    if f.options.disk > cfg.disk {
+        let grown = grow_disk(std.path.join(f.draft(), "disk.img"), f.options.disk)
+        if grown.code != 0 { return grown }
+    }
+    cfg.mounts = []
+    let settled = settle_draft(f, cfg, port)
+    if settled.code != 0 { return settled }
+    if is_cancelled(watch) { return Reply { code: CANCELLED, err: "Cancelled." } }
+    let new = copied_config(f, cfg, settled.out)
+    if new.token.is_empty() { return Reply { code: 1, err: "Could not generate authentication token for ${f.name}." } }
+    publish_draft(f, mut new)
+}
+
+fn native_fork(f: Fork) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio, VsockConnectSys } {
+    if native_problem(host_arch()) is .Some(msg) { return Reply { code: 1, err: msg } }
+    if validate_host_mounts(f.options.mounts) is .Some(msg) { return Reply { code: 1, err: msg } }
+    let (name, dir) = (f.name.clone(), native_dir(f.name))
+    if check_socket_path(dir) is .Some(msg) { return Reply { code: 1, err: msg } }
+    if std.sys.Fs.exists(dir) ?? false { return Reply { code: 1, err: "$name is already there. Choose another name, or run vial delete $name --force first." } }
+    let (drafts, draft) = (f.drafts(), f.draft())
+    try {
+        if !ensure_private_dir(drafts) { return Reply { code: 1, err: "Could not create $drafts." } }
+        let lock = hold_drafts(drafts)?
+        defer std.sys.close_quiet(move lock)
+        if (try std.sys.Fs.create_dir_mode(draft, 0o700)).is_err() { return Reply { code: 1, err: "Another vial fork is already making $name." } }
+        say("Copying ${f.source} to $name.")
+        // Two copies of one machine take turns, because a guest can stand still only once.
+        let turn = wait_for_lock(std.path.join(native_dir(f.source), "fork.lock"), "Waiting for another copy of ${f.source}.")?
+        // The disk of a copy can be large, so a Ctrl-C must not leave it behind. What the copy has logged stays there until the next `vial fork`.
+        let watch = match try std.sys.Signals.open([.Int, .Term, .Hup]) {
+            .Ok(w) => w,
+            .Err(e) => { std.sys.close_quiet(move turn); fail e }
+        }
+        defer watch.close()?
+        let made = fill_draft(f, move turn, watch)
+        if made.code == 0 { return made }
+        remove_file_quiet(std.path.join(draft, "disk.img"))
+        if is_cancelled(watch) { Reply { code: CANCELLED, err: "Cancelled." } } else { made }
+    } catch {
+        std.sys.IoError { kind, path } => Reply { code: 1, err: "Could not copy ${f.source}. ${std.sys.IoKind.message(kind)} at $path" },
+    }
+}

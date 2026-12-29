@@ -119,7 +119,7 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert next_cid([]) == 10
     assert next_cid([10, 11, 13]) == 12
     let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b", "/data"] }
-    let argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, true, false, .None)
+    let argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, .Use, .None)
     assert argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
     assert argv.contains("file=/tmp/v/disk.img,if=virtio,format=raw,discard=unmap")
     assert argv.contains("file=/tmp/v/cidata.iso,if=virtio,format=raw,readonly=on")
@@ -131,11 +131,11 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert folders.contains("vhost-user-fs-pci,chardev=folder1,tag=vial1,queue-size=1024,num-request-queues=4")
     assert !argv.contains("-no-reboot")
     assert mount_manifest(cfg.mounts.view_of()) == "vial0\t/work/a b\nvial1\t/data\n"
-    let base_argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, false, true, .None)
+    let base_argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, .Base, .None)
     assert !base_argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
     assert base_argv.contains("-no-reboot")
     let arm_cfg = NativeConfig { name: "arm", cid: 10, arch: "aarch64", cpu: 2, memory: 2, disk: 10 }
-    let arm_argv = qemu_argv("/bin/qemu", "/tmp/v", arm_cfg, true, false, .Some("/usr/share/edk2/aarch64/QEMU_EFI.fd"))
+    let arm_argv = qemu_argv("/bin/qemu", "/tmp/v", arm_cfg, .Use, .Some("/usr/share/edk2/aarch64/QEMU_EFI.fd"))
     assert arm_argv.contains("virt,accel=kvm,gic-version=host")
     assert !arm_argv.contains("-nodefaults") && arm_argv.contains("virtio-net-pci,netdev=net0,romfile=")
     assert arm_argv.contains("/usr/share/edk2/aarch64/QEMU_EFI.fd")
@@ -185,7 +185,7 @@ test "a machine on macOS gets its own address and the folders it shares" {
     let cfg = NativeConfig { name: "web", cid: 12, arch: "aarch64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b"] }
     let address = network_address("/v/web")
     assert address.len() == 17 && address.starts_with("02:76:") && address != network_address("/v/api")
-    assert mac_machine_argv("/bin/vial-machine", "/v/web", cfg) == ["/bin/vial-machine", "/v/web", "4", "8", address, "/work/a b"]
+    assert mac_machine_argv("/bin/vial-machine", "/v/web", cfg, .Use) == ["/bin/vial-machine", "/v/web", "4", "8", address, "/work/a b"]
     let path = unix_address("/v/web/vm.sock")
     assert path[0] == 17 && path[1] == 1 && path[16] == 0 && path.len() == 17
 }
@@ -197,7 +197,8 @@ test "the base disk is ready even if the console's log holds half a character" {
     half.push_bytes(std.bytes.of_str("[    1.945465] systemd[1]: Finished\r\nVIAL_BASE_OK\r\n"))
     let bytes = std.bytes.Bytes.into_vec(move half)
     assert (try std.text.from_utf8(bytes)).is_err()
-    assert base_is_ready(bytes.view_of()) && !base_is_ready(bytes[0..60])
+    assert last_words(bytes.view_of(), "VIAL_BASE_OK") == .Some("") && last_words(bytes[0..60], "VIAL_BASE_OK") is .None
+    assert last_words(std.bytes.of_str("one\r\nvial-agent: VIAL_COPY_OK 5432 80\r\ntwo\r\n").view_of(), vm.COPY_DONE) == .Some("5432 80")
 }
 
 test "a guest cannot fill the computer's disk through its console" {
@@ -439,5 +440,88 @@ test "an answer of the guest agent arrives whole at any size, or counts as an er
         assert code == 0 && out == long
         assert printed("err nothing is recorded yet\n")? == (1, "", "vial: nothing is recorded yet\n")
         assert printed("[1, 2")? == (1, "[1, 2", "vial: The guest agent in web stopped before its answer was complete.\n")
+    }
+}
+
+test "a copy starts the containers that ran, but none that would find an empty folder" {
+    let rows = "c5|studio|running|||shop||\nc4|adhoc|running|True|3f|shop|web|\nc3|shop-web-1|running|False|2e|shop|web|site\nc2|shop-db-1|restarting|False|1d|shop|db|\nc1|proxy,net/proxy|running|||||/work/a/conf,/work/a\nc0|k8s_web_shop-1_default_0a_1|running|||||\nbad"
+    let all = parse_members(rows)
+    assert ["${m.id} ${m.name} ${m.project}" for m in all] == ["c1 proxy ", "c2 shop-db-1 shop", "c3 shop-web-1 shop", "c4 adhoc ", "c5 studio "] && all.all(|m| m.up)
+    assert start_argv(all[1], all.view_of()) == ["docker", "compose", "-p", "shop", "start", "db", "web"]
+    assert start_argv(all[3], all.view_of()) == ["docker", "start", "c4"]
+    for (old, new, lacks) in [("/work/a", "/else", true), ("/work", "/else", true), ("/work", "/work/a", false), ("/work/a/b", "/else", false), ("/wor", "/else", false)] {
+        let (before, after) = ([old.clone()], [new.clone()])
+        assert lacks_folder(all[0], before, after) == lacks && !lacks_folder(all[2], before, after)
+    }
+}
+
+test "a copy gets its own settings, and leaves the ports of the machines before it alone" {
+    provide { std.sys.MemFs, std.sys.Random.Live } {
+        let status = vm.AgentStatus { ports: [8080, 20_100, 20_101, 40_000, 61_000], udp: [5353] }
+        assert lasting_ports(status, 20_100) == [8080, 61_000, 5353]
+        let dev = NativeConfig { name: "dev", cid: 10, arch: "x86_64", cpu: 4, memory: 8, disk: 60, mounts: ["/work"], token: "old" }
+        let one = copied_config(Fork { source: "dev", name: "one", options: Config { cpu: 2, mounts: .Some(["/one"]) }, ports: [8080, 5353] }, dev, "54321 8080")
+        assert one.name == "one" && one.cpu == 2 && one.memory == 8 && one.disk == 60 && one.mounts == ["/one"] && one.token.len() == 64
+        assert one.copied_from == ["dev"] && one.their_ports == [5353, 8080, 54_321]
+        let two = copied_config(Fork { source: "one", name: "two", options: Config { disk: 80 }, ports: [] }, one, "9000")
+        assert two.copied_from == ["one", "dev"] && two.their_ports == [5353, 8080, 9000, 54_321] && two.disk == 80 && two.mounts.is_empty() && two.token != one.token
+        // The nearest machine that is still there keeps the ports, whether it runs or not.
+        assert kept_ports("/v", two) == "" && port_keeper("/v", two) is .None
+        std.sys.Fs.make_dir_all("/v/dev")?
+        std.sys.write_text("/v/dev/config.json", "{}")?
+        assert kept_ports("/v", two) == "5353, 8080, 9000, 54321 stay with dev" && port_keeper("/v", dev) is .None
+        std.sys.Fs.make_dir_all("/v/one")?
+        std.sys.write_text("/v/one/config.json", "{}")?
+        assert port_keeper("/v", two) == .Some("one") && port_keeper("/v", one) == .Some("dev")
+    }
+}
+
+test "the cluster of a copy keeps away from the ports of the others" {
+    assert cluster_port("clusters:\n- cluster:\n    server: https://127.0.0.1:20100\n") == 20_100 && cluster_port("") == 0
+    let none: [u64] = []
+    assert free_cluster_port(none, 20_100) == 20_100 && free_cluster_port([20_098, 20_102], 20_100) == 20_100
+    for taken in [20_099u64, 20_100, 20_101] {
+        let port = free_cluster_port([taken, 29_990], taken)
+        assert port >= 20_000 && port + 1 < 30_000 && (port > taken + 1 || port + 1 < taken)
+    }
+}
+
+test "the first start of a copy reaches nobody" {
+    let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60 }
+    let argv = std.text.join(qemu_argv("/bin/qemu", "/tmp/v", cfg, .Copy, .None), " ")
+    assert argv.contains("-nic none") && argv.contains("-no-reboot") && !argv.contains("-netdev") && !argv.contains("vsock")
+    assert mac_machine_argv("/bin/vial-machine", "/v/web", cfg, .Copy) == ["/bin/vial-machine", "/v/web", "4", "8", "none"]
+}
+
+test "a full copy of a disk needs room to start in" {
+    assert first_number("5905580032\t/v/2 b/disk.img") == 5_905_580_032 && first_number("Avail\n633318338560") == 633_318_338_560 && first_number("Avail\n0") == 0
+    let gib = 1u64 << 30
+    assert lacks_room(gib * 5 + 1, gib * 7) is .None
+    assert lacks_room(gib * 5 + 1, gib * 7 - 1) is .Some("The copy needs 7 GiB, but only 6 GiB is free.")
+}
+
+/// Answers one client like QEMU, with news before each answer.
+fn play_qemu(raw: i32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
+    let door = std.os.from_raw(raw)
+    defer std.sys.close_quiet(move door)
+    let .Ok(fd) = try std.sys.Unix.accept(door) else { return }
+    defer std.sys.close_quiet(move fd)
+    for words in ["{\"QMP\": {}}\n", "{\"timestamp\": {}, \"event\": \"RESUME\"}\n{\"return\": {}}\n", "{\"timestamp\": {}, \"event\": \"STOP\"}\n{\"return\": [1]}\n"] {
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str(words).view_of())
+        let _ = vm.read_line_timeout(fd, 8192, 1_000_000_000)
+    }
+}
+
+test "QEMU's news never count as its answer" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        std.test.with_temp_dir("vial-qmp") { dir =>
+            let door = std.os.into_raw(std.sys.Unix.listen_with_mode("$dir/qmp.sock", 1, 0o600)?)
+            scope {
+                let qemu = fork { play_qemu(door) }
+                let answer = qmp_ask("$dir/qmp.sock", "{\"execute\":\"query-jobs\"}")
+                std.tasks.Task.join_ok(move qemu)
+                assert answer == .Some("{\"return\": [1]}")
+            }
+        }?
     }
 }

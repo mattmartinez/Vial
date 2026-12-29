@@ -123,6 +123,23 @@ A Docker volume is the safest place for the data of a database. On Linux, files 
 
 Run `./vial --help` for all commands. Vial stores profiles in `~/.local/share/vial/vms` or `$VIAL_NATIVE_HOME` and keeps the base disk at `_base/vialbase-1.img`.
 
+## Copy a machine
+
+`vial fork` copies a machine with its images, containers, and volumes. Give each coding agent a copy, and your own databases stay as they are.
+
+	./vial fork dev agent-1 --mount /path/to/agent-1/project
+	./vial docker --profile agent-1 ps
+	./vial delete agent-1 --force
+
+The source can keep running. It holds back disk writes for a fraction of a second, and then the copy starts the same containers in the same order. The copy starts as if its power had failed at that moment, so a database first repairs itself from its log. On Btrfs, APFS, and other file systems that share data between files, the copy uses disk space only for what changes later. On ext4, Vial copies the whole disk while the source works.
+
+A copy differs from its source in some ways:
+
+- It has its own identity, SSH host keys, and token. A Kubernetes cluster in it also gets its own port and kubeconfig.
+- It shares no directories. Pass `--mount` to share some. Containers that need a missing directory stay off.
+- Ports that the source publishes on your computer stay with the source, even while the source is off. To reach such a service in the copy, use `vial docker --profile agent-1 exec`, or publish it under another port. New ports work as usual. Once you delete the source, the copy gets its ports.
+- It holds every secret of the source, such as passwords and registry logins.
+
 ## Start a machine at login
 
 	./vial autostart build

@@ -62,7 +62,7 @@ fn folder_argv(memory: i32, size: u64, doors: [i32]) -> Vec<str> {
 fn start_machine(dir: str, cfg: NativeConfig, fw: Option<str>, qemu_log: str) -> Running needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
     let servers: Vec<FileServer> = []
     errdefer end_servers(move servers)
-    let argv = machine_argv(dir, cfg, true, false, fw)
+    let argv = machine_argv(dir, cfg, .Use, fw)
     // A server ends when nobody holds the other end of its socket any more, so only QEMU may keep these files.
     let files: Vec<i32> = []
     defer close_raw(files)

@@ -267,7 +267,7 @@ fn sync_guest_clock(m: Machine, guest_at: u64) needs { std.sys.Clock, std.sys.Ne
     }
 }
 
-fn guest_poller_worker(m: Machine, stop_ch: std.sync.Channel<u8>, ports_ch: std.sync.Channel<vm.AgentStatus>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
+fn guest_poller_worker(m: Machine, cfg: NativeConfig, stop_ch: std.sync.Channel<u8>, ports_ch: std.sync.Channel<vm.AgentStatus>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
     let steering = Steering {}
     loop {
         match std.sync.Channel.recv_timeout(stop_ch, 1_000_000_000) {
@@ -279,6 +279,10 @@ fn guest_poller_worker(m: Machine, stop_ch: std.sync.Channel<u8>, ports_ch: std.
         let .Some(raw_json) = native_control_query(m, "status", 2_000_000_000) else { continue }
         let .Some(status) = (try std.json.decode<vm.AgentStatus>(raw_json.trim())).ok() else { continue }
         sync_guest_clock(m, status.at)
+        if port_keeper((try std.path.parent(m.dir)).ok() ?? "", cfg) is .Some(_) {
+            status.ports = [port for port in status.ports if !cfg.their_ports.contains(port)]
+            status.udp = [port for port in status.udp if !cfg.their_ports.contains(port)]
+        }
         let _ = std.sync.Channel.try_send(ports_ch, status)
     }
 }
@@ -812,7 +816,7 @@ fn run_daemon(name: str) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Clock, s
 
         let code: u8 = 0
         let stop_client: Option<std.os.Fd> = scope {
-            let poller_task = fork { guest_poller_worker(m, stop_ch, ports_ch) }
+            let poller_task = fork { guest_poller_worker(m, cfg, stop_ch, ports_ch) }
             let res: Option<std.os.Fd> = match try daemon_loop(m, watch, mut poller, ctrl_ln, docker_ln, ports_ch, mut running, mut code) {
                 .Ok(r) => r,
                 .Err(_) => .None,

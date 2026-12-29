@@ -192,6 +192,7 @@ reject stop external
 reject start ../bad
 reject _panel create web 2 3 20 --mount /tmp
 reject _panel docker web ps
+reject _panel fork web copy
 touch "$stub/break-build"
 reject _panel create web 2 3 20
 test ! -e "$stub/vialbase-draft"
@@ -405,7 +406,7 @@ chmod +x "$nstub/bin/"*
 echo default > "$nstub/ctx"
 export nstub
 nrun() {
-	env -u VIAL_ENGINE HOME="$nstub/home" PATH="$nstub/bin" XDG_CONFIG_HOME="$nstub/cfg" VIAL_NATIVE_HOME="$nstub/vms" ./vial "$@"
+	env -u VIAL_ENGINE HOME="$nstub/home" PATH="$nstub/bin" XDG_CONFIG_HOME="$nstub/cfg" XDG_RUNTIME_DIR="$nstub/run" VIAL_NATIVE_HOME="$nstub/vms" ./vial "$@"
 }
 test "$(nrun list --json)" = '[]'
 test "$(nrun _panel snapshot)" = '[]'
@@ -456,6 +457,35 @@ mkdir "$nstub/real"
 ln -s real "$nstub/link"
 if nrun start web --mount "$nstub/cfg/none" 2>"$nstub/err"; then exit 1; fi
 grep 'is not an existing directory' "$nstub/err" >/dev/null
+for wrong in '' web WEB 'new --disk 10' 'new --cpu 0' "new --mount $nstub/none"; do
+	if nrun fork web $wrong 2>/dev/null; then exit 1; fi
+done
+if nrun fork none new 2>/dev/null; then exit 1; fi
+if [ "$real" = Linux ]; then
+	for tool in cp du df; do ln -s "$(command -v "$tool")" "$nstub/bin/$tool"; done
+	mv "$nstub/bin/qemu-system-$arch" "$nstub/qemu"
+	cat > "$nstub/bin/qemu-system-$arch" <<'QEMU'
+#!/bin/sh
+for a; do
+	case "$a" in file,id=serial,path=*) log=${a#*path=}; echo "$word" > "${log%%,*}";; esac
+done
+QEMU
+	chmod +x "$nstub/bin/qemu-system-$arch"
+	if word=no nrun fork web new 2>"$nstub/err"; then exit 1; fi
+	if ! grep 'Cannot access /dev/' "$nstub/err" >/dev/null; then
+		grep 'The machine stopped early' "$nstub/err" >/dev/null
+		test ! -e "$nstub/vms/new"
+		test ! -e "$nstub/vms/_fork/new/disk.img"
+		if word=VIAL_COPY_OK nrun fork web new --cpu 3 --mount "$nstub/real" 2>"$nstub/err"; then exit 1; fi
+		grep 'exited during boot' "$nstub/err" >/dev/null
+		test "$(ls "$nstub/vms/_fork")" = lock
+		jq -e --arg dir "$nstub/real" '.name == "new" and .cpu == 3 and .memory == 3 and .disk == 20 and .mounts == [$dir] and .cid != 10 and (.token | length) > 20' "$nstub/vms/new/config.json" >/dev/null
+		if nrun fork web new 2>/dev/null; then exit 1; fi
+		nrun delete new --force
+	fi
+	mv "$nstub/qemu" "$nstub/bin/qemu-system-$arch"
+	for tool in cp du df; do rm "$nstub/bin/$tool"; done
+fi
 rm "$nstub/vms/web/disk.img"
 if nrun start web --mount "$nstub/link" 2>"$nstub/err"; then exit 1; fi
 grep -E 'exited during boot|Cannot access /dev/' "$nstub/err" >/dev/null

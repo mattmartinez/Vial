@@ -116,27 +116,38 @@ fn read_agent_token() -> str needs { std.sys.Fs, std.sys.Env } {
     (std.sys.Env.var("VIAL_AGENT_TOKEN") ?? "").trim()
 }
 
-fn setup_guest_runtime() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+/// What Vial puts on the seed disk for the agent.
+struct Seed {
+    token: str = ""
+    mounts: str = ""
+    copy: str = ""
+}
+
+fn read_seed() -> Seed needs { std.sys.Fs, std.sys.Process } {
+    if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return Seed {} }
+    let mounted_here = !already_mounted(CIDATA_MOUNT) && run_quiet(["mount", "-o", "ro", "LABEL=cidata", CIDATA_MOUNT])
+    let seed = Seed { token: read("$CIDATA_MOUNT/vial-token"), mounts: read("$CIDATA_MOUNT/vial-mounts"), copy: read("$CIDATA_MOUNT/${vm.COPY_FILE}") }
+    if mounted_here { let _ = run_quiet(["umount", CIDATA_MOUNT]) }
+    seed
+}
+
+fn setup_guest_runtime(seed: Seed) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     ensure_host_alias()
     ensure_host_gateway()
     make_room_for_datagrams()
     adjust_ubuntu()
+    save_agent_token(seed.token)
     let all_ok = true
-    if (try std.sys.Fs.make_dir_all(CIDATA_MOUNT)).is_err() { return true }
-    let mounted_here = !already_mounted(CIDATA_MOUNT) && run_quiet(["mount", "-o", "ro", "LABEL=cidata", CIDATA_MOUNT])
-    if mounted_here || already_mounted(CIDATA_MOUNT) {
-        save_agent_token(read("$CIDATA_MOUNT/vial-token"))
-        let specs = parse_mount_specs(read("$CIDATA_MOUNT/vial-mounts"))
-        for (tag, target) in specs {
-            if !mount_share(tag, target) { all_ok = false }
-        }
-        if mounted_here { let _ = run_quiet(["umount", CIDATA_MOUNT]) }
+    for (tag, target) in parse_mount_specs(seed.mounts) {
+        if !mount_share(tag, target) { all_ok = false }
     }
     all_ok
 }
 
 fn mount_cmd() -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let ok = setup_guest_runtime()
+    let seed = read_seed()
+    if !seed.copy.is_empty() { return settle_copy(seed.copy) }
+    let ok = setup_guest_runtime(seed)
     if std.sys.Fs.exists(CLOUD_INIT_OFF) ?? false { let _ = grow_root() }
     tune_later()
     if ok { 0 } else { 1 }

@@ -485,7 +485,7 @@ fn serve_loop(
 }
 
 fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys } {
-    let _ = setup_guest_runtime()
+    let _ = setup_guest_runtime(read_seed())
     let token = read_agent_token()
     if token.is_empty() {
         log("missing agent token at $TOKEN_FILE")

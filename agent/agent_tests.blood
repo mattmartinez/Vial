@@ -292,6 +292,48 @@ test "the root file system grows with the disk" {
     }
 }
 
+test "the ports of a container come from its settings, alone or as a range" {
+    let settings = "{\"HostPort\":\"8080\"},{\"HostPort\":\"9000-9002\"},{\"HostPort\":\"\"},{\"HostPort\":\"0\"},{\"HostPort\":\"7-3\"},{\"HostPort\":\"x\"}"
+    assert host_ports(settings) == ["8080", "9000", "9001", "9002"]
+}
+
+test "a copy of a machine gets an identity and a cluster port of its own" {
+    // What fails, whether the machine has a cluster, and whether an earlier copy has already named its node.
+    for (fails, cluster, node) in [("", true, ""), ("", true, "node-name: vial-first\n"), ("", false, ""), ("ssh-keygen", true, "")] {
+        provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+            put("/fails", fails)?
+            put("/steps", "")?
+            put(CONSOLE, "")?
+            put(NEW_ID, "0a0a0a0a-1111-2222-3333-444444444444\n")?
+            put(HOST_FILE, "vial-dev\n")?
+            put(MACHINE_ID, "old\n")?
+            for path in OLD_STATE { put(path, "old")? }
+            put("$JOURNALS/old/system.journal", "old")?
+            put("$SSH_DIR/ssh_host_rsa_key", "old")?
+            put("$SSH_DIR/sshd_config", "old")?
+            put("$CONTAINERS/a1/hostconfig.json", "{\"PortBindings\":{\"80/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"8080\"},{\"HostIp\":\"::1\",\"HostPort\":\"8080\"}],\"53/udp\":[{\"HostIp\":\"\",\"HostPort\":\"0\"}]}}")?
+            put("$CONTAINERS/a2/hostconfig.json", "{\"PortBindings\":{\"5432/tcp\":[{\"HostIp\":\"127.0.0.1\",\"HostPort\":\"5432\"}],\"81/tcp\":[{\"HostIp\":\"\",\"HostPort\":\"\"}]}}")?
+            if cluster {
+                put(CLUSTER_CONF, "docker: true\n${node}https-listen-port: 20100\nwrite-kubeconfig-name: vial-dev\nkubelet-arg:\n- image-gc-high-threshold=100\n")?
+                put("$CLUSTER_ACCESS/scheduler.kubeconfig", "    server: https://127.0.0.1:20101\n    name: local\n")?
+                put("$CLUSTER_ACCESS/passwd", "https://127.0.0.1:20101\n")?
+            }
+            assert settle_copy(std.json.encode(vm.CopyOrder { host: "vial-web", port: 25_000 })) == 0
+            assert read(CONSOLE) == "\nvial-agent: ${if fails.is_empty() { "${vm.COPY_DONE} 8080 5432" } else { "a command failed" }}\n"
+            assert read("/steps") == "ssh-keygen -A\n${if fails.is_empty() { "sync \n" } else { "" }}systemctl poweroff --force --force\n"
+            assert read(HOST_FILE) == "vial-web\n" && read(MACHINE_ID) == "0a0a0a0a111122223333444444444444\n"
+            for path in OLD_STATE { assert !std.sys.Fs.exists(path)? }
+            assert names(JOURNALS).is_empty() && names(SSH_DIR) == ["sshd_config"]
+            assert std.sys.Fs.exists(CLUSTER_CONF)? == cluster
+            if !cluster { continue }
+            let named = if node.is_empty() { "node-name: vial-dev\n" } else { "" }
+            assert read(CLUSTER_CONF) == "docker: true\n${node}https-listen-port: 25000\nwrite-kubeconfig-name: vial-web\nkubelet-arg:\n- image-gc-high-threshold=100\n$named"
+            assert read("$CLUSTER_ACCESS/scheduler.kubeconfig") == "    server: https://127.0.0.1:25001\n    name: local\n"
+            assert read("$CLUSTER_ACCESS/passwd") == "https://127.0.0.1:20101\n"
+        }
+    }
+}
+
 fn lookup_frame(server: u8, asks: bool, port: u16, number: u16) -> Vec<u8> {
     let (here, there): ([u8; 4], [u8; 4]) = ([192, 168, 64, 5], [192, 168, 64, server])
     let out = std.bytes.Bytes.new()

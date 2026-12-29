@@ -1,0 +1,14 @@
+namespace vm
+
+/// A file on the seed disk that only the first start of a copied machine has. It holds a `CopyOrder`.
+pub const COPY_FILE: str = "vial-copy"
+/// What the agent writes to the console once the copy has an identity of its own, followed by the ports that its containers publish. After that, or after an
+/// error, it turns the machine off.
+pub const COPY_DONE: str = "VIAL_COPY_OK"
+
+@derive(std.Json)
+pub struct CopyOrder {
+    pub host: str
+    /// The new port of the machine's cluster, if it has one.
+    pub port: u16
+}
