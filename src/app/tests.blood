@@ -123,7 +123,7 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
     assert argv.contains("file=/tmp/v/disk.img,if=virtio,format=raw,discard=unmap")
     assert argv.contains("file=/tmp/v/cidata.iso,if=virtio,format=raw,readonly=on")
-    assert argv.contains("-nodefaults") && argv.contains("virtio-net-pci,netdev=net0,addr=02.0")
+    assert argv.contains("-nodefaults") && argv.contains("virtio-net-pci,netdev=net0,addr=02.0,romfile=")
     for console in ["serial", "console"] { assert argv.contains("file,id=$console,path=/tmp/v/serial.log,append=on") }
     let folders = folder_argv(5, cfg.memory, [7, 9])
     assert folders.contains("memory-backend-file,id=ram,size=8G,mem-path=/proc/self/fd/5,share=on,align=2M")
@@ -137,7 +137,7 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     let arm_cfg = NativeConfig { name: "arm", cid: 10, arch: "aarch64", cpu: 2, memory: 2, disk: 10 }
     let arm_argv = qemu_argv("/bin/qemu", "/tmp/v", arm_cfg, true, false, .Some("/usr/share/edk2/aarch64/QEMU_EFI.fd"))
     assert arm_argv.contains("virt,accel=kvm,gic-version=host")
-    assert !arm_argv.contains("-nodefaults") && arm_argv.contains("virtio-net-pci,netdev=net0")
+    assert !arm_argv.contains("-nodefaults") && arm_argv.contains("virtio-net-pci,netdev=net0,romfile=")
     assert arm_argv.contains("/usr/share/edk2/aarch64/QEMU_EFI.fd")
     let unit = native_unit_text("web", "/opt/my$$bin%/vial", "/var/vial%home")
     assert unit.contains("ExecStart=\"/opt/my$$$$bin%%/vial\" _daemon web")

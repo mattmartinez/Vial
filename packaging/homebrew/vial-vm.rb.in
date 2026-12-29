@@ -22,8 +22,12 @@ class VialVm < Formula
   end
 
   on_linux do
-    depends_on arch: :x86_64
     depends_on "qemu"
+
+    on_arm do
+      url "https://github.com/mattmartinez/Vial/releases/download/v@VERSION@/vial-v@VERSION@-linux-aarch64.tar.gz"
+      sha256 "@linux-aarch64@"
+    end
   end
 
   def install

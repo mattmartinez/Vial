@@ -143,7 +143,8 @@ fn host_arch() -> str needs { std.sys.Process } {
     if raw == "arm64" { "aarch64" } else if raw.is_empty() { "x86_64" } else { raw }
 }
 
-fn find_aarch64_firmware() -> Option<str> needs { std.sys.Fs } {
+fn find_aarch64_firmware() -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if brewed_qemu(std.sys.Process.self_path() ?? "", "share/qemu/edk2-aarch64-code.fd") is .Some(path) { return .Some(path) }
     for path in [
         "/usr/share/edk2/aarch64/QEMU_EFI.fd",
         "/usr/share/AAVMF/AAVMF_CODE.fd",
@@ -564,7 +565,8 @@ priv fn qemu_argv(program: str, dir: str, cfg: NativeConfig, with_vsock: bool, n
         "-drive", "file=$dir/cidata.iso,if=virtio,format=raw,readonly=on",
         "-netdev", "user,id=net0",
         // The guest names its network card after its place on the bus. The PC's graphics card, now gone, had the first one.
-        "-device", if arm { "virtio-net-pci,netdev=net0" } else { "virtio-net-pci,netdev=net0,addr=02.0" },
+        // No machine boots from the network, and Debian only recommends the package with that boot code, so the card goes without it.
+        "-device", if arm { "virtio-net-pci,netdev=net0,romfile=" } else { "virtio-net-pci,netdev=net0,addr=02.0,romfile=" },
         "-device", "virtio-rng-pci",
     ] {
         argv.push(base.clone())

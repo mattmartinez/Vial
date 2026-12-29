@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds the release archive for this system. Run it on both Macs first and put their archives in dist.
+# Builds the release archive for this system. Run it on both Macs and on ARM Linux first, and put their archives in dist.
 # On Arch Linux, it then writes the checksums, pins the recipes to those exact bytes, and builds the package. Copy PKGBUILD and
 # .SRCINFO from dist/arch into the AUR repository, and dist/vial-vm.rb into the Homebrew tap.
 set -euo pipefail
@@ -14,12 +14,14 @@ system=linux
 if [ "$(uname -s)" = Darwin ]; then system=macos; fi
 name=vial-v$version-$system-$(uname -m)
 
-if [ "$system-$(uname -m)" = linux-x86_64 ]; then
-	# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
-	# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
-	# has the fix: https://github.com/anomalyco/blood/issues/7041
-	export BLOOD_CPU=haswell
-fi
+case $system-$(uname -m) in
+# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
+# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
+# has the fix: https://github.com/anomalyco/blood/issues/7041
+linux-x86_64) export BLOOD_CPU=haswell ;;
+# By default, Blood builds for Armv8.2. A Raspberry Pi 4 has an older processor.
+linux-aarch64) export BLOOD_CPU=generic ;;
+esac
 tools/build.sh
 mkdir -p dist
 stage=$(mktemp -d)
@@ -56,8 +58,8 @@ fill() {
 	sed "${edits[@]}" "$1"
 }
 fill ../packaging/homebrew/vial-vm.rb.in > vial-vm.rb
-for mac in macos-arm64 macos-x86_64; do
-	[ -e "vial-v$version-$mac.tar.gz" ] || echo "SHA256SUMS.txt and vial-vm.rb lack $mac. Build that archive on a Mac, put it in dist, and run this again." >&2
+for other in macos-arm64 macos-x86_64 linux-aarch64 linux-x86_64; do
+	[ -e "vial-v$version-$other.tar.gz" ] || echo "SHA256SUMS.txt and the recipes lack $other. Build that archive on its own system, put it in dist, and run this again." >&2
 done
 command -v makepkg >/dev/null || { echo "No makepkg here, so there is no Arch package."; exit; }
 mkdir -p arch

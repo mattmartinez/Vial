@@ -6,7 +6,6 @@
 - [ ] Notarize the macOS app, so that a copy from a browser opens.
 - [ ] Submit `vial-vm-bin` to the Arch User Repository.
 - [ ] Add a Homebrew formula in a tap of our own. Homebrew already has a keyboard tool named `vial`.
-- [ ] Build an archive for Linux on ARM.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
 ## After v0.4.0
