@@ -22,7 +22,7 @@ Package {
             "setAppearance:", "appearanceNamed:", "setDelegate:", "setContentSize:", "showRelativeToRect:ofView:preferredEdge:", "isShown",
             "performClose:", "contentView", "screen", "frame", "visibleFrame", "backingScaleFactor", "occlusionState", "makeKeyWindow", "addItemWithTitle:action:keyEquivalent:",
             "popUpMenuPositioningItem:atLocation:inView:", "arrowCursor", "pointingHandCursor", "IBeamCursor", "set", "sharedWorkspace",
-            "accessibilityDisplayShouldReduceMotion", "vial_icon_pressed", "vial_quit_chosen", "vial_popover_closed", "vial_reopened",
+            "accessibilityDisplayShouldReduceMotion", "NSPasteboard", "generalPasteboard", "stringForType:", "vial_icon_pressed", "vial_quit_chosen", "vial_popover_closed", "vial_reopened",
             "NSAccessibilityElement", "NSMutableArray", "array", "addObject:", "release", "setAccessibilityElement:", "setAccessibilityRole:", "setAccessibilityParent:",
             "accessibilityParent", "setAccessibilityChildren:", "setAccessibilityFrameInParentSpace:", "setAccessibilityEnabled:",
             "setAccessibilityValue:", "setAccessibilityHelp:", "setAccessibilityNumberOfCharacters:", "setAccessibilitySelectedTextRange:",

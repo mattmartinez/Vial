@@ -65,6 +65,7 @@ priv fn App.obey(mut a: App, e: Effect) needs { Desktop } {
         .Nothing => (),
         .Move => a.way.win_move(),
         .Close => a.close_window(),
+        .Paste => a.way.paste(),
     }
 }
 
@@ -76,6 +77,7 @@ pub fn App.pump_window(mut a: App) needs { Desktop } {
             .Closed => a.close_window(),
             .Ready => a.panel.dirty = true,
             .Shown => (),
+            .Pasted => a.panel.paste(std.mem.take(mut a.way.pasted), now),
             .Scaled { scale } => {
                 a.stage.e.scale = scale
                 a.panel.dirty = true
@@ -171,7 +173,7 @@ pub fn App.paint(mut a: App) needs { Desktop } {
 /// Milliseconds the loop may sleep, or `None` to wait for an event.
 priv fn App.patience(a: App) -> Option<f64> {
     let now = a.panel.clock()
-    let soonest = a.way.next_repeat_ms(now) ?? 1.0e12
+    let soonest = a.way.next_due_ms(now) ?? 1.0e12
     if !a.is_out_of_sight(now) { soonest = std.f64.min(soonest, a.panel.patience(now) ?? 1.0e12) }
     if a.way.has_window() && !a.way.is_waiting() && a.panel.is_flowing() { soonest = std.f64.min(soonest, a.stage.due_in(now)) }
     if soonest < 1.0e12 { .Some(soonest) } else { .None }

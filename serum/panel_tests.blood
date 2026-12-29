@@ -617,6 +617,30 @@ test "absurd values from a guest neither trap nor slow the panel" {
     }
 }
 
+test "a paste fills the field in use with the first line that holds something" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([])
+        assert p.key('v', true, 0.0) == .Nothing
+        p.paste("web", 0.0)
+        assert p.click(mut s, .First) == .Nothing && p.key('v', true, 0.0) == .Paste
+        p.paste("\n \t\r\n  my-box é\r\nrm -rf /\n", 0.0)
+        assert p.form.open && p.form.fields[0].text == "my-box" && p.sent().is_empty()
+        p.tap(KEY_HOME)
+        p.paste("web-", 0.0)
+        assert p.form.fields[0].text == "web-my-box" && p.form.fields[0].caret == 4
+        p.paste("x".repeat(MAX_PASTE), 0.0)
+        assert p.form.fields[0].text == "web-${"x".repeat(22)}my-box"
+        s.draw(mut p)
+        p.tap(KEY_TAB)
+        p.paste(" 6 GiB", 0.0)
+        assert p.form.fields[1].text == "6"
+        p.paste("", 0.0)
+        p.paste("\n\n", 0.0)
+        assert p.form.fields[1].text == "6"
+    }
+}
+
 test "a field edits at the caret and stays within its limit" {
     let f = Field.of("abc", 5)
     f.left()

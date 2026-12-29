@@ -37,6 +37,7 @@ pub shareable extern service Cocoa {
     @objc_class("NSMenu") fn menu_class() -> NsObj;
     @objc_class("NSCursor") fn cursor_class() -> NsObj;
     @objc_class("NSWorkspace") fn workspace_class() -> NsObj;
+    @objc_class("NSPasteboard") fn pasteboard_class() -> NsObj;
 
     @objc("new") fn new_obj(cls: NsObj) -> NsObj;
     @objc("alloc") fn alloc(cls: NsObj) -> NsObj;
@@ -135,6 +136,8 @@ pub shareable extern service Cocoa {
     @objc("set") fn use_cursor(cursor: NsObj);
     @objc("sharedWorkspace") fn workspace(cls: NsObj) -> NsObj;
     @objc("accessibilityDisplayShouldReduceMotion") fn wants_stillness(workspace: NsObj) -> bool;
+    @objc("generalPasteboard") fn clipboard(cls: NsObj) -> NsObj;
+    @objc("stringForType:") fn copied(clipboard: NsObj, kind: NsObj) -> Option<NsObj>;
 
     @c_symbol("vial_icon_pressed") fn pressed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
     @c_symbol("vial_quit_chosen") fn quit_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;

@@ -1,4 +1,4 @@
-/// The panel's window, pointer and keyboard, spoken to the compositor over the Wayland socket.
+/// The panel's window, pointer, keyboard and clipboard, spoken to the compositor over the Wayland socket.
 /// The window has one size, so compositors that tile leave it floating.
 namespace serum
 
@@ -43,6 +43,9 @@ priv const FRACTIONAL_SCALE_DESTROY: u32 = 0
 priv const SHAPES_GET_POINTER: u32 = 1
 priv const SHAPE_DEVICE_DESTROY: u32 = 0
 priv const SHAPE_DEVICE_SET_SHAPE: u32 = 1
+priv const DATA_MANAGER_GET_DEVICE: u32 = 1
+priv const OFFER_RECEIVE: u32 = 1
+priv const OFFER_DESTROY: u32 = 2
 
 priv const SHM_ARGB8888: u32 = 0
 priv const KEYMAP_XKB_V1: u32 = 1
@@ -67,6 +70,13 @@ priv const MAX_KEYMAP_BYTES: u64 = 16777216
 priv const MAX_REPEAT_RATE: i32 = 1000
 priv const MAX_SCALE: f64 = 8.0
 
+/// The names that programs give to text on the clipboard, the best one first.
+priv const TEXT_KINDS: [str; 3] = ["text/plain;charset=utf-8", "UTF8_STRING", "text/plain"]
+const MAX_PASTE: u64 = 65536
+/// How long a paste may take, and how often the panel looks for its text.
+priv const PASTE_MS: f64 = 1000.0
+priv const PASTE_LOOK_MS: f64 = 5.0
+
 /// What the compositor told the panel. Positions are CSS pixels.
 @derive(Copy, Eq)
 pub enum WinEvent {
@@ -82,6 +92,8 @@ pub enum WinEvent {
     Scrolled { by: f64 }
     Key { sym: u32, ctrl: bool }
     Text { cp: u32 }
+    /// `pasted` holds text from the clipboard.
+    Pasted
     /// The last frame is on screen.
     Shown
     Scaled { scale: f64 }
@@ -107,6 +119,9 @@ priv enum Obj {
     FractionalScale
     XdgSurface
     Toplevel
+    Clipboard
+    /// What another program holds ready, with the place of its best name in `TEXT_KINDS`.
+    Offer { kind: u64 }
 }
 
 @derive(Copy)
@@ -127,6 +142,7 @@ priv struct Globals {
     viewporter: u32 = 0
     fractional: u32 = 0
     shapes: u32 = 0
+    data: u32 = 0
 }
 
 /// A frame in a file that the compositor maps too.
@@ -185,6 +201,13 @@ priv struct Repeat {
     at: f64
 }
 
+/// Text on its way from the program that holds the clipboard.
+priv linear struct Paste {
+    sock: std.os.Fd
+    got: std.bytes.Bytes
+    until: f64
+}
+
 /// A live connection to the compositor.
 pub linear struct Wayland {
     sock: std.os.Fd
@@ -224,6 +247,11 @@ pub linear struct Wayland {
     repeat: Option<Repeat>
     repeat_rate: i32
     repeat_delay: i32
+    /// The offers of the clipboard and of a drag over the window, or 0.
+    clipboard: u32
+    dragged: u32
+    paste: Option<Paste>
+    pub pasted: str
     now: f64
     events: Vec<WinEvent>
     closed: bool
@@ -305,6 +333,10 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd, dir: str) -> Option<Wayland> nee
         repeat: .None,
         repeat_rate: 25,
         repeat_delay: 400,
+        clipboard: 0,
+        dragged: 0,
+        paste: .None,
+        pasted: "",
         now: now_ms(),
         events: [],
         closed: false,
@@ -315,6 +347,10 @@ pub fn Wayland.connect_fd(move sock: std.os.Fd, dir: str) -> Option<Wayland> nee
         log("the compositor lacks a basic Wayland interface")
         w.close()
         return .None
+    }
+    if g.data != 0 {
+        let device = w.new_id(.Clipboard)
+        w.request(g.data, DATA_MANAGER_GET_DEVICE, [device, g.seat])
     }
     if !w.roundtrip() {
         log("the compositor did not finish the Wayland handshake")
@@ -334,15 +370,17 @@ pub fn Wayland.is_focused(w: Wayland) -> bool { w.focused }
 /// True while the socket is full. Poll it for writing, then call `pump`.
 pub fn Wayland.has_pending_writes(w: Wayland) -> bool { !w.closed && !w.tx.is_empty() }
 
-/// Milliseconds until a held key fires again.
-pub fn Wayland.next_repeat_ms(w: Wayland, now_ms: f64) -> Option<f64> {
+/// Milliseconds until a held key fires again or a paste needs another look.
+pub fn Wayland.next_due_ms(w: Wayland, now_ms: f64) -> Option<f64> {
+    if w.paste.is_some() { return .Some(PASTE_LOOK_MS) }
     if w.repeat is .Some(r) { .Some(std.f64.max(0.0, r.at - now_ms)) } else { .None }
 }
 
 pub fn Wayland.close(move w: Wayland) needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, WireOs, std.Unsafe } {
     w.win_close()
-    let Wayland { sock, io_buf, cmsg_buf, iov_buf, rx_fds, tx_fds, buffers, .. } = move w
+    let Wayland { sock, io_buf, cmsg_buf, iov_buf, rx_fds, tx_fds, buffers, paste, .. } = move w
     for b in move buffers { b.close() }
+    if move paste is .Some(p) { let _ = p.end() }
     for fd in rx_fds { close_raw(fd) }
     for f in tx_fds { close_raw(f.fd) }
     WireOs.free(io_buf)
@@ -352,11 +390,12 @@ pub fn Wayland.close(move w: Wayland) needs { std.sys.Fs, std.sys.Net, std.sys.S
 }
 
 /// Reads what the compositor sent, repeats a held key, and sends what is queued. Call it after every poll, and whenever
-/// `next_repeat_ms` runs out.
-pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<WinEvent> needs { std.sys.Fs, std.sys.Stdio, WireOs, std.Unsafe } {
+/// `next_due_ms` runs out.
+pub fn Wayland.pump(mut w: Wayland, now_ms: f64) -> Vec<WinEvent> needs { std.sys.Fs, std.sys.Net, std.sys.Stdio, WireOs, std.Unsafe } {
     w.now = now_ms
     w.receive()
     w.repeat_due()
+    w.read_paste()
     w.flush()
     std.mem.take(mut w.events)
 }
@@ -599,6 +638,8 @@ priv fn Wayland.handle(mut w: Wayland, id: u32, opcode: u32, data: [u8]) needs {
         .Toplevel => {
             if opcode == 0 { w.on_toplevel_configure(data) } else if opcode == 1 { w.events.push(.Closed) }
         },
+        .Clipboard => w.on_clipboard(opcode, data),
+        .Offer { kind } => w.on_offer(id, opcode, kind, data),
     }
 }
 
@@ -632,6 +673,7 @@ priv fn Wayland.on_global(mut w: Wayland, data: [u8]) {
         "wp_viewporter" => { if w.globals.viewporter == 0 { w.globals.viewporter = w.bind(name, iface, version, 1, .Quiet) } },
         "wp_fractional_scale_manager_v1" => { if w.globals.fractional == 0 { w.globals.fractional = w.bind(name, iface, version, 1, .Quiet) } },
         "wp_cursor_shape_manager_v1" => { if w.globals.shapes == 0 { w.globals.shapes = w.bind(name, iface, version, 1, .Quiet) } },
+        "wl_data_device_manager" => { if w.globals.data == 0 { w.globals.data = w.bind(name, iface, version, 3, .Quiet) } },
         _ => (),
     }
 }
@@ -942,6 +984,7 @@ priv fn Wayland.on_key(mut w: Wayland, code: u32, pressed: bool) {
 priv fn Wayland.type_key(mut w: Wayland, code: u32) {
     let k = KeyMeaning { sym: 0, cp: 0, ctrl: false }
     if w.keymap is .Some(m) { k = m.meaning(code, w.mods, w.layout) } else { return }
+    if k.sym == KEY_INSERT && (w.mods & MOD_SHIFT) != 0 { k = KeyMeaning { sym: 'v', cp: 0, ctrl: true } }
     w.events.push(.Key { sym: k.sym, ctrl: k.ctrl })
     if k.cp >= 32 && k.cp != 127 && !k.ctrl { w.events.push(.Text { cp: k.cp }) }
 }
@@ -954,4 +997,103 @@ priv fn Wayland.repeat_due(mut w: Wayland) {
     let gap = 1000.0 / w.repeat_rate.to_f64()
     let missed = std.f64.floor((w.now - r.at) / gap)
     w.repeat = .Some(Repeat { code: r.code, at: r.at + (missed + 1.0) * gap })
+}
+
+/// Follows what the clipboard holds. Nothing in the window takes a drag, so its offer only gets cleaned up.
+priv fn Wayland.on_clipboard(mut w: Wayland, opcode: u32, data: [u8]) {
+    match opcode {
+        0 => w.objects.insert(arg(data, 0), Obj.Offer { kind: TEXT_KINDS.len() }),
+        1 => w.dragged = arg(data, 4),
+        2 => {
+            w.drop_offer(w.dragged)
+            w.dragged = 0
+        },
+        5 => {
+            w.drop_offer(w.clipboard)
+            w.clipboard = arg(data, 0)
+        },
+        _ => (),
+    }
+}
+
+/// The compositor made this ID, so it goes away without a word from there.
+priv fn Wayland.drop_offer(mut w: Wayland, id: u32) {
+    if id == 0 { return }
+    w.request(id, OFFER_DESTROY, [])
+    let _ = w.objects.remove(id)
+}
+
+/// Takes note of a name under which an offer can be had.
+priv fn Wayland.on_offer(mut w: Wayland, id: u32, opcode: u32, kind: u64, data: [u8]) {
+    if opcode != 0 { return }
+    let at: u64 = 0
+    let name = wl_str(data, mut at) ?? ""
+    for i in 0..kind { if TEXT_KINDS[i] == name { w.objects.insert(id, Obj.Offer { kind: i }) } }
+}
+
+/// Asks the program that holds the clipboard for its text. `.Pasted` follows once it is here.
+pub fn Wayland.paste(mut w: Wayland) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Stdio, WireOs, std.Unsafe } {
+    if w.paste.is_some() { return }
+    let kind = TEXT_KINDS.len()
+    if w.objects.get_cloned(w.clipboard) is .Some(what) && what is .Offer { kind: k } { kind = k }
+    if kind == TEXT_KINDS.len() {
+        log("paste: the clipboard holds no text")
+        return
+    }
+    log("paste: asking for ${TEXT_KINDS[kind]}")
+    w.ask_paste(TEXT_KINDS[kind]) ?? log("paste: cannot make a socket")
+    w.flush()
+}
+
+priv fn Wayland.ask_paste(mut w: Wayland, kind: str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net } fails { std.sys.IoError } {
+    // The other program gets one end. It may block there, and the panel must not.
+    let (ours, theirs) = std.sys.Unix.pair()?
+    errdefer {
+        std.sys.close_quiet(move ours)
+        std.sys.close_quiet(move theirs)
+    }
+    std.sys.Net.set_nonblocking(ours, true)?
+    let fd = std.os.into_raw(move theirs)
+    let m = WlMsg.new(w.clipboard, OFFER_RECEIVE.to_u16())
+    m.put_str(kind)
+    w.tx_fds.push(OutFd { fd, at: w.tx.len() })
+    w.queue(move m)
+    set_paste(mut w.paste, .Some(Paste { sock: move ours, got: std.bytes.Bytes.new(), until: w.now + PASTE_MS }))
+}
+
+/// Takes what has come of a paste. The text counts once it is complete, long enough, or late.
+priv fn Wayland.read_paste(mut w: Wayland) needs { std.sys.Net, std.sys.Stdio } {
+    let taken = std.mem.replace(mut w.paste, .None)
+    let .Some(p) = move taken else { return }
+    if p.read() && w.now < p.until {
+        set_paste(mut w.paste, .Some(move p))
+        return
+    }
+    w.pasted = p.end()
+    log("paste: got ${w.pasted.len()} bytes")
+    if !w.pasted.is_empty() { w.events.push(.Pasted) }
+}
+
+priv fn set_paste(mut slot: Option<Paste>, move p: Option<Paste>) needs { std.sys.Net } {
+    let old = std.mem.replace(mut slot, move p)
+    if move old is .Some(q) { let _ = q.end() }
+}
+
+/// Reads what is there. Returns whether more may come.
+priv fn Paste.read(mut p: Paste) -> bool needs { std.sys.Net } {
+    while p.got.len() < MAX_PASTE {
+        match try std.sys.Net.recv_upto(p.sock, mut p.got, MAX_PASTE - p.got.len()) {
+            .Ok(n) if n > 0 => (),
+            .Err(err) if err.kind is .WouldBlock => return true,
+            _ => return false,
+        }
+    }
+    false
+}
+
+/// Closes the socket and returns the text.
+priv fn Paste.end(move p: Paste) -> str needs { std.sys.Net } {
+    let Paste { sock, got, .. } = move p
+    std.sys.Net.close(move sock) ?? ()
+    std.text.from_utf8_lossy(got)
 }

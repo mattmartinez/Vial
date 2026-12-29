@@ -256,6 +256,16 @@ priv fn type_key(event: NsObj, mut out: Vec<MacEvent>) needs { Cocoa } {
     if !command && flags & FLAG_CONTROL == 0 && is_mac_text(cp) { out.push(.Window { e: .Text { cp } }) }
 }
 
+/// The text on the clipboard, as much of it as a paste may take.
+priv fn clipboard_text() -> str needs { Cocoa, std.sys.Stdio } {
+    log("paste: asking the clipboard")
+    let text = ""
+    let copied = Cocoa.copied(Cocoa.clipboard(Cocoa.pasteboard_class()), ns_string("public.utf8-plain-text"))
+    if copied is .Some(s) && Cocoa.utf8(s) is .Some(raw) { text = raw.to_str() ?? "" }
+    log("paste: got ${text.len()} bytes")
+    std.text.from_utf8_lossy(std.bytes.of_str(text)[..std.num.min(text.len(), MAX_PASTE)])
+}
+
 /// Reads what happened over the popover. AppKit counts from the bottom, the panel from the top.
 priv fn Mac.read(m: Mac, event: NsObj, kind: u64, mut out: Vec<MacEvent>) needs { Cocoa } {
     if kind == TYPE_SCROLL {
@@ -370,7 +380,12 @@ priv fn MacApp.take(mut a: MacApp, what: MacEvent) needs { MacDesktop } {
                 a.hide()
                 return
             }
-            if a.panel.feel(e, now_ms()) == .Close { a.hide() }
+            let now = now_ms()
+            match a.panel.feel(e, now) {
+                .Close => a.hide(),
+                .Paste => a.panel.paste(clipboard_text(), now),
+                _ => (),
+            }
         },
         .Part { raw, press } => {
             let .Some(target) = a.mac.voice.target_of(raw) else { return }

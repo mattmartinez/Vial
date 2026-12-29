@@ -21,6 +21,7 @@ const KEY_UP: u32 = 0xff52
 const KEY_RIGHT: u32 = 0xff53
 const KEY_DOWN: u32 = 0xff54
 const KEY_END: u32 = 0xff57
+const KEY_INSERT: u32 = 0xff63
 const KEY_ENTER: u32 = 0xff8d
 const KEY_BACK_TAB: u32 = 0xfe20
 const KEY_DELETE: u32 = 0xffff
@@ -65,7 +66,7 @@ pub struct BarView { pub at: Rect, pub radius: f64, pub stream: u64, pub cpu: u6
 
 /// What the window itself has to do after a click or a key.
 @derive(Copy, Eq)
-pub enum Effect { Nothing, Move, Close }
+pub enum Effect { Nothing, Move, Close, Paste }
 
 pub struct Panel {
     pub profiles: Vec<Profile> = []
@@ -654,6 +655,7 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
             p.submit()
             return .Nothing
         }
+        if ctrl && sym == 'v' { return .Paste }
         if index > 0 && (sym == KEY_UP || sym == KEY_DOWN) { p.nudge(index, sym == KEY_UP) }
         p.edit(index, sym, ctrl)
         p.show_caret()
@@ -681,6 +683,15 @@ pub fn Panel.feel(mut p: Panel, e: WinEvent, now: f64) -> Effect {
         _ => (),
     }
     .Nothing
+}
+
+/// Types the first line of `text` that holds something.
+pub fn Panel.paste(mut p: Panel, text: str, now: f64) {
+    for line in text.lines() {
+        if line.trim().is_empty() { continue }
+        for cp: u32 in line.chars() { p.text(cp, now) }
+        return
+    }
 }
 
 pub fn Panel.text(mut p: Panel, cp: u32, now: f64) {
