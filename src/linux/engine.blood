@@ -212,6 +212,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
         disk: disk_gb
         mounts: c.mounts.clone() ?? []
         token: tok
+        sleep: c.sleep ?? 0
     }
     if !write_native_config(dir, cfg) {
         let _ = (try std.sys.Fs.remove_tree(dir)).is_ok()
@@ -329,6 +330,12 @@ fn native_ready(dir: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.N
     ping.trim() == "ok" && run(["docker", "--host", "unix://$dir/sock/docker.sock", "version"], false).code == 0
 }
 
+/// Connects to Docker in a machine that sleeps, because the machine starts for such a client.
+fn ask_to_wake(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Unix } {
+    if !is_asleep(dir) { return .None }
+    (try std.sys.Unix.connect(std.path.join(dir, "sock/docker.sock"))).ok()
+}
+
 fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
     if check_host() is .Some(msg) { return Reply { code: 1, err: msg } }
     let root = native_root()
@@ -337,6 +344,8 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     let .Some(_) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
     let log_hint = std.path.join(dir, "daemon.log")
     let joined = is_daemon_locked(dir)
+    let client = ask_to_wake(dir)
+    defer { if move client is .Some(fd) { std.sys.close_quiet(move fd) } }
     if !joined {
         if live_proc_pid(dir, "qemu.meta").is_some() { recover_orphan_qemu(dir, false) }
         let (launched, hint) = launch_native_daemon(name, dir)
@@ -365,6 +374,13 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
         if native_ready(dir) { return Reply { code: 0 } }
     }
     Reply { code: 1, err: "Timed out waiting for $name to become ready. Check $qlog, $dir/serial.log, and $log_hint." }
+}
+
+/// Wakes a machine that sleeps, and waits until it is up.
+fn native_wake(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
+    if !is_asleep(native_dir(name)) { return Reply { code: 0 } }
+    if std.sys.Stdio.is_tty(2) { std.sys.Stdio.eprintln("Waking $name.") }
+    native_boot(name)
 }
 
 fn force_stop_vm(dir: str) needs { std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Fs, std.sys.Process } {
@@ -458,6 +474,7 @@ fn native_resize(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs 
     if c.cpu > 0 { cfg.cpu = c.cpu }
     if c.memory > 0 { cfg.memory = c.memory }
     if c.mounts is .Some(paths) { cfg.mounts = paths.clone() }
+    if c.sleep is .Some(minutes) { cfg.sleep = minutes }
     if c.disk > cfg.disk {
         let grown = grow_disk(std.path.join(dir, "disk.img"), c.disk)
         if grown.code != 0 { return grown }
@@ -475,11 +492,25 @@ fn ask_status(dir: str) -> Option<vm.AgentStatus> needs { std.sys.Fs, std.sys.Ne
     (try std.json.decode<vm.AgentStatus>(text)).ok()
 }
 
+/// Adds what the agent has measured to the containers that Docker lists.
+fn add_loads(mut items: Vec<Container>, loads: Vec<vm.AgentLoad>) {
+    for item in mut items {
+        for load in loads { if item.id == load.id { item.cpu = load.cpu; item.used = load.used } }
+    }
+}
+
+/// The way to Docker for Vial's own look at a machine, which does not count as use of it. A background process of Vial 0.4.0 has no such socket.
+fn quiet_socket(p: Profile, dir: str) -> str needs { std.sys.Fs } {
+    let quiet = std.path.join(dir, QUIET_SOCK)
+    if std.sys.Fs.exists(quiet) ?? false { "unix://$quiet" } else { p.socket.clone() }
+}
+
 fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
     let p = row.clone()
     if p.state != "Running" { return p }
     let trouble: Vec<str> = []
-    let status = ask_status(std.path.join(root, p.name))
+    let dir = std.path.join(root, p.name)
+    let status = ask_status(dir)
     if status is .Some(st) && !st.far && is_cut_off() { trouble.push("This machine has no internet. Run vial doctor to see why.") }
     if status is .Some(st) && st.sampled {
         p.cpu = st.cpu
@@ -490,21 +521,17 @@ fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, s
     } else {
         trouble.push("Guest metrics unavailable.")
     }
-    let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
+    let ps = run(["docker", "--host", quiet_socket(p, dir), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
     if ps.code == 0 {
         p.containers = parse_containers(ps.out)
-        if status is .Some(st) && st.sampled {
-            for item in mut p.containers {
-                for load in st.containers {
-                    if item.id == load.id { item.cpu = load.cpu; item.used = load.used }
-                }
-            }
-        }
+        if status is .Some(st) && st.sampled { add_loads(mut p.containers, st.containers) }
     } else {
         trouble.push("Docker unavailable. Check the CLI and guest socket.")
     }
     p.warning = std.text.join(trouble, " ")
-    p
+    // A machine that has fallen asleep meanwhile did not answer everything.
+    if p.warning.is_empty() || !is_asleep(dir) { return p }
+    Profile { state: ASLEEP, ..row.clone() }
 }
 
 fn native_inspected(row: Profile) -> Profile needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {

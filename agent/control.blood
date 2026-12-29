@@ -6,9 +6,9 @@ fn format_latest_text(reading: Reading) -> str {
     text
 }
 
-fn build_status(reading: Option<Reading>, ports: [u16], udp: [u16], far: bool) -> vm.AgentStatus {
+fn build_status(reading: Option<Reading>, ports: [u16], udp: [u16], far: bool, idle: u64) -> vm.AgentStatus {
     match reading {
-        .None => vm.AgentStatus { sampled: false, ports: ports.to_vec(), udp: udp.to_vec(), far: far },
+        .None => vm.AgentStatus { sampled: false, ports: ports.to_vec(), udp: udp.to_vec(), far: far, idle: idle },
         .Some(r) => {
             let items: Vec<vm.AgentLoad> = []
             for item in r.containers {
@@ -27,12 +27,13 @@ fn build_status(reading: Option<Reading>, ports: [u16], udp: [u16], far: bool) -
                 ports: ports.to_vec()
                 udp: udp.to_vec()
                 far: far
+                idle: idle
             }
         },
     }
 }
 
-fn control_reply(line: str, reading: Option<Reading>, ports: [u16], udp: [u16], far: bool) -> str {
+fn control_reply(line: str, reading: Option<Reading>, ports: [u16], udp: [u16], far: bool, idle: u64) -> str {
     let cmd = line.trim()
     if cmd == "ping" { return "ok\n" }
     if cmd == "ports" {
@@ -40,7 +41,7 @@ fn control_reply(line: str, reading: Option<Reading>, ports: [u16], udp: [u16], 
         return "${std.json.encode(list)}\n"
     }
     if cmd == "status" {
-        return "${std.json.encode(build_status(reading, ports, udp, far))}\n"
+        return "${std.json.encode(build_status(reading, ports, udp, far, idle))}\n"
     }
     if cmd == "latest" {
         return match reading {

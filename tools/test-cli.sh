@@ -306,6 +306,7 @@ test "$(cat "$stub/context")" = vial-web
 test "$(cat "$stub/context-vial-web")" = "$(./vial socket web)"
 DOCKER_CONTEXT=colima reject use web
 reject start web --disk 10
+reject start web --sleep 5
 ./vial start web --memory 6
 reject _panel autostart web
 reject autostart web --on
@@ -441,6 +442,19 @@ nrun status web | grep -A 1 'mounts  */work/a b' | grep '^  */data' >/dev/null
 nrun use web >/dev/null
 test "$(cat "$nstub/ctx")" = vial-web
 test "$(cat "$nstub/ctx-vial-web")" = "unix://$nstub/vms/web/sock/docker.sock"
+perl -e 'use Fcntl ":flock"; $| = 1; open F, ">>", $ARGV[0]; flock F, LOCK_EX; print "held\n"; sleep 60' "$nstub/vms/web/daemon.lock" > "$nstub/held" &
+holder=$!
+for _ in $(seq 50); do grep held "$nstub/held" >/dev/null && break; sleep 0.1; done
+nrun list | grep '^web  ·  Running' >/dev/null
+: > "$nstub/vms/web/asleep"
+nrun _panel snapshot | jq -e '.[0].state == "Asleep" and .[0].sleep == 0 and .[0].warning == ""' >/dev/null
+nrun status web | grep 'Asleep  ·  the next docker command wakes it' >/dev/null
+if nrun use web | grep 'not running'; then exit 1; fi
+nrun docker --profile web ps
+if nrun start web --sleep 5 2>"$nstub/err"; then exit 1; fi
+grep 'Run vial stop web' "$nstub/err" >/dev/null
+rm "$nstub/vms/web/asleep"
+kill "$holder"
 nrun autostart web >/dev/null
 if [ "$real" = Darwin ]; then
 	nunit=$(ls "$nstub/home/Library/LaunchAgents/"dev.mattmartinez.vial.web-*.plist)
@@ -497,6 +511,10 @@ rm "$nstub/vms/web/disk.img"
 if nrun start web --mount "$nstub/link" 2>"$nstub/err"; then exit 1; fi
 grep -E 'exited during boot|Cannot access /dev/' "$nstub/err" >/dev/null
 jq -e --arg link "$nstub/link" '.mounts == [$link]' "$nstub/vms/web/config.json" >/dev/null
+for minutes in 5 off; do
+	if nrun start web --sleep $minutes 2>/dev/null; then exit 1; fi
+	jq -e --arg minutes $minutes '.sleep == ({"off": 0}[$minutes] // ($minutes | tonumber))' "$nstub/vms/web/config.json" >/dev/null
+done
 if [ "$real" = Darwin ]; then
 	job="$nstub/vms/web/daemon.plist"
 	/usr/bin/plutil -lint "$job" >/dev/null

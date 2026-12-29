@@ -17,7 +17,7 @@ Run Docker in local Linux virtual machines on macOS and Linux. Vial manages prof
 
 Run `./vial ui` to open the panel and place the Vial flask in your top bar. Click the flask to show or hide the panel. The flask stays in the bar after you close the terminal or the panel. Right-click the flask to quit Vial without stopping your machines.
 
-Each vial holds one profile. The blood level shows the share of memory in use. The blood sloshes harder as processor load rises. A red light marks a running machine. An empty ring marks a stopped one. Select a vial to view processor, memory, disk usage, containers, and published ports. Each running container draws a stream of blood that speeds up with its processor use. Hover over a stream to see its exact numbers.
+Each vial holds one profile. The blood level shows the share of memory in use. The blood sloshes harder as processor load rises. A red light marks a running machine. An empty ring marks one that is stopped or asleep. Select a vial to view processor, memory, disk usage, containers, and published ports. Each running container draws a stream of blood that speeds up with its processor use. Hover over a stream to see its exact numbers.
 
 More than three profiles shrink into rows with running machines first. Hover over a small vial to see its full name and memory use. Use **+** to create a profile. Use **SSH** to open a guest shell in your terminal. Use the machine buttons to start, stop, or restart a profile. Use the button beside a container to start or stop it.
 
@@ -152,6 +152,23 @@ A copy differs from its source in some ways:
 	./vial autostart build --off
 
 The machine starts each time you log in. `vial status` reports when autostart is enabled. When you log out, the machine shuts down within your system's logout timeout. If the machine is already running, run `vial restart build` so the login service manages the current session. Stop the machine with `vial stop build` before running `--off`. On Linux, Vial registers a systemd user service. On macOS, it registers a launch agent.
+
+## Let a machine sleep
+
+	./vial stop dev
+	./vial start dev --sleep 10
+	./vial docker --profile dev ps
+
+After 10 minutes without use, this machine shuts down and gives its memory back. The next `docker` command starts it again and waits for it. To keep the machine on, pass `--sleep off`, which is the default.
+
+A machine stays awake for as long as one of these is true:
+
+- A container runs, or Docker would start one again by itself. With the restart policy `always` or `on-failure`, a container can count even after you stop it.
+- A program is connected to Docker. A tool that asks Docker for news every few seconds counts too.
+- A command from `vial ssh` runs, or a program in the machine listens on a port.
+- `apt` or `dpkg` is running.
+
+`vial ssh`, `vial start`, and every other command that needs the machine wake it too. `vial status`, `vial list`, and the panel neither wake it nor keep it awake. Sleep is a normal shutdown, so the machine's `/tmp` is empty afterward. Cron jobs in the machine do not run while it sleeps.
 
 ## Run Kubernetes
 

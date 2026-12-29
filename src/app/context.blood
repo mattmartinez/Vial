@@ -28,7 +28,7 @@ fn use_profile(p: Profile) -> u8 needs { std.sys.Process, std.sys.Stdio } {
     }
     say("Docker now uses ${p.name}.")
     if before.out != context { say("To go back, run docker context use ${before.out}.") }
-    if p.state != "Running" { say("${p.name} is not running. Run vial start ${p.name}.") }
+    if p.state != "Running" && p.state != ASLEEP { say("${p.name} is not running. Run vial start ${p.name}.") }
     0
 }
 

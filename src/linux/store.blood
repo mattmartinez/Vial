@@ -21,7 +21,15 @@ struct NativeConfig {
     // Only for a copy: the machine it comes from, the one before that, and so on, and the ports that they publish on this computer.
     copied_from: Vec<str> = []
     their_ports: Vec<u16> = []
+    // After how many minutes without use the machine sleeps, or 0 for never.
+    sleep: u64 = 0
 }
+
+/// The state of a machine that is off until something needs it.
+const ASLEEP: str = "Asleep"
+/// The daemon keeps this file in the machine's directory for as long as the machine sleeps.
+const ASLEEP_MARK: str = "asleep"
+const QUIET_SOCK: str = "sock/quiet.sock"
 
 @derive(std.Json, Copy)
 struct ProcMeta {
@@ -236,6 +244,9 @@ fn is_native_running(dir: str) -> bool needs { std.sys.Fs } {
     is_daemon_locked(dir) || live_proc_pid(dir, "qemu.meta").is_some()
 }
 
+/// Whether the machine sleeps or is about to, if its daemon runs.
+fn is_asleep(dir: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(std.path.join(dir, ASLEEP_MARK)) ?? false }
+
 fn has_cid(used: [u32], cid: u32) -> bool {
     for u in used {
         if u == cid { return true }
@@ -302,7 +313,7 @@ fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
         let .Some(cfg) = read_native_config(dir) else { continue }
         list.push(Profile {
             name: cfg.name.clone()
-            state: if is_native_running(dir) { "Running" } else { "Stopped" }
+            state: if !is_native_running(dir) { "Stopped" } else if is_asleep(dir) { ASLEEP } else { "Running" }
             arch: cfg.arch.clone()
             cores: cfg.cpu
             memory: cfg.memory * 1024
@@ -310,6 +321,7 @@ fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
             socket: "unix://$dir/sock/docker.sock"
             mounts: cfg.mounts.clone()
             kept_ports: kept_ports(root, cfg)
+            sleep: cfg.sleep
         })
     }
     list.sort_by { a, b => a.name.cmp(b.name) }

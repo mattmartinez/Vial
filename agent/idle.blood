@@ -1,0 +1,46 @@
+/// Tells the computer how long nothing has needed this machine, so that it can let the machine sleep.
+namespace agent
+
+/// Every command from `vial ssh` stays in this service, and so does everything that such a command leaves behind. A login puts its programs in a slice of its own.
+fn has_commands() -> bool needs { std.sys.Fs } {
+    let own = std.text.splitn(read("/proc/self/cgroup").trim(), "::", 2)
+    let programs = if own.len() == 2 { read("$CGROUPS${own[1]}/cgroup.procs").lines().len() } else { 0 }
+    programs > 1 || field(read("$CGROUPS/user.slice/cgroup.events"), "populated ") > 0
+}
+
+/// Why the machine has to stay awake, or none if nothing needs it now.
+fn use_of(containers: u64, clients: u64, ports: u64) -> Option<str> needs { std.sys.Fs } {
+    if containers > 0 { return .Some("a container runs") }
+    if clients > 0 { return .Some("a program is connected to Docker") }
+    if ports > 0 { return .Some("a program in it listens on a port") }
+    if has_commands() { .Some("a command still runs in it") } else { .None }
+}
+
+/// Reads from two of Docker's files whether a container that is off now starts again by itself, at the latest together with Docker.
+fn comes_back(settings: str, container: str) -> bool {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(container))
+        let state = c.field("State")?
+        if state.bool_or("Restarting", false)? { return true }
+        if !c.bool_or("HasBeenStartedBefore", false)? { return false }
+        let policy = std.json.Cursor.new(std.bytes.of_str(settings)).field("RestartPolicy")?
+        let most = policy.i64_or("MaximumRetryCount", 0)?
+        match policy.str_or("Name", "")? {
+            "always" => true,
+            "unless-stopped" => !c.bool_or("HasBeenManuallyStopped", false)?,
+            // Docker does not care here who has stopped the container.
+            "on-failure" => state.i64_or("ExitCode", 0)? != 0 && (most == 0 || c.i64_or("RestartCount", 0)? < most),
+            _ => false,
+        }
+    } catch { std.json.Bad { .. } => false }
+}
+
+/// What speaks against sleep although nothing uses the machine.
+fn objection() -> Option<str> needs { std.sys.Fs, std.sys.Stdio } {
+    if packages_busy() { return .Some("apt or dpkg is running") }
+    for id in names(CONTAINERS) {
+        let home = "$CONTAINERS/$id"
+        if comes_back(read("$home/hostconfig.json"), read("$home/config.v2.json")) { return .Some("Docker would start ${container_name(id)} again by itself") }
+    }
+    .None
+}

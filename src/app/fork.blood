@@ -102,10 +102,11 @@ fn fork_profile(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.
     if !valid_name(args[0]) { return error(name_help()) }
     if args[0] == p.name { return error("The copy needs a name of its own.") }
     if !use_native() { return error("vial fork needs Vial's own engine. Unset VIAL_ENGINE.") }
-    let .Some(cfg) = configure(args[1..args.len]) else { return error(option_help()) }
+    let .Some(cfg) = read_options(args[1..args.len]) else { return 1 }
     if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }
     let name = args[0]
-    let running = p.state == "Running"
+    let running = p.state != "Stopped"
+    if running && refusal(p) is .Some(code) { return code }
     let ran = if running { members(p.name, p.socket) } else { [] }
     let ports = if running { lasting_ports(guest_status(p.name), cluster_port(std.sys.Fs.read_text(p.kubeconfig) ?? "")) } else { [] }
     let f = Fork { source: p.name.clone(), name: name.clone(), options: cfg, ports }

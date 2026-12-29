@@ -63,8 +63,30 @@ test "the base installs Docker from a pinned signing key" {
     assert !t.contains("get.docker.com")
 }
 
+test "a machine sleeps only after the minutes that its owner names" {
+    let rows: [(str, u64); 4] = [("--sleep 1", 1), ("--sleep 1440", 1440), ("--sleep off", 0), ("--sleep 5 --cpu 2 --sleep 30", 30)]
+    for (given, minutes) in rows {
+        assert (configure(given.split(" ").view_of()) ?? Config {}).sleep == .Some(minutes)
+    }
+    assert (configure([]) ?? Config { cpu: 9 }).sleep is .None
+    let p = Profile { name: "web", state: ASLEEP, sleep: 10 }
+    assert describe(p).starts_with("profile      web\nstatus       Asleep  ·  the next docker command wakes it\nsleeps       after 10 min without use\n")
+    assert !describe(p).contains("containers") && !describe(Profile { name: "web", state: "Running" }).contains("sleeps")
+}
+
+test "a machine with a connection does not fall asleep" {
+    assert is_unused(DaemonState {}, 5)
+    assert !is_unused(DaemonState { client_at: 5 }, 5) && is_unused(DaemonState { client_at: 4 }, 5)
+    let st = DaemonState {}
+    st.fwd_pool.waiting.push(Waiting { raw: -1, port: 0 })
+    assert !is_unused(st, 5)
+    st.fwd_pool.waiting.clear()
+    st.dock_pool.active = 1
+    assert !is_unused(st, 5)
+}
+
 test "invalid creation flags never become Lima arguments" {
-    for bad in ["--cpu 0", "--cpu 129", "--memory 1", "--memory 1025", "--disk 9", "--disk -2", "--mount /", "--mount ~/dev", "--mount /x,/y", "--mount /x:w", "--mount /x|y", "--mount", "--foo bar"] {
+    for bad in ["--sleep 0", "--sleep 1441", "--sleep on", "--sleep -1", "--sleep", "--cpu 0", "--cpu 129", "--memory 1", "--memory 1025", "--disk 9", "--disk -2", "--mount /", "--mount ~/dev", "--mount /x,/y", "--mount /x:w", "--mount /x|y", "--mount", "--foo bar"] {
         let options = bad.split(" ")
         assert configure(options.view_of()) is .None
     }

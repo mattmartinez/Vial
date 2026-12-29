@@ -2,9 +2,7 @@ namespace vial
 
 const RECORDER: str = "/usr/local/bin/vial-agent"
 
-fn beside(file: str) -> str needs { std.sys.Process } {
-    std.path.join(std.path.parent(std.sys.Process.self_path() ?? "") ?? ".", file)
-}
+fn beside(file: str) -> str needs { std.sys.Process, std.sys.Fs } { std.path.join(std.path.parent(this_program()) ?? ".", file) }
 
 // macOS cannot link a Linux program, so a build there packs the objects. Ubuntu comes with the linker and the C library's files.
 fn link_script() -> str {

@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Let a machine sleep when no container runs, and wake it with the next `docker` command. A sleeping machine uses no memory.
 - [ ] Show container logs in the panel, and group containers by Compose project.
 - [ ] Open web containers by names such as `web.dev.localhost`, so that two machines can publish the same port.
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.

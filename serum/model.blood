@@ -34,7 +34,8 @@ pub fn Container.is_on(c: Container) -> bool { c.state == "running" }
 
 /// What the list says while it is empty.
 pub fn Profile.empty_hint(p: Profile) -> str {
-    if !p.is_on() { "Start the profile to see its containers." }
+    if p.state == "Asleep" { "It sleeps. The next docker command wakes it." }
+    else if !p.is_on() { "Start the profile to see its containers." }
     else if p.warning.contains("Docker unavailable") { "Waiting for Docker…" }
     else { "No containers yet." }
 }

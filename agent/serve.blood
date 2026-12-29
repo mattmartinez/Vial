@@ -68,6 +68,8 @@ struct ServeState {
     udp_before: Vec<vm.UdpSocket> = []
     turn: u64 = 0
     known_err: str = ""
+    // When something needed this machine last.
+    needed_at: u64 = 0
 }
 
 fn sync_agent_budgets(mut st: ServeState) needs { std.sys.Fs } {
@@ -227,6 +229,12 @@ fn connect_docker_relay(mut st: ServeState, mut poller: std.sys.Poller, move cli
     st.docker_relay.join(mut poller, move client, move target, tail)
 }
 
+/// Connects Vial itself to Docker. Such a connection goes through the relay for ports, because it does not count as use of the machine.
+fn connect_quietly(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, move tail: Vec<u8>) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    let target = match try std.sys.Unix.connect(DOCKER_SOCK) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+    finish_dial(mut st, mut poller, .Some(vm.Dialed { asker: raw, target, tail }))
+}
+
 fn dispatch_exec_line(
     st: ServeState,
     exec_q: std.sync.Channel<ExecJob>,
@@ -273,10 +281,19 @@ fn open_session(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, kind: 
 /// Connects the computer to the TCP port that it asks for, or to this agent itself.
 fn dispatch_port(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, want: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
     if want == "udp" || want == "exec" || want == "control" { open_session(mut st, mut poller, raw, want, move tail, now); return }
+    if want == "docker" { connect_quietly(mut st, mut poller, raw, move tail); return }
     let port = std.num.parse_u64(want) ?? 0
     if port < 1 || port > 65535 { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
     let done = st.dialer.start(mut poller, raw, port.to_u16(), tail, now)
     finish_dial(mut st, mut poller, done)
+}
+
+/// The computer asks this before it lets the machine sleep. After a refusal, it asks again only when nothing has needed the machine for as long as before.
+fn answer_sleep(mut st: ServeState, need: Option<str>, now: u64) -> str needs { std.sys.Fs, std.sys.Stdio } {
+    let reason = if need is .Some(_) { need } else { objection() }
+    let .Some(why) = reason else { return "ok\n" }
+    st.needed_at = now
+    "err $why\n"
 }
 
 fn dispatch_pending(
@@ -292,6 +309,7 @@ fn dispatch_pending(
     now: u64,
 ) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Stdio, VsockListenSys } {
     if kind == KIND_EXEC {
+        st.needed_at = now
         dispatch_exec_line(st, exec_q, permits, raw, line, move tail)
         return
     }
@@ -300,6 +318,7 @@ fn dispatch_pending(
             std.sys.close_quiet(std.os.from_raw(raw))
             return
         }
+        st.needed_at = now
         connect_docker_relay(mut st, mut poller, std.os.from_raw(raw), tail.view_of())
         return
     }
@@ -330,7 +349,10 @@ fn dispatch_pending(
     }
     let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())
     let udp = vm.merge_ports(vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of()).view_of(), st.nat_udp.view_of())
-    let reply = control_reply(payload, st.last, ports.view_of(), udp.view_of(), st.far.on)
+    let need = use_of(st.before.containers.len(), st.docker_relay.active_count(), ports.len() + udp.len())
+    if need is .Some(_) { st.needed_at = now }
+    let reply = if payload == "sleep" { answer_sleep(mut st, need, now) }
+        else { control_reply(payload, st.last, ports.view_of(), udp.view_of(), st.far.on, less(now, st.needed_at) / SECOND) }
     send_text_and_close(std.os.from_raw(raw), reply)
 }
 
@@ -452,7 +474,7 @@ fn serve_loop(
     exec_q: std.sync.Channel<ExecJob>,
     permits: std.sync.Channel<u8>,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, DiskSys, VsockListenSys } fails { std.sys.IoError } {
-    let st = ServeState { token: token.clone(), before: count(Counters {}) }
+    let st = ServeState { token: token.clone(), before: count(Counters {}), needed_at: std.sys.Clock.now() }
     st.last = .Some(compare(st.before, st.before))
     sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)

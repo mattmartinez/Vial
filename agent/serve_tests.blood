@@ -1,18 +1,18 @@
 namespace agent
 
 test "control replies answer ping, ports, latest, and status" {
-    assert control_reply("ping", .None, [], [], false) == "ok\n"
-    assert control_reply("ports", .None, [8080, 18089], [], false) == "[8080,18089]\n"
-    assert control_reply("latest", .None, [], [], false).starts_with("err ")
+    assert control_reply("ping", .None, [], [], false, 0) == "ok\n"
+    assert control_reply("ports", .None, [8080, 18089], [], false, 0) == "[8080,18089]\n"
+    assert control_reply("latest", .None, [], [], false, 0).starts_with("err ")
     let sample = Reading {
         boot: "b1", at: 1700000000, uptime: 42, cpu: 15, memory: 2048,
         used: 512, storage: 1200, moved: 4, stalled: 0, kills: 0,
         containers: [Load { id: "aabb11223344", name: "api", cpu: 9, used: 64 }]
     }
-    assert control_reply("latest", .Some(sample.clone()), [], [], false) == "15\n512\n1200\n42\naabb11223344 9 64\n"
-    let status_json = control_reply("status", .Some(sample), [18089], [], true)
+    assert control_reply("latest", .Some(sample.clone()), [], [], false, 0) == "15\n512\n1200\n42\naabb11223344 9 64\n"
+    let status_json = control_reply("status", .Some(sample), [18089], [], true, 7)
     let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
-    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089] && parsed.far
+    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089] && parsed.far && parsed.idle == 7
     assert parsed.containers.len() == 1 && parsed.containers[0].name == "api"
 }
 
@@ -305,4 +305,47 @@ test "a datagram for another computer goes out with its address, and the answer 
     let tcp = sent.view_of().to_vec()
     tcp[9] = 6
     assert read_letter(tcp.view_of()) is .None
+}
+
+test "commands keep a machine awake, the agent itself does not" {
+    provide { std.sys.MemFs } {
+        put("/proc/self/cgroup", "0::/system.slice/vial-agent.service\n")?
+        let group = "$CGROUPS/system.slice/vial-agent.service/cgroup.procs"
+        put(group, "612\n")?
+        put("$CGROUPS/user.slice/cgroup.events", "populated 0\nfrozen 0\n")?
+        assert use_of(0, 0, 0) is .None
+        assert use_of(1, 0, 0) == .Some("a container runs")
+        assert use_of(0, 1, 0) == .Some("a program is connected to Docker")
+        assert use_of(0, 0, 1) == .Some("a program in it listens on a port")
+        put(group, "612\n998\n")?
+        assert use_of(0, 0, 0) == .Some("a command still runs in it")
+        put(group, "612\n")?
+        put("$CGROUPS/user.slice/cgroup.events", "populated 1\nfrozen 0\n")?
+        assert use_of(0, 0, 0) == .Some("a command still runs in it")
+    }
+}
+
+test "a container that Docker would start again keeps the machine awake" {
+    let rows: [(str, str, bool); 13] = [
+        ("always", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":true"#, true),
+        ("always", r#""HasBeenStartedBefore":false,"HasBeenManuallyStopped":false"#, false),
+        ("unless-stopped", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":false"#, true),
+        ("unless-stopped", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":true"#, false),
+        ("on-failure", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":true,"RestartCount":1"#, true),
+        ("on-failure", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":false,"RestartCount":2"#, false),
+        ("no", r#""HasBeenStartedBefore":true,"HasBeenManuallyStopped":false"#, false),
+        ("", r#""HasBeenStartedBefore":true"#, false),
+        ("always", "\"HasBeenStartedBefore\":7", false),
+        ("always", "cut off", false),
+        ("on-failure", "\"HasBeenStartedBefore\":true,\"RestartCount\":\"many\"", false),
+        ("on-failure", "\"HasBeenStartedBefore\":false", false),
+        ("on-failure", "\"HasBeenStartedBefore\":true", true),
+    ]
+    for (policy, facts, back) in rows {
+        assert comes_back("{\"RestartPolicy\":{\"Name\":\"$policy\",\"MaximumRetryCount\":2}}", "{\"State\":{\"Restarting\":false,\"ExitCode\":137},$facts}") == back
+    }
+    let failed = "{\"State\":{\"ExitCode\":3},\"HasBeenStartedBefore\":true,\"RestartCount\":900}"
+    assert comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":0}}", failed)
+    assert !comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\"}}", failed.replace("3", "0"))
+    assert comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\"}}", "{\"State\":{\"Running\":true,\"Restarting\":true}}")
 }
