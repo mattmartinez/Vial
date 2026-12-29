@@ -8,6 +8,7 @@ pub const PANEL_H: f64 = 648.0
 priv const LIMITS: [(str, u64, u64); 3] = [("CPUs", 1, 128), ("Memory", 2, 1024), ("Disk", 10, 65536)]
 
 priv const REFRESH_MS: f64 = 4000.0
+priv const LOG_MS: f64 = 2000.0
 /// How long the pointer rests before a tooltip opens, and how far a resting hand may still move it.
 priv const TIP_MS: f64 = 400.0
 priv const TIP_SLACK: f64 = 4.0
@@ -22,6 +23,8 @@ const KEY_LEFT: u32 = 0xff51
 const KEY_UP: u32 = 0xff52
 const KEY_RIGHT: u32 = 0xff53
 const KEY_DOWN: u32 = 0xff54
+const KEY_PAGE_UP: u32 = 0xff55
+const KEY_PAGE_DOWN: u32 = 0xff56
 const KEY_END: u32 = 0xff57
 const KEY_INSERT: u32 = 0xff63
 const KEY_ENTER: u32 = 0xff8d
@@ -36,6 +39,9 @@ pub enum Target {
     Close
     Vial { index: u64 }
     Container { index: u64 }
+    Log { index: u64 }
+    Project { index: u64 }
+    Back
     Ssh
     Restart
     Power
@@ -88,6 +94,8 @@ pub struct Panel {
     /// Commands for the worker, oldest first.
     pub outbox: Vec<Vec<str>> = []
     refresh_at: Option<f64> = .None
+    pub log: Log = Log {}
+    log_at: Option<f64> = .None
     pub form: Form = Form {}
     pub focus: Target = .Nothing
     /// Only the keyboard shows where the focus is.
@@ -142,14 +150,20 @@ priv fn Panel.find(p: Panel, name: str) -> Option<u64> {
     .None
 }
 
+/// Whether a command only reads. The panel sends such a one by itself.
+fn is_question(args: Vec<str>) -> bool { args[0] == "snapshot" || args[0] == "logs" }
+
 priv fn Panel.send(mut p: Panel, move args: Vec<str>) {
-    p.refresh_at = .None
     p.pending = args.clone()
     p.outbox.push(move args)
 }
 
 priv fn Panel.refresh(mut p: Panel) {
     if p.visible && p.pending.is_empty() && !p.form.open { p.send(["snapshot"]) }
+}
+
+priv fn Panel.read_log(mut p: Panel) {
+    if p.visible && p.log.open && !p.form.open { p.send(["logs", p.log.machine.clone(), p.log.id.clone()]) }
 }
 
 /// Runs a command for the user. A command given during a refresh goes next.
@@ -164,6 +178,8 @@ pub fn Panel.act(mut p: Panel, move args: Vec<str>) {
         "restart" => "Restarting",
         "ssh" => "Opening SSH for",
         "container-start" => "Starting a container in",
+        "project-start" => "Starting ${args[2]} in",
+        "project-stop" => "Stopping ${args[2]} in",
         _ => "Stopping a container in",
     }
     p.notice = "$doing ${args[1]}…"
@@ -181,6 +197,10 @@ pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
     if !p.queued.is_empty() {
         let next = std.mem.take(mut p.queued)
         p.send(move next)
+        return
+    }
+    if done[0] == "logs" {
+        p.take_log(done[2], output, failure)
         return
     }
     if done[0] != "snapshot" {
@@ -202,6 +222,7 @@ pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
     if p.busy && p.error.is_empty() { p.news = "Done. ${p.status()}" }
     p.busy = false
     p.refresh_at = .Some(now + REFRESH_MS)
+    if p.log.open { p.follow_log() }
 }
 
 priv fn Panel.fail_with(mut p: Panel, text: str) {
@@ -212,21 +233,27 @@ priv fn Panel.fail_with(mut p: Panel, text: str) {
     p.notice = ""
 }
 
-/// The name of a machine or the ID of a container.
+/// The name of a machine or a project, or the ID of a container.
 fn Panel.name_at(p: Panel, t: Target) -> str {
     let i = p.current_index()
     match t {
         .Vial { index } if index < p.profiles.len() => p.profiles[index].name.clone(),
-        .Container { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
+        .Container { index } | .Log { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
+        .Project { index } if i < p.profiles.len() && index < p.profiles[i].projects().len() => p.profiles[i].projects()[index].clone(),
         _ => "",
     }
 }
 
-/// Where the machine or container that `t` meant lies in the new list.
+/// Where the machine, project or container that `t` meant lies in the new list.
 priv fn Panel.follow_name(p: Panel, t: Target, name: str) -> Target {
     if name.is_empty() { return t }
     if t is .Vial { .. } { return if p.find(name) is .Some(i) { .Vial { index: i } } else { .Nothing } }
-    if p.current() is .Some(q) { for i in 0..q.containers.len() { if q.containers[i].id == name { return .Container { index: i } } } }
+    let .Some(q) = p.current() else { return .Nothing }
+    if t is .Project { .. } {
+        for i in 0..q.projects().len() { if q.projects()[i] == name { return .Project { index: i } } }
+        return .Nothing
+    }
+    for i in 0..q.containers.len() { if q.containers[i].id == name { return if t is .Log { .. } { .Log { index: i } } else { .Container { index: i } } } }
     .Nothing
 }
 
@@ -236,6 +263,7 @@ priv fn Panel.subject(p: Panel, t: Target) -> str {
     if i >= p.profiles.len() { return "" }
     match t {
         .Container { index } if index < p.profiles[i].containers.len() => "${p.profiles[i].containers[index].id} ${p.profiles[i].containers[index].state}",
+        .Project { .. } => "${p.name_at(t)} ${p.profiles[i].tally(p.name_at(t)).0 > 0}",
         .Ssh | .Restart | .Power => "${p.profiles[i].name} ${p.profiles[i].state}",
         _ => p.name_at(t),
     }
@@ -291,7 +319,10 @@ pub fn Panel.set_visible(mut p: Panel, on: bool, now: f64) {
         p.ring = false
     }
     p.drop_tip()
-    if on { p.refresh() } else { p.refresh_at = .None }
+    if on { p.refresh() } else {
+        p.refresh_at = .None
+        p.log_at = .None
+    }
 }
 
 /// The offset of a bar's blood, which starts at zero for a new bar.
@@ -305,7 +336,7 @@ pub fn Panel.stream(mut p: Panel, key: str) -> u64 {
 pub fn Panel.is_waiting(p: Panel) -> bool { !p.pending.is_empty() }
 
 /// Whether a command for the user runs or waits. Cutting it short could leave a half-made machine.
-pub fn Panel.must_finish(p: Panel) -> bool { !p.queued.is_empty() || (!p.pending.is_empty() && p.pending[0] != "snapshot") }
+pub fn Panel.must_finish(p: Panel) -> bool { !p.queued.is_empty() || (!p.pending.is_empty() && !is_question(p.pending)) }
 
 /// Sends a command that waits for a refresh to end, because nobody will hear the answer.
 pub fn Panel.send_queued(mut p: Panel) { if !p.queued.is_empty() { p.outbox.push(std.mem.take(mut p.queued)) } }
@@ -314,7 +345,7 @@ pub fn Panel.clock(p: Panel) -> f64 { p.now }
 
 /// Whether anything on the window moves by itself.
 pub fn Panel.is_flowing(p: Panel) -> bool {
-    if !p.visible || p.still || p.form.open { return false }
+    if !p.visible || p.still || p.form.open || p.log.open { return false }
     for v in p.vats { if !v.pool.is_still() { return true } }
     false
 }
@@ -345,9 +376,13 @@ pub fn Panel.flow(mut p: Panel, ms: f64) {
 /// Handles what is due: the next refresh, a tooltip or the caret.
 pub fn Panel.tick(mut p: Panel, now: f64) {
     p.now = now
-    if p.refresh_at is .Some(at) && now >= at {
+    if p.pending.is_empty() && p.refresh_at is .Some(at) && now >= at {
         p.refresh_at = .None
         p.refresh()
+    }
+    if p.pending.is_empty() && p.log_at is .Some(at) && now >= at {
+        p.log_at = .None
+        p.read_log()
     }
     if p.tip_at is .Some(at) && now >= at {
         p.tip_at = .None
@@ -364,8 +399,10 @@ pub fn Panel.tick(mut p: Panel, now: f64) {
 /// Milliseconds until `tick` has something to do.
 pub fn Panel.patience(p: Panel, now: f64) -> Option<f64> {
     let soonest: Option<f64> = .None
-    for at in [p.refresh_at, p.tip_at, if p.form.open { .Some(p.blink_at) } else { .None }] {
-        if at is .Some(t) && (soonest is .None || t < (soonest ?? t)) { soonest = .Some(t) }
+    // While a command runs, only its answer can bring the next one.
+    let free = p.pending.is_empty()
+    for due in [(p.refresh_at, free), (p.log_at, free), (p.tip_at, true), (.Some(p.blink_at), p.form.open)] {
+        if due.1 && due.0 is .Some(t) && (soonest is .None || t < (soonest ?? t)) { soonest = .Some(t) }
     }
     if soonest is .Some(t) { .Some(std.f64.max(0.0, t - now)) } else { .None }
 }
@@ -463,6 +500,11 @@ pub fn Panel.release(mut p: Panel, now: f64) -> Effect {
 
 pub fn Panel.wheel(mut p: Panel, dy: f64) {
     if p.form.open { return }
+    if p.log.open {
+        p.log.move_by(dy)
+        p.dirty = true
+        return
+    }
     let rack = std.f64.min(std.f64.max(p.rack_scroll + dy, 0.0), p.rack_room)
     if p.over == .Rack && rack != p.rack_scroll {
         p.rack_scroll = rack
@@ -492,6 +534,13 @@ priv fn Panel.activate(mut p: Panel, t: Target) -> Effect {
                 p.act([if c.is_on() { "container-stop" } else { "container-start" }, name, c.id])
             }
         },
+        .Project { .. } => {
+            let project = p.name_at(t)
+            let on = if p.current() is .Some(q) { q.tally(project).0 } else { 0 }
+            p.act([if on > 0 { "project-stop" } else { "project-start" }, name, project])
+        },
+        .Log { index } => { if p.current() is .Some(q) && index < q.containers.len() { p.open_log(name, q.containers[index]) } },
+        .Back => p.close_log(),
         .Ssh => p.act(["ssh", name]),
         .Restart => p.act(["restart", name]),
         .Power => {
@@ -504,6 +553,62 @@ priv fn Panel.activate(mut p: Panel, t: Target) -> Effect {
     }
     p.dirty = true
     .Nothing
+}
+
+priv fn Panel.open_log(mut p: Panel, machine: str, c: Container) {
+    p.log = Log { open: true, machine: machine.clone(), id: c.id.clone(), name: c.name.clone() }
+    p.log_at = .Some(p.now)
+    p.news = "Log of ${c.name}"
+    p.focus = .Back
+    p.drop_tip()
+}
+
+priv fn Panel.close_log(mut p: Panel) {
+    let i = p.log_index()
+    p.log = Log {}
+    p.log_at = .None
+    p.focus = if i is .Some(index) { .Log { index } } else { .Nothing }
+    p.reveal = p.focus
+    p.dirty = true
+}
+
+/// Where the container whose log is open stands in the list, unless it is gone.
+pub fn Panel.log_index(p: Panel) -> Option<u64> {
+    let .Some(q) = p.current() else { return .None }
+    if q.name != p.log.machine { return .None }
+    for i in 0..q.containers.len() { if q.containers[i].id == p.log.id { return .Some(i) } }
+    .None
+}
+
+/// Reads the log again after each new list. Compose replaces a container by a new one with the same name, and then its log goes on in the new one.
+priv fn Panel.follow_log(mut p: Panel) {
+    if p.log_index().is_none() && p.current() is .Some(q) && q.name == p.log.machine {
+        for c in q.containers { if c.name == p.log.name { p.log = Log { open: true, machine: q.name.clone(), id: c.id.clone(), name: c.name.clone() } } }
+    }
+    p.log_at = if p.log_index().is_some() { .Some(p.now) } else { .None }
+}
+
+priv fn Panel.take_log(mut p: Panel, id: str, text: str, problem: str) {
+    if !p.log.open || p.log.id != id { return }
+    p.log.take(text, problem, LOG_ROW_H)
+    // A stopped container writes nothing new, and one that cannot be read is asked again after the next list.
+    if problem.is_empty() && p.log_index() is .Some(i) && p.current() is .Some(q) && q.containers[i].is_on() { p.log_at = .Some(p.now + LOG_MS) }
+}
+
+/// Scrolls the log for a key that does so. Returns whether it was one.
+priv fn Panel.page_log(mut p: Panel, sym: u32) -> bool {
+    let page = p.log_view().h - 2.0 * LOG_ROW_H
+    p.log.move_by(match sym {
+        KEY_UP => -3.0 * LOG_ROW_H,
+        KEY_DOWN => 3.0 * LOG_ROW_H,
+        KEY_PAGE_UP => -page,
+        KEY_PAGE_DOWN => page,
+        KEY_HOME => -p.log.room,
+        KEY_END => p.log.room,
+        _ => return false,
+    })
+    p.dirty = true
+    true
 }
 
 priv fn Panel.open_form(mut p: Panel) {
@@ -549,6 +654,7 @@ priv fn Panel.submit(mut p: Panel) {
     let args: Vec<str> = ["create"]
     for f in p.form.fields { args.push(f.text.clone()) }
     p.form = Form {}
+    p.log = Log {}
     p.focus = .Nothing
     p.act(move args)
 }
@@ -656,7 +762,7 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
         return .Nothing
     }
     if sym == KEY_ESCAPE {
-        if p.form.open { p.close_form() } else { p.error = "" }
+        if p.form.open { p.close_form() } else if !p.error.is_empty() { p.error = "" } else if p.log.open { p.close_log() }
         p.dirty = true
         return .Nothing
     }
@@ -672,8 +778,12 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
         p.show_caret()
         return .Nothing
     }
+    if p.log.open && p.page_log(sym) { return .Nothing }
     if enter || sym == ' ' { p.use_focus() } else { .Nothing }
 }
+
+/// Whether Escape closes something in the panel, and not the panel itself.
+pub fn Panel.has_way_back(p: Panel) -> bool { p.form.open || p.log.open || !p.error.is_empty() }
 
 /// Does what a click on the thing with the keyboard focus does.
 pub fn Panel.use_focus(mut p: Panel) -> Effect {

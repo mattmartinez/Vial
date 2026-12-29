@@ -1,5 +1,10 @@
 namespace vial
 
+/// How much of a log the panel gets, and how long Docker may take for it.
+const LOG_LINES: str = "300"
+const LOG_BYTES: u64 = 65_536
+const LOG_NS: u64 = 12_000_000_000
+
 fn container_id(s: str) -> bool {
     if s.len() != 12 && s.len() != 64 { return false }
     for i in 0..s.len() {
@@ -9,21 +14,72 @@ fn container_id(s: str) -> bool {
     true
 }
 
+/// The last `most` bytes of a text, from the start of a line on.
+fn ending(move text: std.bytes.Bytes, most: u64, cut: bool) -> str {
+    if text.len() > most { text.consume(text.len() - most) } else if !cut { return text.into_str_lossy() }
+    for i in 0..text.len() {
+        if text.byte(i) == 10 && i + 1 < text.len() { text.consume(i + 1); break }
+    }
+    text.into_str_lossy()
+}
+
+/// Runs a program and keeps only the end of what it writes, because a line of a log can have any length.
+fn run_for_ending(argv: Vec<str>) -> Reply needs { std.sys.Process, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + LOG_NS
+    let text = std.bytes.Bytes.new()
+    let cut = false
+    try {
+        let child = std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: false, reset_sigpipe: true
+        })?
+        loop {
+            let now = std.sys.Clock.now()
+            let got: Option<u64> = if now < deadline { (try child.read_stdout_within(mut text, deadline - now)).ok() } else { .None }
+            let .Some(n) = got else {
+                std.sys.IoChild.abort(move child)
+                return Reply { code: 1, err: "Docker did not answer in time." }
+            }
+            if n == 0 { break }
+            if text.len() > 2 * LOG_BYTES {
+                text.consume(text.len() - LOG_BYTES)
+                cut = true
+            }
+        }
+        let status = std.sys.IoChild.wait(move child)?
+        let said = ending(move text, LOG_BYTES, cut)
+        if status is .Code { code } && code == 0 { Reply { code: 0, out: said } } else { Reply { code: 1, err: said.trim() } }
+    } catch {
+        std.sys.IoError { .. } => Reply { code: 1, err: "Could not run ${argv[0]}. Check PATH and try vial doctor." },
+    }
+}
+
+/// Prints the end of a container's log. This look neither wakes the machine nor keeps it awake.
+fn print_log(p: Profile, id: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    if p.state != "Running" { return error("${p.name} is not running.") }
+    let socket = if use_native() { quiet_socket(p, native_dir(p.name)) } else { p.socket.clone() }
+    let r = run_for_ending(["docker", "--host", socket, "logs", "--tail", LOG_LINES, id.clone()])
+    if r.code != 0 { return finish(r) }
+    if (try std.sys.Stdio.write_out(std.bytes.of_str(r.out))).is_err() { 1 } else { 0 }
+}
+
 // The panel cannot supply arbitrary CLI options, mount paths or Docker commands.
 fn panel_request(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Tty, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     if args.len() == 2 && args[1] == "snapshot" { return cli(["list", "--json"]) }
     if args.len() < 3 || !valid_name(args[2]) { return error("Invalid profile") }
     let op = args[1]
     let name = args[2]
-    if args.len() == 3 && (op == "start" || op == "stop" || op == "restart") {
-        return cli([op.clone(), name.clone()])
+    let action = if op.ends_with("-start") { "start" } else { "stop" }
+    let on_container = args.len() == 4 && container_id(args[3])
+    let on_project = args.len() == 4 && is_plain(args[3])
+    match op {
+        "start" | "stop" | "restart" if args.len() == 3 => cli([op.clone(), name.clone()]),
+        "create" if args.len() == 6 => cli(["start", name.clone(), "--cpu", args[3].clone(), "--memory", args[4].clone(), "--disk", args[5].clone()]),
+        "container-start" | "container-stop" if on_container => cli(["docker", "--profile", name.clone(), action, args[3].clone()]),
+        "project-start" | "project-stop" if on_project => {
+            if run(["docker", "compose", "version"], false).code != 0 { return error("Docker Compose is missing, so Vial cannot $action a whole project.") }
+            cli(["docker", "--profile", name.clone(), "compose", "-p", args[3].clone(), action])
+        },
+        "logs" if on_container => dispatch("_logs", name, [args[3].clone()], false),
+        _ => error("Invalid panel request"),
     }
-    if args.len() == 6 && op == "create" {
-        return cli(["start", name.clone(), "--cpu", args[3].clone(), "--memory", args[4].clone(), "--disk", args[5].clone()])
-    }
-    if args.len() == 4 && (op == "container-start" || op == "container-stop") && container_id(args[3]) {
-        let action = if op == "container-start" { "start" } else { "stop" }
-        return cli(["docker", "--profile", name.clone(), action, args[3].clone()])
-    }
-    error("Invalid panel request")
 }

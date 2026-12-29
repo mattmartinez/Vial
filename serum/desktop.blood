@@ -99,7 +99,7 @@ priv fn Errands.terminal(e: Errands, name: str) -> Vec<str> needs { std.sys.Fs }
 
 /// Runs one of the panel's commands. Only fixed actions with a checked name reach the vial command, and never a shell.
 pub fn Errands.run(e: Errands, args: Vec<str>) -> Answer needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } {
-    let quiet = args[0] == "snapshot"
+    let quiet = is_question(args)
     let what = std.text.join(args, " ")
     if !quiet { log("$what: started") }
     if args[0] == "ssh" && (args.len() != 2 || !is_profile_name(args[1])) { return Answer { err: "Invalid profile name." } }

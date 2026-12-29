@@ -1,0 +1,72 @@
+/// Feeds the log view what containers write.
+namespace serum
+
+priv fn lines_of(text: str) -> Vec<str> {
+    let l = Log {}
+    l.take(text, "", 15.0)
+    l.lines.clone()
+}
+
+test "a log shows its text without colors, links and bells" {
+    let cases: [(str, str); 19] = [
+        ("\u{1b}[31mred\u{1b}[0m and \u{1b}[1;38;5;196mbold\u{1b}[m", "red and bold"),
+        ("\u{1b}]8;;https://example.com\u{1b}\\link\u{1b}]8;;\u{1b}\\ here", "link here"),
+        ("\u{1b}]0;title\u{7}after", "after"),
+        ("\u{1b}]0;no end\u{1b}[31mred\u{1b}[0m", "red"),
+        ("\u{1b}(Bplain\u{1b}=text\u{1b}7", "plaintext"),
+        ("\u{1b}[2K\u{1b}[1Gdone", "done"),
+        (" 10%\r 50%\r100%\r", "100%"),
+        ("windows\r", "windows"),
+        ("a\tb\tabcd\te", "a   b   abcd    e"),
+        ("bell\u{7} null\u{0} delete\u{7f} next\u{85}", "bell null delete next"),
+        ("naïve \u{1f680} ünïcode", "naïve \u{1f680} ünïcode"),
+        ("zero\u{200b} width \u{26a0}\u{fe0f}", "zero width \u{26a0}"),
+        ("spaces at the end   ", "spaces at the end"),
+        ("    at Main.java:7", "    at Main.java:7"),
+        ("cut \u{1b}", "cut"),
+        ("cut \u{1b}[", "cut"),
+        ("cut \u{1b}[31", "cut"),
+        ("cut \u{1b}]8;;https://exam", "cut"),
+        ("\u{1b}é \u{1b}[é \u{1b}[3é", "é é é"),
+    ]
+    for c in cases { assert lines_of("${c.0}\nnext\n") == [c.1.clone(), "next"] }
+    assert lines_of("one\n\nthree\n\n") == ["one", "", "three"]
+    assert lines_of("").is_empty() && lines_of("\n\n").is_empty() && lines_of("\u{1b}[0m\n").is_empty()
+}
+
+test "a long line goes on in rows that lose nothing" {
+    let sentence = "2026-12-29T16:20:01Z INFO  server listening on http://0.0.0.0:8080 with 4 workers and a cache of 256 MiB"
+    let l = Log {}
+    l.take("$sentence\n${"é".repeat(120)}\nshort\n${"x".repeat(53)} y\n", "", 15.0)
+    let rows = [l.row_text(i) for i in 0..l.rows.len()]
+    assert rows == [
+        "2026-12-29T16:20:01Z INFO  server listening on", "  http://0.0.0.0:8080 with 4 workers and a cache of", "  256 MiB",
+        "é".repeat(53), "  ${"é".repeat(51)}", "  ${"é".repeat(16)}", "short", "x".repeat(53), "  y",
+    ]
+    assert [r.line for r in l.rows] == [0, 0, 0, 1, 1, 1, 2, 3, 3]
+    // Fields of a JSON line stay together, and signs that the font lacks get another shape on the screen only.
+    l.take(r#"{"level":"info","ts":"2026-12-29T22:36:07Z","msg":"request 24 handled","status":200}"#, "", 15.0)
+    assert [l.row_text(i) for i in 0..l.rows.len()] == [r#"{"level":"info","ts":"2026-12-29T22:36:07Z","#, r#"  "msg":"request 24 handled","status":200}"#]
+    l.take(r#"{"level":"info","ts":"2026-12-29T22:36:07Z","msg":"request 1 handled","path":"/api/v1/posts/1/comments"}"#, "", 15.0)
+    assert [l.row_text(i) for i in 1..l.rows.len()] == [r#"  "msg":"request 1 handled","#, r#"  "path":"/api/v1/posts/1/comments"}"#]
+    l.take("✓ built ✗ failed ➜ next", "", 15.0)
+    assert l.row_text(0) == "√ built × failed → next" && l.lines[0] == "✓ built ✗ failed ➜ next"
+}
+
+test "a reader who scrolled back keeps their lines when old ones leave" {
+    let l = Log { room: 1000.0 }
+    l.take("a\nb\nc\nd\ne\nhalf", "", 10.0)
+    l.move_by(35.0)
+    assert l.scroll == 35.0 && !l.follows
+    l.take("a\nb\nc\nd\ne\nhalf a line\nf\n", "", 10.0)
+    assert l.scroll == 35.0 && l.lines[5] == "half a line"
+    l.take("c\nd\ne\nhalf a line\nf\ng\n", "", 10.0)
+    assert l.scroll == 15.0
+    // A failure keeps what was there.
+    l.take("", "  no\nanswer ", 10.0)
+    assert l.problem == "no answer" && l.lines.len() == 6 && l.scroll == 15.0
+    l.take("new\n", "", 10.0)
+    assert l.problem.is_empty() && l.scroll == 0.0 && l.lines == ["new"]
+    l.move_by(5000.0)
+    assert l.scroll == 1000.0 && l.follows
+}

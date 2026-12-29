@@ -221,6 +221,7 @@ fn control(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.
     if op == "stop" || op == "restart" || op == "start" { return power(p, op, args) }
     if op == "delete" { return remove(p, args) }
     if op == "fork" { return fork_profile(p, args) }
+    if op == "_logs" { return print_log(p, args[0]) }
     attach(p, op, args)
 }
 

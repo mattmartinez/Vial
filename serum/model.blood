@@ -7,6 +7,8 @@ pub struct Container {
     pub name: str
     pub state: str
     pub ports: str
+    /// The Compose project that this container belongs to, if any.
+    pub project: str = ""
     pub cpu: u64 = 0
     pub used: u64 = 0
 }
@@ -38,6 +40,32 @@ pub fn Profile.empty_hint(p: Profile) -> str {
     else if !p.is_on() { "Start the profile to see its containers." }
     else if p.warning.contains("Docker unavailable") { "Waiting for Docker…" }
     else { "No containers yet." }
+}
+
+/// The name without the project in front, because that stands above the whole group.
+pub fn Container.short_name(c: Container) -> str {
+    let n = c.project.len()
+    let led = n > 0 && c.name.len() > n + 1 && c.name.starts_with(c.project) && (c.name.byte(n) == '-' || c.name.byte(n) == '_')
+    if led { c.name[n + 1..].clone() } else { c.name.clone() }
+}
+
+/// The Compose projects of a machine, in the order in which the panel shows them.
+pub fn Profile.projects(p: Profile) -> Vec<str> {
+    let found: Vec<str> = []
+    for c in p.containers { if !c.project.is_empty() && !found.contains(c.project) { found.push(c.project.clone()) } }
+    found
+}
+
+/// How many containers of a project run and how many there are.
+pub fn Profile.tally(p: Profile, project: str) -> (u64, u64) {
+    let on: u64 = 0
+    let all: u64 = 0
+    for c in p.containers {
+        if c.project != project { continue }
+        all += 1
+        if c.is_on() { on += 1 }
+    }
+    (on, all)
 }
 
 /// Guest text can be any length. This much fills a tooltip.
@@ -78,7 +106,7 @@ priv fn cut(text: str, max: u64) -> str {
     text[..end].clone()
 }
 
-/// Reads the answer to a snapshot. More than three machines put the running ones first.
+/// Reads the answer to a snapshot. More than three machines put the running ones first. Containers without a project stand above the projects.
 pub fn read_profiles(text: str) -> Option<Vec<Profile>> {
     let rows = (try std.json.decode<Vec<Profile>>(text)).ok()?
     for p in mut rows {
@@ -88,6 +116,7 @@ pub fn read_profiles(text: str) -> Option<Vec<Profile>> {
             c.state = cut(c.state, MAX_TEXT)
             c.ports = cut(c.ports, MAX_TEXT)
         }
+        p.containers.sort_by { a, b => a.project.cmp(b.project) }
     }
     if rows.len() <= 3 { return .Some(rows) }
     let sorted: Vec<Profile> = []

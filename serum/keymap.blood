@@ -198,6 +198,10 @@ Left ff51 0
 Up ff52 0
 Right ff53 0
 Down ff54 0
+Prior ff55 0
+Page_Up ff55 0
+Next ff56 0
+Page_Down ff56 0
 End ff57 0
 Insert ff63 0
 Mode_switch ff7e 0

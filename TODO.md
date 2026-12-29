@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Show container logs in the panel, and group containers by Compose project.
 - [ ] Open web containers by names such as `web.dev.localhost`, so that two machines can publish the same port.
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.

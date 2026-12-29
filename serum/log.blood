@@ -1,0 +1,144 @@
+/// The end of one container's log, cut into rows that fit the window.
+namespace serum
+
+/// Letters in a row.
+priv const LOG_ROOM: u64 = 53
+/// What the further rows of a long line start with.
+priv const INDENT: str = "  "
+priv const TAB_WIDTH: u64 = 4
+
+/// A piece of a line.
+@derive(Copy)
+pub struct LogRow { pub line: u64, pub from: u64, pub to: u64 }
+
+pub struct Log {
+    pub open: bool = false
+    pub machine: str = ""
+    pub id: str = ""
+    pub name: str = ""
+    raw: str = ""
+    pub lines: Vec<str> = []
+    pub rows: Vec<LogRow> = []
+    pub loaded: bool = false
+    /// Why Docker did not hand out the log.
+    pub problem: str = ""
+    pub scroll: f64 = 0.0
+    pub room: f64 = 0.0
+    /// Whether new lines come into view by themselves.
+    pub follows: bool = true
+}
+
+/// The index behind an escape sequence, such as one for a color, that starts at `at`.
+priv fn after_escape(s: str, at: u64) -> u64 {
+    let i = at + 1
+    if i >= s.len() || s.byte(i) < ' ' || s.byte(i) > '~' { return i }
+    let kind = s.byte(i)
+    i += 1
+    // Titles and links end at a bell or at an escape character with a backslash.
+    if kind == ']' || kind == 'P' || kind == 'X' || kind == '^' || kind == '_' {
+        while i < s.len() && s.byte(i) != 7 && s.byte(i) != 0x1b { i += 1 }
+        if i >= s.len() || s.byte(i) == 7 { return i + 1 }
+        return if i + 1 < s.len() && s.byte(i + 1) == '\\' { i + 2 } else { i }
+    }
+    if kind != '[' && kind > '/' { return i }
+    let last: u8 = if kind == '[' { '?' } else { '/' }
+    while i < s.len() && s.byte(i) >= ' ' && s.byte(i) <= last { i += 1 }
+    if i < s.len() && s.byte(i) > last && s.byte(i) <= '~' { i + 1 } else { i }
+}
+
+/// Whether a character takes no room, such as the one that joins two emoji.
+priv fn is_unseen(c: u32) -> bool { (c < ' ' && c != '\t') || (c >= 0x7f && c < 0xa0) || (c >= 0x200b && c <= 0x200f) || (c >= 0xfe00 && c <= 0xfe0f) || c == 0xfeff }
+
+/// One line without colors and other control characters. A program that sends a carriage return writes over its line.
+priv fn clean(raw: str) -> str {
+    let out = ""
+    let column: u64 = 0
+    let over = false
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw.byte(i) == 0x1b {
+            i = after_escape(raw, i)
+            continue
+        }
+        let next = std.text.decode_char(raw, i)
+        i += next.len
+        if next.c == '\r' { over = true }
+        if is_unseen(next.c) { continue }
+        if over {
+            out = ""
+            column = 0
+            over = false
+        }
+        let wide = if next.c == '\t' { TAB_WIDTH - column % TAB_WIDTH } else { 1 }
+        for _ in 0..wide { std.text.push_scalar(mut out, if next.c == '\t' { ' ' } else { next.c }) }
+        column += wide
+    }
+    out.trim_end()
+}
+
+/// Cuts a line into rows, at the last space or behind the last comma, unless that leaves most of a row empty.
+priv fn cut_rows(mut rows: Vec<LogRow>, line: u64, text: str) {
+    let from: u64 = 0
+    let room = LOG_ROOM
+    loop {
+        let to = from
+        let seam: u64 = 0
+        let n: u64 = 0
+        while to < text.len() && n < room {
+            if n > room / 3 && text.byte(to) == ' ' { seam = to }
+            if n > room / 3 && text.byte(to) == ',' { seam = to + 1 }
+            to += std.text.decode_char(text, to).len
+            n += 1
+        }
+        if to < text.len() && text.byte(to) != ' ' && seam > 0 { to = seam }
+        rows.push(LogRow { line, from, to })
+        if to >= text.len() { return }
+        from = if text.byte(to) == ' ' { to + 1 } else { to }
+        room = LOG_ROOM - INDENT.len()
+    }
+}
+
+/// How many of the old lines the new ones no longer hold. The last old line may have been half written.
+priv fn dropped(old: [str], new: [str]) -> u64 {
+    for k in 0..old.len {
+        let kept = old.len - 1 - k
+        if kept <= new.len && old[k..k + kept] == new[..kept] { return k }
+    }
+    0
+}
+
+/// Takes what Docker returned. Whoever has scrolled back keeps the lines that they read.
+pub fn Log.take(mut l: Log, text: str, problem: str, row_height: f64) {
+    l.loaded = true
+    l.problem = std.text.join(problem.split_whitespace(), " ")
+    if !problem.is_empty() || text == l.raw { return }
+    l.raw = text.clone()
+    let lines = [clean(raw) for raw in text.trim_end().split("\n")]
+    if lines.len() == 1 && lines[0].is_empty() { lines = [] }
+    let gone = dropped(l.lines.view_of(), lines.view_of())
+    let above: u64 = 0
+    for r in l.rows { if r.line < gone { above += 1 } }
+    l.scroll = std.f64.max(0.0, l.scroll - above.to_f64() * row_height)
+    l.rows = []
+    for i in 0..lines.len() { cut_rows(mut l.rows, i, lines[i]) }
+    l.lines = lines
+}
+
+/// Common signs that the font lacks, and what the panel draws for them.
+priv const STAND_INS: [(str, str); 11] = [
+    ("✓", "√"), ("✔", "√"), ("✅", "√"), ("✕", "×"), ("✖", "×"), ("✗", "×"), ("✘", "×"), ("❌", "×"), ("➜", "→"), ("❯", "›"), ("⚠", "!"),
+]
+
+/// A row the way the panel draws it.
+pub fn Log.row_text(l: Log, i: u64) -> str {
+    let r = l.rows[i]
+    let text = "${if r.from > 0 { INDENT } else { "" }}${l.lines[r.line][r.from..r.to]}"
+    for s in STAND_INS { if text.contains(s.0) { text = text.replace(s.0, s.1) } }
+    text
+}
+
+/// Moves the log by `by` pixels. At its end it follows new lines again.
+pub fn Log.move_by(mut l: Log, by: f64) {
+    l.scroll = std.f64.min(std.f64.max(l.scroll + by, 0.0), l.room)
+    l.follows = l.scroll >= l.room - 1.0
+}

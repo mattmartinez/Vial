@@ -33,9 +33,15 @@ priv fn size_26_6(px: f64) -> i64 { std.f64.round(px * 64.0).to_i64() }
 
 priv fn Fonts.font(f: Fonts, face: Face) -> view SfntFont from { f } { if face == .Title { f.title } else { f.mono } }
 
+/// The glyph of a character, or a small box for one that the font lacks.
+priv fn SfntFont.shape_of(f: SfntFont, cp: u32) -> u64 {
+    let gid = f.glyph_for(cp.to_u64())
+    if gid == 0 { f.glyph_for(0x25a1) } else { gid }
+}
+
 priv fn Fonts.advance(f: Fonts, t: Type, cp: u32) -> f64 {
     let font = f.font(t.face)
-    font.advance_units(font.glyph_for(cp.to_u64())).to_f64() * t.size / font.units.to_f64()
+    font.advance_units(font.shape_of(cp)).to_f64() * t.size / font.units.to_f64()
 }
 
 pub fn Fonts.width(f: Fonts, t: Type, text: str) -> f64 {
@@ -46,7 +52,7 @@ pub fn Fonts.width(f: Fonts, t: Type, text: str) -> f64 {
 
 priv fn Fonts.glyph(mut f: Fonts, t: Type, cp: u32, quarter: u64) -> Glyph {
     let size = size_26_6(t.size)
-    let gid = f.font(t.face).glyph_for(cp.to_u64())
+    let gid = f.font(t.face).shape_of(cp)
     let face: u64 = if t.face == .Title { 0 } else { 1 }
     let key = (face << 60) | (size.to_u64() << 36) | (gid << 2) | quarter
     if f.glyphs.get_cloned(key) is .Some(g) { return g }
