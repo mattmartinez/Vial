@@ -81,7 +81,7 @@ fn copy_at_once(m: Machine, from: str, to: str) needs { std.sys.Fs, std.sys.Net,
 
 // QEMU knows the first disk of a machine as virtio0. Whatever these commands add has the name vial-copy.
 const NOTE_CHANGES: str = r#"{"execute":"block-dirty-bitmap-add","arguments":{"node":"virtio0","name":"vial-copy"}}"#
-const OPEN_COPY: str = r#"{"execute":"blockdev-add","arguments":{"node-name":"vial-copy","driver":"raw","file":{"driver":"file","filename":FILE}}}"#
+const OPEN_COPY: str = r#"{"execute":"blockdev-add","arguments":{"node-name":"vial-copy","driver":"raw","file":{"driver":"file","filename":FILE},"cache":{"no-flush":true}}}"#
 const COPY_CHANGES: str = r#"{"execute":"blockdev-backup","arguments":{"job-id":"vial-copy","device":"virtio0","target":"vial-copy","sync":"incremental","bitmap":"vial-copy","auto-dismiss":false}}"#
 const LIST_JOBS: str = r#"{"execute":"query-jobs"}"#
 const CANCEL_COPY: str = r#"{"execute":"block-job-cancel","arguments":{"device":"vial-copy","force":true}}"#
@@ -91,9 +91,12 @@ const FORGET_COPY: [str; 3] = [
     r#"{"execute":"block-dirty-bitmap-remove","arguments":{"node":"virtio0","name":"vial-copy"}}"#
 ]
 
+/// While QEMU waits for the disk, it answers nobody. A slow disk may first have to write down gigabytes.
+const COPY_PATIENCE_NS: u64 = 300_000_000_000
+
 fn qmp_do(qmp: str, command: str) -> str needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } fails { NotCopied } {
-    let .Some(answer) = qmp_ask(qmp, command) else { fail NotCopied { why: SILENT } }
-    if answer.starts_with("{\"error\"") { fail NotCopied { why: "QEMU refuses: $answer" } }
+    let .Some(answer) = qmp_ask(qmp, command, COPY_PATIENCE_NS) else { fail NotCopied { why: SILENT } }
+    if !answer.contains("\"return\"") { fail NotCopied { why: "QEMU refuses: $answer" } }
     answer
 }
 
@@ -107,9 +110,19 @@ fn finished_job(qmp: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.
 
 /// Leaves nothing of a copy in QEMU, also of one that was cut off.
 fn forget_copy(qmp: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
-    let _ = qmp_ask(qmp, CANCEL_COPY)
+    let _ = qmp_ask(qmp, CANCEL_COPY, COPY_PATIENCE_NS)
     while (try finished_job(qmp)).ok() is .Some(.None) {}
-    for command in FORGET_COPY { let _ = qmp_ask(qmp, command) }
+    for command in FORGET_COPY { let _ = qmp_ask(qmp, command, COPY_PATIENCE_NS) }
+}
+
+/// Waits until the disk holds all of a new file. Otherwise every write of the machine would have to wait behind it, just when that machine stands still.
+fn written_down(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        defer std.sys.close_quiet(move fd)
+        std.sys.Fs.sync(fd, .Ordered)?
+        true
+    } catch { std.sys.IoError { .. } => false }
 }
 
 /// Copies a disk whose blocks the two files cannot share. That takes long, so the guest works meanwhile, and QEMU notes what it changes. Then the guest stands
@@ -122,7 +135,7 @@ fn copy_in_two_steps(m: Machine, dir: str, from: str, to: str, watch: std.sys.Si
     forget_copy(qmp)
     qmp_do(qmp, NOTE_CHANGES)?
     defer forget_copy(qmp)
-    if copy_disk(from, to).code != 0 { fail NotCopied { why: "Its disk could not be read or written." } }
+    if copy_disk(from, to).code != 0 || !written_down(to) { fail NotCopied { why: "Its disk could not be read or written." } }
     qmp_do(qmp, OPEN_COPY.replace("FILE", std.json.encode(to)))?
     let fd = stand_still(m)?
     let begun = try qmp_do(qmp, COPY_CHANGES)

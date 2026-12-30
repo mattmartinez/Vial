@@ -546,15 +546,18 @@ test "a full copy of a disk needs room to start in" {
     assert lacks_room(gib * 5 + 1, gib * 7 - 1) is .Some("The copy needs 7 GiB, but only 6 GiB is free.")
 }
 
-/// Answers one client like QEMU, with news before each answer.
+/// Answers one client like QEMU. News and the answer to an earlier client come before everything it says, even before the greeting.
 fn play_qemu(raw: i32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Clock } {
     let door = std.os.from_raw(raw)
     defer std.sys.close_quiet(move door)
     let .Ok(fd) = try std.sys.Unix.accept(door) else { return }
     defer std.sys.close_quiet(move fd)
-    for words in ["{\"QMP\": {}}\n", "{\"timestamp\": {}, \"event\": \"RESUME\"}\n{\"return\": {}}\n", "{\"timestamp\": {}, \"event\": \"STOP\"}\n{\"return\": [1]}\n"] {
-        let _ = try std.sys.Net.send(fd, std.bytes.of_str(words).view_of())
-        let _ = vm.read_line_timeout(fd, 8192, 1_000_000_000)
+    let others = "{\"timestamp\": {}, \"event\": \"STOP\"}\n{\"return\": {}, \"id\": 7}\n"
+    let _ = try std.sys.Net.send(fd, std.bytes.of_str("$others{\"QMP\": {}}\n").view_of())
+    for answer in ["{}", "[1]"] {
+        let .Some(asked) = vm.read_line_timeout(fd, 8192, 1_000_000_000) else { return }
+        let .Ok(id) = try std.text.split_once(asked[1..asked.len()], ",") else { return }
+        let _ = try std.sys.Net.send(fd, std.bytes.of_str("$others{\"return\": $answer, ${id.before}}\n").view_of())
     }
 }
 
@@ -564,9 +567,9 @@ test "QEMU's news never count as its answer" {
             let door = std.os.into_raw(std.sys.Unix.listen_with_mode("$dir/qmp.sock", 1, 0o600)?)
             scope {
                 let qemu = fork { play_qemu(door) }
-                let answer = qmp_ask("$dir/qmp.sock", "{\"execute\":\"query-jobs\"}")
+                let answer = qmp_ask("$dir/qmp.sock", "{\"execute\":\"query-jobs\"}", QMP_TIMEOUT_NS)
                 std.tasks.Task.join_ok(move qemu)
-                assert answer == .Some("{\"return\": [1]}")
+                assert (answer ?? "").starts_with("{\"return\": [1], \"id\": ")
             }
         }?
     }
