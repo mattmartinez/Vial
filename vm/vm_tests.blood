@@ -404,3 +404,18 @@ test "UDP servers are told apart from clients and from the guest's own services"
     assert udp_ports(now.view_of(), now.view_of()) == [5353, 32768]
     assert parse_nat_ports("-A KUBE-NODEPORTS -p udp -m udp --dport 31081 -j KUBE-EXT-2\n", "udp") == [31081]
 }
+
+test "a lock is free once its holder lets go, and nobody waits for it for ever" {
+    provide { std.sys.Host } {
+        std.test.with_temp_dir("vial-lock") { dir =>
+            let path = "$dir/start.lock"
+            let .Some(first) = take_lock(path) else { fail std.sys.io_of(std.os.EINVAL, path) }
+            let began = std.sys.Clock.now()
+            if take_lock_within(path, 50_000_000) is .Some(second) { std.sys.close_quiet(move second); assert false }
+            assert std.sys.Clock.now() - began >= 50_000_000
+            std.sys.close_quiet(move first)
+            let .Some(second) = take_lock_within(path, 0) else { fail std.sys.io_of(std.os.EINVAL, path) }
+            std.sys.close_quiet(move second)
+        }?
+    }
+}

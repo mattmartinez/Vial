@@ -618,7 +618,11 @@ fn limit_console(path: str, limit: u64, mut told: bool) needs { std.sys.Fs, std.
         defer std.sys.close_quiet(move fd)
         std.sys.Fs.truncate(fd, 0)?
         "the guest has written more than ${limit >> 20} MiB to its console, so $path starts over each time"
-    } catch { std.sys.IoError { kind, .. } => "cannot limit the size of $path. ${std.sys.IoKind.message(kind)}" }
+    } catch {
+        // The machine has not opened its console yet.
+        std.sys.IoError { kind: .NotFound, .. } => return,
+        std.sys.IoError { kind, .. } => "cannot limit the size of $path. ${std.sys.IoKind.message(kind)}",
+    }
     if !told { daemon_log(news) }
     told = true
 }

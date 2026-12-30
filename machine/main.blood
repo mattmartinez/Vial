@@ -10,6 +10,9 @@ const TOK_PASSED_BASE: u64 = 1 << 60
 
 const TICK_NS: u64 = 1_000_000_000
 const STOP_TICK_NS: u64 = 100_000_000
+const TURN_TICK_NS: u64 = 20_000_000
+/// The longest that one machine keeps others from starting.
+const TURN_NS: u64 = 10_000_000_000
 
 const RLIMIT_NOFILE: i32 = 8
 const MOST_FILES: u64 = 10_240
@@ -88,15 +91,34 @@ fn hear(mut k: Known, mut poller: std.sys.Poller, inbox: std.os.Fd) -> Option<u8
     .None
 }
 
+/// Waits until no other machine is between its start and Linux. When two are there at once, Apple's process for one of them can crash or hang.
+fn take_turn() -> i32 needs { std.sys.Env, std.sys.Fs, std.sys.Clock } {
+    match vm.take_lock_within(std.path.join(std.sys.cache_dir() ?? "/tmp", "vial-start.lock"), TURN_NS) {
+        .Some(fd) => std.os.into_raw(move fd),
+        .None => -1,
+    }
+}
+
+/// Lets the next machine start once Linux has written its first line, or after a while.
+fn end_turn(mut turn: i32, console: str, since: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let spoken = match try std.sys.Fs.stat(console) {
+        .Ok(found) => found.len > 0,
+        .Err(_) => false,
+    }
+    if !spoken && std.sys.Clock.now() < since + TURN_NS { return }
+    std.sys.close_quiet(std.os.from_raw(turn))
+    turn = -1
+}
+
 /// Serves the machine until it is off. Answers with the exit code.
-fn keep(m: AppleMachine, mut poller: std.sys.Poller, watch: std.sys.SignalWatcher, inbox: std.os.Fd, door: std.os.Fd) -> u8
+fn keep(m: AppleMachine, console: str, mut turn: i32, mut poller: std.sys.Poller, watch: std.sys.SignalWatcher, inbox: std.os.Fd, door: std.os.Fd) -> u8
     needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Signals, std.sys.Stdio } fails { std.sys.IoError }
 {
     let events: Vec<std.sys.PollEvent> = []
     let k = Known { since: std.sys.Clock.now() }
     apple_start(m)
     loop {
-        let n = std.sys.Poll.wait(mut poller, mut events, .Some(if k.stopping { STOP_TICK_NS } else { TICK_NS }))?
+        let n = std.sys.Poll.wait(mut poller, mut events, .Some(if turn >= 0 { TURN_TICK_NS } else if k.stopping { STOP_TICK_NS } else { TICK_NS }))?
         for i in 0..n {
             let tok = events[i].token.raw
             if tok == TOK_ANSWER {
@@ -115,10 +137,11 @@ fn keep(m: AppleMachine, mut poller: std.sys.Poller, watch: std.sys.SignalWatche
         }
         // A machine that fails to start is off too. Its start tells why, so nothing asks for the state before that.
         if k.state != VZ_STOPPED { apple_check(m, k.state) }
+        if turn >= 0 { end_turn(mut turn, console, k.since) }
     }
 }
 
-fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
+fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
     if args.len() < 4 { log("usage: vial-machine DIRECTORY CPUS MEMORY_GIB ADDRESS [SHARE ...]"); return 2 }
     let dir = args[0]
     // No two processes may write to one disk.
@@ -135,6 +158,7 @@ fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, s
         if !std.sys.Fs.exists(plan.empty)? { std.sys.Fs.create_dir_mode(plan.empty, 0o700)? }
         let (inbox, outbox) = std.sys.Unix.pair()?
         defer std.sys.close_quiet(move inbox)
+        let turn = take_turn()
         let m = apple_machine(plan, std.os.into_raw(move outbox))?
         let watch = std.sys.Signals.open([.Term, .Int])?
         defer watch.close()?
@@ -150,7 +174,7 @@ fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Clock, s
         defer std.sys.close_quiet(move door)
         std.sys.Net.set_nonblocking(door, true)?
         std.sys.Poll.register_fd(mut poller, door.borrow(), std.sys.Token { raw: TOK_DOOR }, std.sys.Interest.of(.Readable))?
-        keep(m, mut poller, watch, inbox, door)?
+        keep(m, plan.log, mut turn, mut poller, watch, inbox, door)?
     } catch {
         AppleRefused { why } => { log(why); 1 },
         std.sys.IoError { kind, path } => { log("${std.sys.IoKind.message(kind)} at $path"); 1 },

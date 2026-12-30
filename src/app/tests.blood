@@ -202,6 +202,9 @@ test "the base disk is ready even if the console's log holds half a character" {
 
 test "a guest cannot fill the computer's disk through its console" {
     provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        let none = false
+        limit_console("/none.log", 10, mut none)
+        assert !none
         for (size, over, left) in [(9u64, false, 9u64), (10, false, 10), (11, true, 0)] {
             let told = false
             std.sys.write_text("/serial.log", "x".repeat(size))?

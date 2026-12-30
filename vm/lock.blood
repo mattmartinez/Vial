@@ -1,14 +1,19 @@
 namespace vm
 
 /// Takes a lock that lasts as long as the descriptor. A command that only looks whether it is taken holds it for a moment.
-pub fn take_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
+pub fn take_lock(path: str) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } { take_lock_within(path, 300_000_000) }
+
+/// Takes a lock, and waits for up to `ns` until others let go of it.
+pub fn take_lock_within(path: str, ns: u64) -> Option<std.os.Fd> needs { std.sys.Fs, std.sys.Clock } {
     let fd = match try std.sys.Fs.open(path, .ReadWriteCreate) {
         .Ok(f) => f,
         .Err(_) => return .None,
     }
-    for _ in 0..10 {
+    let until = std.sys.Clock.now() + ns
+    loop {
         if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_ok() { return .Some(fd) }
-        std.sys.Clock.sleep(std.time.millis(30))
+        if std.sys.Clock.now() >= until { break }
+        std.sys.Clock.sleep(std.time.millis(20))
     }
     std.sys.close_quiet(move fd)
     .None
