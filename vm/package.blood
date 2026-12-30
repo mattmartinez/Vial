@@ -2,5 +2,5 @@ Package {
     name: "vm"
     version: "0.4.0"
     caps: [.Fs, .Net, .Clock]
-    test_caps: [.Fs, .Net, .Clock, .Process, .Stdio]
+    test_caps: [.Fs, .Net, .Clock, .Process, .Stdio, .Env]
 }
