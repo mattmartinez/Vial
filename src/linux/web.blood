@@ -1,0 +1,199 @@
+/// Serves web pages under the names in src/app/names.blood. One port leads to all machines, and only one process can have it. So the first process of a machine
+/// takes it, and hands the clients of other machines over to their processes. Once it ends or its machine sleeps, another one takes the port.
+namespace vial
+
+const WEB_INBOX: str = "sock/web.sock"
+const TOK_WEB_DOOR: u64 = 5
+const TOK_WEB_INBOX: u64 = 6
+const TOK_WEB_BASE: u64 = 14_000
+const MAX_WEB_CALLERS: u64 = 128
+const WEB_TIMEOUT_NS: u64 = 10_000_000_000
+const MSG_PEEK: i32 = 2
+const WEB_DOOR: std.sys.SocketAddr = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.LOCALHOST, port: WEB_PORT }
+
+/// A client that has not shown yet where it wants to go, or whose name leads nowhere yet.
+@derive(Copy)
+struct WebCaller {
+    raw: i32 = -1
+    since: u64 = 0
+    // The main loop tells when the request arrives. After that, this looks again from time to time.
+    watched: bool = false
+    // Another process has sent it here, so it goes no further.
+    handed: bool = false
+    // It is on its way to another process, and this ends once it is there.
+    arrived: i32 = -1
+}
+
+struct WebSide {
+    door: i32 = -1
+    door_armed: bool = false
+    inbox: i32 = -1
+    inbox_armed: bool = false
+    told: bool = false
+    callers: Vec<WebCaller> = []
+    apps: Vec<vm.WebApp> = []
+    ports: Vec<u16> = []
+    // When this process asked the guest for these two.
+    asked_at: u64 = 0
+}
+
+fn callers_coming(w: WebSide) -> u64 {
+    let n: u64 = 0
+    for c in w.callers { if c.raw >= 0 { n += 1 } }
+    n
+}
+
+fn close_caller(c: WebCaller, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for raw in [c.raw, c.arrived] { vm.deregister_and_close(mut poller, raw) }
+}
+
+fn close_web(mut w: WebSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for raw in [w.door, w.inbox] { vm.deregister_and_close(mut poller, raw) }
+    for c in w.callers { close_caller(c, mut poller) }
+    w = WebSide {}
+}
+
+/// Opens the inbox of this machine, and the port for all machines unless another process has it.
+fn open_web(mut w: WebSide, m: Machine) needs { VsockConnectSys, std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    if w.inbox < 0 {
+        if open_inbox(std.path.join(m.dir, WEB_INBOX)) is .Some(inbox) { w.inbox = std.os.into_raw(move inbox) }
+        else if !w.told {
+            w.told = true
+            daemon_log("cannot open $WEB_INBOX, so names lead to this machine only while this process has port $WEB_PORT")
+        }
+    }
+    if w.door >= 0 { return }
+    let .Ok(door) = try std.sys.Net.listen(WEB_DOOR, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 }) else { return }
+    if (try std.sys.Net.set_nonblocking(door, true)).is_err() { std.sys.close_quiet(move door); return }
+    w.door = std.os.into_raw(move door)
+    daemon_log("this process serves names below localhost on port $WEB_PORT")
+}
+
+fn add_caller(mut w: WebSide, mut poller: std.sys.Poller, move client: std.os.Fd, handed: bool, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let slot = w.callers.len()
+    for i in 0..w.callers.len() { if w.callers[i].raw < 0 { slot = i; break } }
+    let raw = vm.watch_socket(mut poller, move client, TOK_WEB_BASE + slot)
+    if raw < 0 { return }
+    if slot == w.callers.len() { w.callers.push(WebCaller {}) }
+    w.callers[slot] = WebCaller { raw: raw, since: now, watched: true, handed: handed }
+}
+
+fn has_web_room(st: DaemonState) -> bool { callers_coming(st.web) < MAX_WEB_CALLERS && takes_more(st.port_relay, st.fwd_pool) }
+
+fn take_callers(mut st: DaemonState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let door = std.os.from_raw(st.web.door)
+    while has_web_room(st) {
+        let .Ok(client) = try std.sys.Net.accept_nonblocking(door) else { break }
+        add_caller(mut st.web, mut poller, move client, false, now)
+    }
+    let _ = std.os.into_raw(move door)
+}
+
+fn take_handed(mut st: DaemonState, mut poller: std.sys.Poller, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    while has_web_room(st) {
+        let .Some(client) = take_socket(st.web.inbox) else { break }
+        add_caller(mut st.web, mut poller, move client, true, now)
+    }
+}
+
+/// What has arrived from a client. All of it stays there, for whoever answers in the end.
+fn peek(raw: i32) -> Vec<u8> needs { VsockConnectSys } {
+    let head: Vec<u8> = Vec.filled(MAX_HEAD, 0)
+    let n = VsockConnectSys.recv(raw, mut head, MSG_PEEK)
+    head.truncate(if n > 0 { n.to_u64() } else { 0 })
+    head
+}
+
+/// Sends a page, and closes the connection. This reads the request first, or the system would take the page back while it is on its way.
+fn show_page(raw: i32, page: WebPage) needs { std.sys.Net, std.sys.Fs } {
+    let client = std.os.from_raw(raw)
+    defer std.sys.close_quiet(move client)
+    let request = std.bytes.Bytes.new()
+    while request.len() < 1 << 20 && ((try std.sys.Net.recv_upto(client, mut request, 65_536)).ok() ?? 0) > 0 {}
+    let whole = !std.text.from_utf8_lossy(request.view_of()).starts_with("HEAD ")
+    let _ = (try std.sys.Net.send(client, std.bytes.of_str(page_text(page, whole)).view_of())).is_ok()
+}
+
+fn machine_name(m: Machine) -> str { (try std.path.file_name(m.dir)).ok() ?? "" }
+
+fn machines_dir(m: Machine) -> str { (try std.path.parent(m.dir)).ok() ?? "" }
+
+fn inbox_of(m: Machine, other: str) -> str { "${machines_dir(m)}/$other/$WEB_INBOX" }
+
+fn answer_host(w: WebSide, m: Machine, c: WebCaller, host: str) -> Answer needs { std.sys.Fs } {
+    let .Some(n) = web_name(host) else { return .Show { page: WebPage { code: "400 Bad Request", title: "Not a name of Vial", text: "Names of Vial end in .localhost." } } }
+    if n.machine == machine_name(m) { return find_web(w.apps, w.ports, n, w.asked_at > c.since) }
+    if !c.handed && valid_name(n.machine) && (std.sys.Fs.exists(inbox_of(m, n.machine)) ?? false) { return .Pass { machine: n.machine } }
+    .Show { page: machines_page(profiles_in(machines_dir(m)), n) }
+}
+
+/// Finds out what a client wants, and who can give it that. Leaves the client waiting if nobody can tell yet.
+fn serve_caller(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, i: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    let c = st.web.callers[i]
+    match asked_host(peek(c.raw).view_of()) {
+        .More => return,
+        .Nothing => std.sys.close_quiet(std.os.from_raw(c.raw)),
+        .Host { name: host } => match answer_host(st.web, m, c, host) {
+            .Wait => return,
+            .Open { port } => st.fwd_pool.waiting.push(Waiting { raw: c.raw, port: port }),
+            .Show { page } => show_page(c.raw, page),
+            .Pass { machine } => match send_socket(c.raw, inbox_of(m, machine)) {
+                .Yes { arrived } => {
+                    st.web.callers[i] = WebCaller { raw: c.raw, since: now, watched: true, arrived: vm.watch_socket(mut poller, std.os.from_raw(arrived), TOK_WEB_BASE + i) }
+                    return
+                },
+                .Full => return,
+                .Nobody => show_page(c.raw, machines_page(profiles_in(machines_dir(m)), web_name(host) ?? WebName {})),
+            },
+        },
+    }
+    st.web.callers[i] = WebCaller {}
+}
+
+/// Answers with false if the event belongs to something else.
+fn web_event(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, tok: u64, now: u64) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+    if tok == TOK_WEB_DOOR { take_callers(mut st, mut poller, now); return true }
+    if tok == TOK_WEB_INBOX { take_handed(mut st, mut poller, now); return true }
+    if tok < TOK_WEB_BASE || tok >= TOK_WEB_BASE + MAX_WEB_CALLERS { return false }
+    let i = tok - TOK_WEB_BASE
+    if i >= st.web.callers.len() || !st.web.callers[i].watched { return true }
+    if st.web.callers[i].arrived >= 0 { close_caller(st.web.callers[i], mut poller); st.web.callers[i] = WebCaller {}; return true }
+    st.web.callers[i].watched = vm.set_fd_armed(mut poller, st.web.callers[i].raw, tok, false)
+    serve_caller(mut st, mut poller, m, i, now)
+    true
+}
+
+/// Looks again at the clients that wait for something, and gives up on those that take too long.
+fn sweep_web(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    if st.up { open_web(mut st.web, m) }
+    for i in 0..st.web.callers.len() {
+        let c = st.web.callers[i]
+        if c.raw < 0 { continue }
+        if now >= c.since + WEB_TIMEOUT_NS { close_caller(c, mut poller); st.web.callers[i] = WebCaller {} }
+        else if !c.watched { serve_caller(mut st, mut poller, m, i, now) }
+    }
+}
+
+/// What the port for names answers to a request for `host`, without the page itself. None if nobody has the port.
+fn ask_door(host: str) -> Option<str> needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let .Ok(fd) = try std.sys.Net.connect(WEB_DOOR, .None) else { return .None }
+    defer std.sys.close_quiet(move fd)
+    let got = std.bytes.Bytes.new()
+    let until = std.sys.Clock.now() + 1_000_000_000
+    if (try std.sys.Net.send(fd, std.bytes.of_str("HEAD / HTTP/1.1\r\nHost: $host\r\n\r\n").view_of())).is_ok() {
+        while vm.wait_readable(fd, until) && ((try std.sys.Net.recv_upto(fd, mut got, 4096)).ok() ?? 0) > 0 {}
+    }
+    .Some(std.text.from_utf8_lossy(got.view_of()))
+}
+
+/// Whether names lead to a machine. Another program may have the port, or the Vial of another user.
+fn has_names(machine: str) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    (ask_door("$machine.localhost") ?? "").starts_with("HTTP/1.1 200 OK\r\nServer: Vial\r\n")
+}
+
+/// Says so if the names cannot work. Everything else in Vial does without them.
+fn check_names() needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    if ask_door("localhost") is .Some(head) && !head.contains("\r\nServer: Vial\r\n") {
+        say("Another program has port $WEB_PORT, so names such as web.dev.localhost lead to that program.")
+    }
+}

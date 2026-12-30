@@ -232,7 +232,8 @@ test "a machine on macOS gets its own address and the folders it shares" {
     assert address.len() == 17 && address.starts_with("02:76:") && address != network_address("/v/api")
     assert mac_machine_argv("/bin/vial-machine", "/v/web", cfg, .Use) == ["/bin/vial-machine", "/v/web", "4", "8", address, "/work/a b"]
     let path = unix_address("/v/web/vm.sock")
-    assert path[0] == 17 && path[1] == 1 && path[16] == 0 && path.len() == 17
+    let start: Vec<u8> = if std.os.target() is .MacOs { [17, 1] } else { [1, 0] }
+    assert path[0..2] == start && path[16] == 0 && path.len() == 17
 }
 
 test "the base disk is ready even if the console's log holds half a character" {

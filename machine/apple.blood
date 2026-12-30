@@ -88,7 +88,7 @@ shareable extern service Darwin {
     fn malloc(size: u64) -> u64 = "malloc";
     fn free(at: u64) = "free";
     fn fill(at: u64, @ptr words: [u64], len: u64) -> u64 = "memcpy";
-    fn sendmsg(fd: i32, message: vm.DarwinMessage, flags: i32) -> i64 = "sendmsg";
+    fn sendmsg(fd: i32, message: vm.Message, flags: i32) -> i64 = "sendmsg";
     fn getrlimit(kind: i32, @ptr mut limit: [u64]) -> i32 = "getrlimit";
     fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit";
 }
@@ -266,8 +266,8 @@ fn apple_check(m: AppleMachine, known: u64) needs { Vz, Darwin, objc.BlockSys } 
 fn pass_descriptor(client: i32, fd: i32) needs { Darwin } {
     let at = Darwin.malloc(vm.MESSAGE_BYTES)
     if at == 0 { return }
-    let _ = Darwin.fill(at, vm.descriptor_words(at, fd.to_u64()).view_of(), vm.MESSAGE_BYTES)
-    let _ = Darwin.sendmsg(client, vm.descriptor_message(at), 0)
+    let _ = Darwin.fill(at, vm.descriptor_words(at, [fd]).view_of(), vm.MESSAGE_BYTES)
+    let _ = Darwin.sendmsg(client, vm.descriptor_message(at, 1), 0)
     Darwin.free(at)
 }
 

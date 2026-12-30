@@ -152,6 +152,32 @@ test "every button sends its own command, and a slow list never swallows one" {
     }
 }
 
+test "a port with a web page behind it opens that page" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let page = "http://api.web.localhost:8425"
+        let web = WEB.replace("\"name\":\"api\"", "\"name\":\"api\",\"url\":\"$page\"")
+        let link: Target = .Web { index: 0 }
+        let p = opened([web.clone(), LAB])
+        let _ = p.click(mut s, link)
+        assert p.sent() == [["web", "web", page.clone()]] && p.notice == "Opening a page of web…"
+        p.receive("", "", 0.0)
+        p.receive(list([web.clone(), LAB]), "", 0.0)
+        p.point(mut s, link)
+        assert p.tip_text() == "127.0.0.1:8080->80/tcp\nClick to open api.web.localhost:8425."
+        assert p.part("web 0123456789ab").name == "Open api.web.localhost:8425"
+        // Without the page, a press does not count, and the keyboard stays in the row.
+        p.reach(link)
+        p.tick(4000.0)
+        let _ = p.press(0.0, 4000.0)
+        p.receive(list([WEB, LAB]), "", 4000.0)
+        let _ = p.release(4000.0)
+        assert p.focus == (Target.Log { index: 0 }) && p.sent() == [["snapshot"], ["snapshot"]]
+        s.draw(mut p)
+        assert p.spot(link).w == 0.0
+    }
+}
+
 test "a stopped machine only offers to start" {
     provide { std.sys.Host } {
         let s = canvas()?
@@ -968,6 +994,8 @@ test "numbers and ports read the way people write them" {
     assert read_profiles("{}").is_none() && read_profiles("[]") is .Some(none) && none.is_empty()
     for bad in ["", "-a", "Web", "a b", "a/b", "x".repeat(33)] { assert !is_profile_name(bad) }
     for good in ["a", "0web", "my_box-2", "x".repeat(32)] { assert is_profile_name(good) }
+    assert is_web_address("http://a_b.web-1.dev.localhost:8425")
+    for bad in ["", "--help", "http://", "file:///x.localhost:1", "http://a.localhost:1/x", "http://A.localhost:1", "http://a b.localhost:1", "http://example.com:80", "https://a.localhost:1"] { assert !is_web_address(bad) }
 }
 
 test "an empty list waits for Docker only while Docker does not answer" {
@@ -991,6 +1019,8 @@ test "commands reach the vial program as plain arguments, and failures explain t
         assert missing.run(["snapshot"]).err.starts_with("Could not run /nonexistent/vial")
         assert e.run(["ssh", "--help"]).err == "Invalid profile name."
         assert e.run(["ssh", "web"]).err == "No terminal found. Run vial ssh web."
+        assert e.run(["web", "web", "/etc/passwd"]).err == "Invalid address."
+        assert e.run(["web", "web", "http://a.web.localhost:8425"]).err == "xdg-open is missing. Open http://a.web.localhost:8425 in your browser."
         assert tail("é".repeat(400)).len() == 500 && tail("  ") == "Vial command failed."
     }
 }

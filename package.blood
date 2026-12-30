@@ -4,7 +4,7 @@ Package {
     entry: "vial.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler, .Tty, .Random]
     ffi: .Some { value: Ffi { symbols: [
-        "socket", "connect", "getsockopt", "setsockopt", "getpeername", "recvmsg", "fcntl", "dup2", "getrlimit", "setrlimit", "pthread_set_qos_class_self_np", "sysctlbyname", "malloc", "free", "memcpy",
+        "socket", "connect", "getsockopt", "setsockopt", "getpeername", "bind", "recv", "recvmsg", "fcntl", "dup2", "getrlimit", "setrlimit", "pthread_set_qos_class_self_np", "sysctlbyname", "malloc", "free", "memcpy",
         "read", "write", "poll", "mmap", "munmap", "madvise", "preadv", "pwritev2", "openat", "close", "statx", "mkdirat", "unlinkat", "renameat2", "linkat", "symlinkat", "readlinkat", "mknodat", "fchmodat",
         "fchownat", "ftruncate", "utimensat", "fsync", "fdatasync", "fstatfs", "getdents64", "lseek", "fallocate", "setxattr", "getxattr", "listxattr", "removexattr", "umask", "sendmsg", "eventfd", "memfd_create",
     ] } }

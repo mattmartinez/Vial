@@ -1,19 +1,24 @@
 namespace agent
 
 test "control replies answer ping, ports, latest, and status" {
-    assert control_reply("ping", .None, [], [], false, 0) == "ok\n"
-    assert control_reply("ports", .None, [8080, 18089], [], false, 0) == "[8080,18089]\n"
-    assert control_reply("latest", .None, [], [], false, 0).starts_with("err ")
+    let now = vm.AgentStatus { ports: [8080, 18089], far: true, idle: 7, apps: [vm.WebApp { name: "api", on: true, port: 8080 }] }
+    assert control_reply("ping", .None, now) == "ok\n"
+    assert control_reply("ports", .None, now) == "[8080,18089]\n"
+    assert control_reply("latest", .None, now).starts_with("err ") && control_reply("reboot", .None, now).starts_with("err ")
     let sample = Reading {
         boot: "b1", at: 1700000000, uptime: 42, cpu: 15, memory: 2048,
         used: 512, storage: 1200, moved: 4, stalled: 0, kills: 0,
         containers: [Load { id: "aabb11223344", name: "api", cpu: 9, used: 64 }]
     }
-    assert control_reply("latest", .Some(sample.clone()), [], [], false, 0) == "15\n512\n1200\n42\naabb11223344 9 64\n"
-    let status_json = control_reply("status", .Some(sample), [18089], [], true, 7)
-    let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
-    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089] && parsed.far && parsed.idle == 7
-    assert parsed.containers.len() == 1 && parsed.containers[0].name == "api"
+    assert control_reply("latest", .Some(sample.clone()), now) == "15\n512\n1200\n42\naabb11223344 9 64\n"
+    let readings: [(Option<Reading>, bool); 2] = [(.None, false), (.Some(sample), true)]
+    for (reading, sampled) in readings {
+        let status_json = control_reply("status", reading, now)
+        let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
+        assert parsed.ports == [8080, 18089] && parsed.far && parsed.idle == 7 && parsed.apps.len() == 1 && parsed.apps[0].port == 8080
+        assert parsed.sampled == sampled && parsed.containers.len() == if sampled { 1 } else { 0 }
+        if sampled { assert parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.containers[0].name == "api" }
+    }
 }
 
 test "exec handler streams stdin, stdout, stderr, and exit code" {

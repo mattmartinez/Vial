@@ -9,6 +9,8 @@ pub struct Container {
     pub ports: str
     /// The Compose project that this container belongs to, if any.
     pub project: str = ""
+    /// The address of its web page, if it has one.
+    pub url: str = ""
     pub cpu: u64 = 0
     pub used: u64 = 0
 }
@@ -96,6 +98,9 @@ pub fn published(ports: str) -> str {
     if found.is_empty() { "—" } else { std.text.join(found, ", ") }
 }
 
+/// The address as people write it.
+pub fn Container.page(c: Container) -> str { c.url.replace("http://", "") }
+
 pub fn Container.usage(c: Container) -> str { if c.is_on() { "${c.cpu}% CPU · ${c.used} MiB" } else { c.state.clone() } }
 
 /// The first `max` bytes of `text`, without half a character at the end.
@@ -122,6 +127,16 @@ pub fn read_profiles(text: str) -> Option<Vec<Profile>> {
     let sorted: Vec<Profile> = []
     for on in [true, false] { for p in rows { if p.is_on() == on { sorted.push(p.clone()) } } }
     .Some(sorted)
+}
+
+/// Whether `s` is the address of a container's page. A desktop could take anything else for a file or a program.
+pub fn is_web_address(s: str) -> bool {
+    if !s.starts_with("http://") || !s.contains(".localhost:") { return false }
+    for i in 7..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == ':' || b == '.' || b == '-' || b == '_') { return false }
+    }
+    true
 }
 
 /// The rules that the vial command applies to a new profile's name.

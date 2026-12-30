@@ -6,50 +6,24 @@ fn format_latest_text(reading: Reading) -> str {
     text
 }
 
-fn build_status(reading: Option<Reading>, ports: [u16], udp: [u16], far: bool, idle: u64) -> vm.AgentStatus {
-    match reading {
-        .None => vm.AgentStatus { sampled: false, ports: ports.to_vec(), udp: udp.to_vec(), far: far, idle: idle },
-        .Some(r) => {
-            let items: Vec<vm.AgentLoad> = []
-            for item in r.containers {
-                items.push(vm.AgentLoad { id: item.id.clone(), name: item.name.clone(), cpu: item.cpu, used: item.used })
-            }
-            vm.AgentStatus {
-                sampled: true
-                boot: r.boot.clone()
-                at: r.at
-                cpu: r.cpu
-                memory: r.memory
-                used: r.used
-                storage: r.storage
-                uptime: r.uptime
-                containers: items
-                ports: ports.to_vec()
-                udp: udp.to_vec()
-                far: far
-                idle: idle
-            }
-        },
+/// Adds the last reading to what this agent knows without one.
+fn build_status(reading: Option<Reading>, now: vm.AgentStatus) -> vm.AgentStatus {
+    let .Some(r) = reading else { return now.clone() }
+    vm.AgentStatus {
+        sampled: true, boot: r.boot.clone(), at: r.at, uptime: r.uptime, cpu: r.cpu, memory: r.memory, used: r.used, storage: r.storage
+        containers: [vm.AgentLoad { id: item.id.clone(), name: item.name.clone(), cpu: item.cpu, used: item.used } for item in r.containers]
+        ..now.clone()
     }
 }
 
-fn control_reply(line: str, reading: Option<Reading>, ports: [u16], udp: [u16], far: bool, idle: u64) -> str {
-    let cmd = line.trim()
-    if cmd == "ping" { return "ok\n" }
-    if cmd == "ports" {
-        let list: Vec<u16> = [p for p in ports]
-        return "${std.json.encode(list)}\n"
+fn control_reply(line: str, reading: Option<Reading>, now: vm.AgentStatus) -> str {
+    match line.trim() {
+        "ping" => "ok\n",
+        "ports" => "${std.json.encode(now.ports)}\n",
+        "status" => "${std.json.encode(build_status(reading, now))}\n",
+        "latest" => match reading { .Some(r) => format_latest_text(r), .None => "err no reading yet\n" },
+        _ => "err unknown command\n",
     }
-    if cmd == "status" {
-        return "${std.json.encode(build_status(reading, ports, udp, far, idle))}\n"
-    }
-    if cmd == "latest" {
-        return match reading {
-            .Some(r) => format_latest_text(r),
-            .None => "err no reading yet\n",
-        }
-    }
-    "err unknown command\n"
 }
 
 fn apply_guest_time(line: str) -> str needs { std.sys.Process } {

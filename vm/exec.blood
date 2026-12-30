@@ -31,6 +31,19 @@ pub struct AgentLoad {
     pub used: u64
 }
 
+/// A container, as far as a browser needs it.
+@derive(std.Json)
+pub struct WebApp {
+    pub name: str
+    // Its place in a Compose project, if it belongs to one.
+    pub project: str = ""
+    pub service: str = ""
+    pub number: u64 = 0
+    pub on: bool = false
+    // The guest's port for its web page, or 0 if it has none.
+    pub port: u16 = 0
+}
+
 @derive(std.Json)
 pub struct AgentStatus {
     pub sampled: bool = false
@@ -48,6 +61,7 @@ pub struct AgentStatus {
     pub far: bool = false
     // For how many seconds nothing has needed the machine.
     pub idle: u64 = 0
+    pub apps: Vec<WebApp> = []
 }
 
 pub struct Frame {

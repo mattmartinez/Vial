@@ -306,13 +306,16 @@ test "exec frames round-trip with line header and empty payload" {
     }
 }
 
-test "a passed descriptor is found in the message that brings it" {
-    let words = descriptor_words(4096, 7)
-    let message = descriptor_message(4096)
-    assert message.parts == 4096 && message.control == 4112 && words[0] == 4128
-    assert passed_descriptor(message, words.view_of()) == .Some(7)
-    message.control_len = 0
-    assert passed_descriptor(message, words.view_of()) is .None
+test "passed descriptors are found in the message that brings them" {
+    let table: [Vec<i32>; 3] = [[], [7], [7, 9]]
+    for fds in table {
+        let words = descriptor_words(4096, fds.view_of())
+        let message = descriptor_message(4096, 2)
+        assert message.parts == 4096 && message.control == 4112 && words[0] == 4136
+        assert passed_descriptors(message, words.view_of()) == fds
+        message.control_len = 0
+        assert passed_descriptors(message, words.view_of()).is_empty()
+    }
 }
 
 test "a connection that owes a line is handed over with what follows the line" {

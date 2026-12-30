@@ -5,16 +5,17 @@ namespace vm
 
 pub const DOOR: str = "vm.sock"
 pub const PORT_BYTES: u64 = 4
-pub const MESSAGE_BYTES: u64 = 40
+pub const MESSAGE_BYTES: u64 = 48
 
-const SOL_SOCKET_DARWIN: u64 = 0xffff
 const SCM_RIGHTS: u64 = 1
-const CONTROL_BYTES: u32 = 16
+const HEADER_BYTES: u64 = if std.os.target() is .MacOs { 12 } else { 16 }
+const MOST_PASSED: u64 = 2
 
-/// Darwin's `struct msghdr`.
+/// `struct msghdr` as Darwin lays it out. Linux has more room for some numbers and a word of its own at the end. In memory, that is the same as long as the
+/// numbers are small.
 @repr(C)
 @derive(Copy)
-pub struct DarwinMessage {
+pub struct Message {
     pub name: u64 = 0
     pub name_len: u32 = 0
     pub pad0: u32 = 0
@@ -24,20 +25,29 @@ pub struct DarwinMessage {
     pub control: u64
     pub control_len: u32
     pub flags: i32 = 0
+    pub linux_flags: u64 = 0
 }
 
-/// What a message with one descriptor points to, for memory at the address `at`: its only part, the header of the
-/// descriptor, the descriptor itself in the upper half of the fourth word, and the byte that makes up the part.
-pub fn descriptor_words(at: u64, fd: u64) -> Vec<u64> {
-    [at + 32, 1, CONTROL_BYTES.to_u64() | (SOL_SOCKET_DARWIN << 32), SCM_RIGHTS | (fd << 32), 0]
+/// What a message with one or two descriptors points to, for memory at the address `at`: its only part, a header with the descriptors, and the byte that makes up
+/// the part. The header has a length, the level of sockets, and the kind, which are all half a word on Darwin. On Linux, the length takes a whole word.
+pub fn descriptor_words(at: u64, fds: [i32]) -> Vec<u64> {
+    let both: u64 = 0
+    for i in 0..fds.len() { both |= fds[i].to_u64() << (32 * i) }
+    let len = HEADER_BYTES + 4 * fds.len()
+    if std.os.target() is .MacOs { [at + 40, 1, len | (0xffff << 32), SCM_RIGHTS | ((both & 0xffff_ffff) << 32), both >> 32, 0] }
+    else { [at + 40, 1, len, 1 | (SCM_RIGHTS << 32), both, 0] }
 }
 
-pub fn descriptor_message(at: u64) -> DarwinMessage {
-    DarwinMessage { parts: at, control: at + 16, control_len: CONTROL_BYTES }
+/// A message with room for `count` descriptors. Linux counts in whole words.
+pub fn descriptor_message(at: u64, count: u64) -> Message {
+    let room = if std.os.target() is .MacOs { 4 * count } else { 4 * MOST_PASSED }
+    Message { parts: at, control: at + 16, control_len: (HEADER_BYTES + room).to_u32() }
 }
 
-/// The descriptor in a message that arrived, or none if the message brought nothing.
-pub fn passed_descriptor(message: DarwinMessage, words: [u64]) -> Option<i32> {
-    if message.control_len < CONTROL_BYTES || words.len < 4 || (words[3] & 0xffffffff) != SCM_RIGHTS { return .None }
-    .Some((words[3] >> 32).to_i32())
+/// The descriptors in a message that arrived.
+pub fn passed_descriptors(message: Message, words: [u64]) -> Vec<i32> {
+    let len = words[2] & 0xffff_ffff
+    let (kind, both) = if std.os.target() is .MacOs { (words[3] & 0xffff_ffff, (words[3] >> 32) | ((words[4] & 0xffff_ffff) << 32)) } else { (words[3] >> 32, words[4]) }
+    if message.control_len.to_u64() <= HEADER_BYTES || len <= HEADER_BYTES || kind != SCM_RIGHTS { return [] }
+    [((both >> (32 * i)) & 0xffff_ffff).to_i32() for i in 0..std.num.min((len - HEADER_BYTES) / 4, MOST_PASSED)]
 }

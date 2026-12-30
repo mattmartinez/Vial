@@ -405,3 +405,62 @@ test "only the guest's own questions to name servers are kept" {
     l.take(out, question, 0)
     assert l.waiting.len() == 1
 }
+
+/// Docker's file about a container. `extra` stands next to the name of its Compose service.
+fn docker_file(name: str, on: bool, ports: str, extra: str) -> str {
+    let labels = if extra.is_empty() { "{}" } else { "{\"com.docker.compose.service\":\"web\",\"com.docker.compose.project\":\"shop\"$extra}" }
+    "{\"State\":{\"Running\":$on},\"Config\":{\"Labels\":$labels},\"Name\":\"/$name\",\"NetworkSettings\":{\"Ports\":$ports}}"
+}
+
+/// A published port as Docker writes it down.
+fn bound(inner: str, ip: str, outer: str) -> str { "\"$inner\":[{\"HostIp\":\"$ip\",\"HostPort\":\"$outer\"}]" }
+
+test "a container's web page is at the port that fits best" {
+    let rows: [(str, u16); 13] = [
+        ("null", 0), ("{}", 0), ("{\"80/tcp\":null}", 0),
+        ("{${bound("80/tcp", "0.0.0.0", "18080")}}", 18080),
+        ("{${bound("80/tcp", "::", "81")}}", 81),
+        ("{${bound("80/udp", "", "80")}}", 0),
+        ("{${bound("5432/tcp", "", "5432")}}", 0),
+        ("{${bound("443/tcp", "", "8443")},${bound("80/tcp", "127.0.0.1", "8080")}}", 8080),
+        ("{${bound("9000/tcp", "", "19000")},${bound("1313/tcp", "", "11313")}}", 11313),
+        ("{${bound("9000/tcp", "", "19000")},${bound("3000/tcp", "", "13000")}}", 13000),
+        ("{${bound("80/tcp", "10.1.2.3", "8080")},${bound("9000/tcp", "", "9000")}}", 9000),
+        ("{\"80/tcp\":[{\"HostIp\":\"10.1.2.3\",\"HostPort\":\"80\"},{\"HostIp\":\"\",\"HostPort\":\"8000\"}]}", 8000),
+        ("{${bound("80/tcp", "", "70000")}}", 0),
+    ]
+    for (ports, want) in rows {
+        let .Some(app) = read_app(docker_file("web", true, ports, "")) else { assert false; return }
+        assert app.port == want && app.on && app.name == "web" && app.service.is_empty()
+    }
+    for file in ["", "{}", "{\"Name\":\"/web\"}", docker_file("k8s_web_pod_default_1_0", true, "null", ""), docker_file("", true, "{}", "")] { assert read_app(file) is .None }
+}
+
+test "a container keeps its place in a Compose project, and one for a single command has none" {
+    let ports = "{${bound("80/tcp", "", "80")}}"
+    for (extra, service, project, count) in [(",\"com.docker.compose.container-number\":\"2\"", "web", "shop", 2u64), (",\"com.docker.compose.oneoff\":\"True\"", "", "", 0)] {
+        let .Some(app) = read_app(docker_file("shop-web-2", false, ports, extra)) else { assert false; return }
+        assert !app.on && app.service == service && app.project == project && app.number == count
+    }
+}
+
+test "the agent reads Docker's files again only when one has changed" {
+    provide { std.sys.MemFs } {
+        let apps = WebApps {}
+        refresh_apps(mut apps)
+        assert apps.list.is_empty()
+        put("$CONTAINERS/a1/config.v2.json", docker_file("one", true, "{}", ""))?
+        std.sys.Fs.make_dir_all("$CONTAINERS/half")?
+        refresh_apps(mut apps)
+        assert apps.list.len() == 1 && apps.list[0].name == "one"
+        apps.list[0].name = "kept"
+        refresh_apps(mut apps)
+        assert apps.list[0].name == "kept"
+        put("$CONTAINERS/a2/config.v2.json", docker_file("two", false, "null", ""))?
+        refresh_apps(mut apps)
+        assert [a.name.clone() for a in apps.list] == ["one", "two"]
+        std.sys.Fs.remove_tree("$CONTAINERS/a1")?
+        refresh_apps(mut apps)
+        assert [a.name.clone() for a in apps.list] == ["two"]
+    }
+}

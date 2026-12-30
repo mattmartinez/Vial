@@ -17,7 +17,10 @@ shareable extern service VsockConnectSys {
     fn setrlimit(kind: i32, @ptr limit: [u64]) -> i32 = "setrlimit"
     fn set_class(class: u32, offset: i32) -> i32 = "pthread_set_qos_class_self_np"
     fn sysctl(@ptr name: [u8], @ptr mut value: [i32], @ptr mut len: [u64], new: u64, new_len: u64) -> i32 = "sysctlbyname"
-    fn recvmsg(fd: i32, mut message: vm.DarwinMessage, flags: i32) -> i64 = "recvmsg"
+    fn bind_path(fd: i32, @ptr address: [u8], len: u32) -> i32 = "bind"
+    fn sendmsg(fd: i32, message: vm.Message, flags: i32) -> i64 = "sendmsg"
+    fn recvmsg(fd: i32, mut message: vm.Message, flags: i32) -> i64 = "recvmsg"
+    fn recv(fd: i32, mut to: [u8], flags: i32) -> i64 = "recv"
     fn malloc(size: u64) -> u64 = "malloc"
     fn free(at: u64) = "free"
     fn fill(at: u64, @ptr words: [u64], len: u64) -> u64 = "memcpy"
@@ -40,7 +43,7 @@ fn find_machine(dir: str) -> Option<Machine> needs { std.sys.Fs } {
 fn vsock_connect_finish(move fd: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
     if std.os.target() is .MacOs {
         defer std.sys.close_quiet(move fd)
-        return take_descriptor(fd)
+        return take_line(fd)
     }
     let err: [i32; 1] = [0]
     let len: [u32; 1] = [4]

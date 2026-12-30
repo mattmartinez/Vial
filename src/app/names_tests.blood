@@ -1,0 +1,225 @@
+namespace vial
+
+test "the host of a request is known once its line is complete" {
+    let get = "GET / HTTP/1.1\r\n"
+    let rows: [(str, Asked); 13] = [
+        ("G", .More), (get.clone(), .More), ("${get}Host: web.dev.local", .More), ("${get}Host: web.dev.localhost:8425", .More),
+        ("${get}Host: web.dev.localhost:8425\r\n", .Host { name: "web.dev.localhost:8425" }),
+        ("${get}Accept: */*\r\nHOST:\tdev.localhost \r\nHost: other\r\n\r\nbody", .Host { name: "dev.localhost" }),
+        ("POST /a?b=:c HTTP/1.0\nhost:x\n", .Host { name: "x" }),
+        ("", .Nothing), ("${get}Accept: */*\r\n\r\n", .Nothing), ("${get}no colon\r\n", .Nothing), ("PRI * HTTP/2.0\r\n", .Nothing), ("SSH-2.0-x\r\n", .Nothing),
+        ("GET /${"x".repeat(MAX_HEAD)}", .Nothing),
+    ]
+    for (head, want) in rows { assert asked_host(std.bytes.of_str(head).view_of()) == want }
+    assert asked_host([0x16, 3, 1, 10]) == .Nothing
+}
+
+test "only names below localhost lead to a machine" {
+    for (host, machine, inner, port) in [
+        ("localhost:8425", "", "", ":8425"), ("127.0.0.1", "", "", ""), ("DEV.localhost:80", "dev", "", ":80"), ("web.dev.localhost", "dev", "web", ""),
+        ("a.my_web.shop.dev-2.localhost:8425", "dev-2", "a.my_web.shop", ":8425"),
+    ] {
+        let .Some(n) = web_name(host) else { assert false; return }
+        assert n.machine == machine && n.inner == inner && n.port == port
+    }
+    for host in ["", "example.com:8425", "web.dev.localhost.example.com", "devlocalhost", ".localhost", "[::1]:8425", "dev.localhost:0", "dev.localhost:x", "dev.localhost:8425:1", "192.168.1.5:8425", "a/b.localhost", "a b.localhost", "<b>.dev.localhost"] {
+        assert web_name(host) is .None
+    }
+}
+
+/// A container with its place in a Compose project, such as `shop/web/1`, and its port. A minus in front means that it is off.
+fn app(name: str, place: str, port: u16) -> vm.WebApp {
+    let a = place.split("/")
+    vm.WebApp {
+        name: name.replace("-off", ""), on: !name.ends_with("-off"), port: port,
+        project: if a.len() == 3 { a[0].clone() } else { "" }, service: if a.len() == 3 { a[1].clone() } else { "" }, number: if a.len() == 3 { number(a[2]) } else { 0 }
+    }
+}
+
+test "a name leads to the container that it fits best" {
+    let apps = [
+        app("API", "", 8001), app("db", "", 0), app("old-off", "", 0),
+        app("shop-web-2", "shop/web/2", 8002), app("shop-web-1", "shop/web/1", 8003), app("shop-cart-1-off", "shop/cart/1", 0), app("shop-cart-2", "shop/cart/2", 8004),
+        app("blog-Page-1", "blog/Page/1", 8005), app("wiki-page-1", "wiki/page/1", 8006), app("blog-app-1", "blog/app/1", 8007), app("wiki-app-1-off", "wiki/app/1", 0),
+        app("8080", "", 8008),
+    ]
+    // The name, the port that it leads to, and the start of the page if it leads to none.
+    let rows: [(str, u16, str); 20] = [
+        ("api", 8001, ""), ("a.b.api", 8001, ""), ("web", 8003, ""), ("web.shop", 8003, ""), ("shop-web-2", 8002, ""), ("cart", 8004, ""), ("page.blog", 8005, ""),
+        ("blog-page-1", 8005, ""), ("page.wiki", 8006, ""), ("x.page.wiki", 8006, ""), ("app.blog", 8007, ""), ("8080", 8008, ""), ("3000", 3000, ""), ("x.3000", 3000, ""),
+        ("db", 0, "db has no web page"), ("old", 0, "old is off"), ("app.wiki", 0, "wiki-app-1 is off"),
+        ("app", 0, "dev has no web page called app"), ("9999", 0, "dev has no web page called 9999"), ("", 0, "dev"),
+    ]
+    for (inner, port, title) in rows {
+        let n = WebName { machine: "dev", inner: inner.clone(), port: ":8425" }
+        for fresh in [true, false] {
+            match find_web(apps, [3000, 8001], n, fresh) {
+                .Open { port: got } => assert got == port && got > 0,
+                .Show { page } => assert port == 0 && page.title == title && (fresh || inner.is_empty()),
+                .Wait => assert port == 0 && !fresh && !inner.is_empty(),
+                .Pass { .. } => assert false,
+            }
+        }
+    }
+}
+
+test "each container shows the shortest name that leads to it" {
+    let apps = [
+        app("Api", "", 80), app("db", "", 0), app("shop-web-1", "shop/web/1", 81), app("shop-web-2", "shop/web/2", 82),
+        app("shop-page-1", "shop/page/1", 83), app("blog-page-1", "blog/page/1", 84), app("old-off", "", 85), app("a/b", "", 86),
+    ]
+    assert [app_name(apps, i) for i in 0..apps.len()] == ["api", "", "web", "shop-web-2", "page.shop", "page.blog", "", ""]
+    assert web_address(apps, 2, "dev") == "http://web.dev.localhost:8425" && web_address(apps, 1, "dev").is_empty()
+    let page = machine_page(apps, WebName { machine: "dev", port: ":80" })
+    assert page.links.len() == 5 && page.links[0].0 == "api.dev.localhost:80" && page.links[4].0 == "web.dev.localhost:80"
+}
+
+test "a page of Vial tells what to do, and shows text of a guest as plain text" {
+    let all: Vec<Profile> = [Profile { name: "dev", state: "Running" }, Profile { name: "old", state: "Stopped" }, Profile { name: "nap", state: ASLEEP }]
+    for (name, code, words) in [("", "200 OK", "Machines"), ("dev", "503 ", "vial restart dev"), ("old", "503 ", "vial start old"), ("nap", "503 ", "asleep"), ("x", "404 ", "no machine called x")] {
+        let text = page_text(machines_page(all, WebName { machine: name.clone(), port: ":8425" }), true)
+        assert text.starts_with("HTTP/1.1 $code") && text.contains(words) && text.contains("<a href=\"http://nap.localhost:8425/\">")
+    }
+    assert page_text(machines_page([], WebName {}), true).contains("Run vial start.")
+    let odd = "<script>\"&"
+    let page = WebPage { title: odd.clone(), text: odd.clone(), links: [(odd.clone(), odd.clone()) for _ in 0..60] }
+    let text = page_text(page, true)
+    let parts = text.split("\r\n\r\n")
+    assert !text.contains("<script") && text.split("<li>").len() == 51 && text.contains("Content-Length: ${parts[1].len()}\r\n") && text.len() < 12_000
+    assert page_text(page, false) == "${parts[0]}\r\n\r\n"
+}
+
+/// Everything that has come back to a browser so far.
+fn seen(browser: std.os.Fd) -> str needs { std.sys.Net } {
+    let _ = (try std.sys.Net.set_nonblocking(browser, true)).is_ok()
+    let got = std.bytes.Bytes.new()
+    while ((try std.sys.Net.recv_upto(browser, mut got, 65_536)).ok() ?? 0) > 0 {}
+    std.text.from_utf8_lossy(got.view_of())
+}
+
+/// Whether the other end of a socket is closed.
+fn is_over(raw: i32) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let got = std.bytes.Bytes.new()
+    let _ = (try std.sys.Net.set_nonblocking(fd, true)).is_ok()
+    let over = (try std.sys.Net.recv_upto(fd, mut got, 1)).ok() == .Some(0)
+    let _ = std.os.into_raw(move fd)
+    over
+}
+
+test "a socket reaches another process through its inbox, together with what has arrived on it" {
+    provide { std.sys.Host, VsockConnectSys } {
+        std.test.with_temp_dir("vial-inbox") { dir =>
+            let path = "$dir/web.sock"
+            // A process that ended early leaves its inbox behind. Nobody takes anything from there, and the next process opens it anew.
+            for _ in 0..2 {
+                let .Some(inbox) = open_inbox(path) else { fail std.sys.io_of(std.os.EINVAL, path) }
+                std.sys.close_quiet(move inbox)
+            }
+            let (far, near) = std.sys.Unix.pair()?
+            defer std.sys.close_quiet(move far)
+            defer std.sys.close_quiet(move near)
+            assert send_socket(near.borrow().raw_fd(), path) == .Nobody && send_socket(near.borrow().raw_fd(), "$dir/none") == .Nobody
+            let .Some(inbox) = open_inbox(path) else { fail std.sys.io_of(std.os.EINVAL, path) }
+            defer std.sys.close_quiet(move inbox)
+            if take_socket(inbox.borrow().raw_fd()) is .Some(nothing) { std.sys.close_quiet(move nothing); assert false }
+            let (browser, client) = std.sys.Unix.pair()?
+            defer std.sys.close_quiet(move browser)
+            let hello = try std.sys.Net.send(browser, b"hello")
+            let sent = send_socket(client.borrow().raw_fd(), path)
+            let arrived = if sent is .Yes { arrived: raw } { raw } else { -1 }
+            assert hello.is_ok() && arrived >= 0 && !is_over(arrived)
+            let got = take_socket(inbox.borrow().raw_fd())
+            std.sys.close_quiet(move client)
+            assert is_over(arrived)
+            std.sys.close_quiet(std.os.from_raw(arrived))
+            let .Some(taken) = got else { fail std.sys.io_of(std.os.EINVAL, path) }
+            defer std.sys.close_quiet(move taken)
+            std.sys.Net.send(taken, b"there")?
+            assert seen(taken) == "hello" && seen(browser) == "there"
+            let waiting: Vec<i32> = []
+            while waiting.len() < 100_000 && send_socket(taken.borrow().raw_fd(), path) is .Yes { arrived: one } { waiting.push(one) }
+            assert !waiting.is_empty() && waiting.len() < 100_000
+            for one in waiting { std.sys.close_quiet(std.os.from_raw(one)) }
+        }?
+    }
+}
+
+/// Lets a browser come to the process of a machine with a request, and answers with the browser's end of the connection.
+fn come(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, request: str, handed: bool) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let (browser, client) = std.sys.Unix.pair()?
+    errdefer std.sys.close_quiet(move browser)
+    add_caller(mut st.web, mut poller, move client, handed, 5)
+    std.sys.Net.send(browser, std.bytes.of_str(request).view_of())?
+    assert web_event(mut st, mut poller, m, TOK_WEB_BASE, 5)
+    browser
+}
+
+test "a browser gets the container it asks for, a page that helps, or the process of another machine" {
+    provide { std.sys.Host, VsockConnectSys } {
+        std.test.with_temp_dir("vial-names") { dir =>
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let m = Machine { dir: "$dir/dev", cid: 0, token: "" }
+            std.sys.Fs.make_dir_all("$dir/lab/sock")?
+            let .Some(inbox) = open_inbox("$dir/lab/$WEB_INBOX") else { fail std.sys.io_of(std.os.EINVAL, dir) }
+            defer std.sys.close_quiet(move inbox)
+            let st = DaemonState { web: WebSide { apps: [app("api", "", 8001), app("db", "", 0)], ports: [3000], asked_at: 6 } }
+            defer close_web(mut st.web, mut poller)
+
+            // The first word of each answer. Vial passes nothing on without a word from the guest, so those that lead to a container have no answer here.
+            for (host, handed, answer) in [
+                ("api.dev.localhost:8425", false, ""), ("x.3000.dev.localhost", true, ""), ("db.dev.localhost", false, "404"), ("new.dev.localhost", true, "404"),
+                ("dev.localhost", false, "200"), ("localhost", false, "200"), ("api.none.localhost", false, "404"), ("api.lab.localhost", true, "404"), ("example.com", false, "400"),
+            ] {
+                let request = "GET / HTTP/1.1\r\nHost: $host\r\n\r\n"
+                let browser = come(mut st, mut poller, m, request, handed)?
+                defer std.sys.close_quiet(move browser)
+                assert callers_coming(st.web) == 0
+                let page = seen(browser)
+                assert page.starts_with(if answer.is_empty() { "" } else { "HTTP/1.1 $answer " }) && page.is_empty() == answer.is_empty()
+                if (try st.fwd_pool.waiting.pop()).ok() is .Some(w) {
+                    assert answer.is_empty() && w.port == (if handed { 3000 } else { 8001 })
+                    let client = std.os.from_raw(w.raw)
+                    defer std.sys.close_quiet(move client)
+                    assert seen(client) == request
+                } else { assert !answer.is_empty() }
+            }
+
+            let browser = come(mut st, mut poller, m, "GET /x HTTP/1.1\r\nHost: api.lab.localhost\r\n\r\n", false)?
+            defer std.sys.close_quiet(move browser)
+            // This process keeps the browser too until the other one has it.
+            assert callers_coming(st.web) == 1
+            let .Some(taken) = take_socket(inbox.borrow().raw_fd()) else { fail std.sys.io_of(std.os.EINVAL, dir) }
+            assert web_event(mut st, mut poller, m, TOK_WEB_BASE, 6) && callers_coming(st.web) == 0
+            assert seen(taken).starts_with("GET /x ") && !is_over(browser.borrow().raw_fd())
+            std.sys.close_quiet(move taken)
+            assert is_over(browser.borrow().raw_fd())
+        }?
+    }
+}
+
+test "a browser waits for news of the guest, and not for ever" {
+    provide { std.sys.Host, VsockConnectSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let m = Machine { dir: "/nowhere/dev", cid: 0, token: "" }
+        let st = DaemonState { web: WebSide { asked_at: 5 } }
+        let browser = come(mut st, mut poller, m, "HEAD / HTTP/1.1\r\nHost: new.dev.localhost\r\n\r\n", false)?
+        sweep_web(mut st, mut poller, m, 6)
+        // It may be on its way to another machine, so this one can fall asleep.
+        assert callers_coming(st.web) == 1 && is_unused(st, 1)
+        st.web.asked_at = 6
+        sweep_web(mut st, mut poller, m, 7)
+        let page = seen(browser)
+        assert callers_coming(st.web) == 0 && page.starts_with("HTTP/1.1 404 ") && page.ends_with("\r\n\r\n")
+        std.sys.close_quiet(move browser)
+
+        let slow = come(mut st, mut poller, m, "GET / HTTP/1.1\r\nHost: new.dev", false)?
+        sweep_web(mut st, mut poller, m, 4 + WEB_TIMEOUT_NS)
+        assert callers_coming(st.web) == 1
+        sweep_web(mut st, mut poller, m, 5 + WEB_TIMEOUT_NS)
+        assert callers_coming(st.web) == 0 && seen(slow).is_empty()
+        std.sys.close_quiet(move slow)
+    }
+}
