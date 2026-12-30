@@ -1,6 +1,10 @@
 /// A machine on a Mac has its network before macOS answers its questions for names. For up to two and a half seconds, macOS still checks whether another
 /// computer uses the network's IPv6 address, and it drops all questions until then. Ubuntu's resolver asks again only after five seconds. So this sends the
 /// questions that got no answer again, just as they were, until macOS answers.
+///
+/// Answers from other computers can get lost too. If packets still came for the machine after its last run, macOS remembers that the way to it leads to the
+/// router at home, and sends the first answers of the new run there, often for several seconds. An answer for another address of the network makes macOS
+/// look up the way again. So three pings from such addresses go out with the first question. They end at the first routers behind the Mac.
 namespace agent
 
 const AF_PACKET: i32 = 17
@@ -11,6 +15,7 @@ const FRAME_ADDR_LEN: u32 = 20
 const ETHERNET: u16 = 1
 const OUTGOING: u8 = 4
 const IPV4: u16 = 0x0800
+const ICMP: u8 = 1
 const UDP: u8 = 17
 const NAME_PORT: u16 = 53
 const MAX_FRAME: u64 = 2048
@@ -18,6 +23,8 @@ const MAX_QUESTIONS: u64 = 256
 const ASK_AGAIN_NS: u64 = 100_000_000
 const LOOK_NS: u64 = 20_000_000
 const LOOKUPS_NS: u64 = 10 * SECOND
+/// 192.0.2.1 is an address for examples, which no computer has.
+const NOBODY: u32 = 0xc000_0201
 const LOOKUPS_FILE: str = "/etc/systemd/system/vial-lookups.service"
 const LOOKUPS_BODY: str = r#"[Unit]
 Description=Vial repeats lost lookups
@@ -74,6 +81,9 @@ struct Lookups {
     waiting: Vec<Question> = []
     repeats: u64 = 0
     answered: bool = false
+    // The pings that still have to go out, and the network cards that have sent theirs.
+    pings: Vec<Frame> = []
+    pinged: Vec<i32> = []
 }
 
 /// Reads a question to a name server, or an answer from one. The other value is true for a question.
@@ -97,6 +107,27 @@ fn without_checksum(frame: [u8]) -> Vec<u8> {
     own
 }
 
+/// The checksum of a header whose own field for it holds a zero.
+fn header_sum(header: [u8]) -> u16 {
+    let sum: u32 = 0
+    for i in 0..header.len / 2 { sum += std.bytes.load_u16_be(header, i * 2).to_u32() }
+    let once = (sum & 0xffff) + (sum >> 16)
+    (0xffff - (once & 0xffff) - (once >> 16)).to_u16()
+}
+
+/// A ping that ends after `steps` steps, from another address of the network that a question came from.
+fn ping(question: [u8], steps: u8) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    out.push_bytes(question[0..14])
+    out.push_bytes([0x45, 0, 0, 28, 0, 0, 0, 0, steps, ICMP, 0, 0])
+    out.push_u32_be(std.bytes.load_u32_be(question, 26) & 0xffff_ff00 | (250 + steps.to_u32()))
+    out.push_u32_be(NOBODY)
+    out.push_bytes([8, 0, 0, 0, 0, steps, 0, 1])
+    out.put_u16_be(24, header_sum(out.view_range(14, 34)))
+    out.put_u16_be(36, header_sum(out.view_range(34, 42)))
+    out.into_vec()
+}
+
 /// Once a server has answered one question, it answers all, so its others go out for the last time.
 fn Lookups.take(mut l: Lookups, from: FrameAddr, frame: [u8], now: u64) {
     let .Some((lookup, asks)) = lookup_in(frame) else { return }
@@ -107,20 +138,24 @@ fn Lookups.take(mut l: Lookups, from: FrameAddr, frame: [u8], now: u64) {
         for q in mut l.waiting { if q.lookup.server == lookup.server { q.last = true } }
     }
     if asks && !known && from.way == OUTGOING && from.kind == ETHERNET && l.waiting.len() < MAX_QUESTIONS {
+        if !l.pinged.contains(from.card) {
+            for steps in [2u8, 3, 4] { l.pings.push(Frame { card: from.card, bytes: ping(frame, steps) }) }
+            l.pinged.push(from.card)
+        }
         l.waiting.push(Question { lookup, frame: Frame { card: from.card, bytes: without_checksum(frame) }, next: now + ASK_AGAIN_NS })
     }
 }
 
 /// The questions that have to go out again now.
 fn Lookups.due(mut l: Lookups, now: u64) -> Vec<Frame> {
-    let due: Vec<Frame> = []
+    let due = std.mem.take(mut l.pings)
     for q in mut l.waiting {
         if !q.last && now < q.next { continue }
         q.next = now + ASK_AGAIN_NS
         due.push(q.frame.clone())
+        l.repeats += 1
     }
     l.waiting.retain({ q => !q.last })
-    l.repeats += due.len()
     due
 }
 
