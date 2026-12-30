@@ -3,27 +3,25 @@ namespace vial
 const QMP_TIMEOUT_NS: u64 = 2_000_000_000
 
 /// Gives QEMU one command and answers with what it says to that. The connection lasts only for this command, because QEMU serves one at a time, and
-/// `vial stop` needs one too.
-fn qmp_ask(sock_path: str, command: str) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
+/// `vial stop` needs one too. News can come at any time, even before the greeting, and so can the answer to a client that did not wait for it. QEMU repeats
+/// the id of a command in the answer, so only a line with this id counts.
+fn qmp_ask(sock_path: str, command: str, patience: u64) -> Option<str> needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
     let fd = (try std.sys.Unix.connect(sock_path)).ok()?
     defer std.sys.close_quiet(move fd)
-    vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS)?
+    let id = "\"id\": ${std.sys.Clock.now()}"
     let answer = ""
-    for line in ["{\"execute\":\"qmp_capabilities\"}", command.clone()] {
-        (try std.sys.Net.send(fd, std.bytes.of_str("$line\n").view_of())).ok()?
-        answer = vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS)?
-        while answer.starts_with(QMP_EVENT) { answer = vm.read_line_timeout(fd, 8192, QMP_TIMEOUT_NS)? }
+    for line in ["{$id,\"execute\":\"qmp_capabilities\"}\n", "{$id,${command[1..command.len()]}\n"] {
+        (try std.sys.Net.send(fd, std.bytes.of_str(line).view_of())).ok()?
+        answer = vm.read_line_timeout(fd, 8192, patience)?
+        while !answer.contains(id) { answer = vm.read_line_timeout(fd, 8192, patience)? }
     }
     .Some(answer)
 }
 
-/// Every event starts with its time, and no answer does.
-const QMP_EVENT: str = "{\"timestamp\""
-
 fn qmp_powerdown(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
-    (qmp_ask(sock_path, "{\"execute\":\"system_powerdown\"}") ?? "").contains("\"return\"")
+    (qmp_ask(sock_path, "{\"execute\":\"system_powerdown\"}", QMP_TIMEOUT_NS) ?? "").contains("\"return\"")
 }
 
 fn qmp_quit(sock_path: str) -> bool needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Clock } {
-    (qmp_ask(sock_path, "{\"execute\":\"quit\"}") ?? "").contains("\"return\"")
+    (qmp_ask(sock_path, "{\"execute\":\"quit\"}", QMP_TIMEOUT_NS) ?? "").contains("\"return\"")
 }

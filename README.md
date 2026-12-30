@@ -155,7 +155,7 @@ Vial comes with a skill that teaches coding agents to work this way. Link it onc
 	ln -sfn "$(./vial skill)" ~/.claude/skills/vial
 	ln -sfn "$(./vial skill)" ~/.agents/skills/vial
 
-The source can keep running. It holds back disk writes for a fraction of a second, and then the copy starts the same containers in the same order. The copy starts as if its power had failed at that moment, so a database first repairs itself from its log. On Btrfs, APFS, and other file systems that share data between files, the copy uses disk space only for what changes later. On ext4, Vial copies the whole disk while the source works.
+The source can keep running. It holds back disk writes for a fraction of a second, and then the copy starts the same containers in the same order. The copy starts as if its power had failed at that moment, so a database first repairs itself from its log. On Btrfs, APFS, and other file systems that share data between files, the copy uses disk space only for what changes later. On ext4, Vial copies the whole disk while the source works. If your disk is slow, writes in the source can take several seconds meanwhile.
 
 A copy differs from its source in some ways:
 
