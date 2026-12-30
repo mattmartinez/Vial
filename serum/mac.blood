@@ -29,6 +29,9 @@ priv const TRACK_POINTER: u64 = 0x283
 priv const BEHAVIOR_TRANSIENT: i64 = 1
 priv const EDGE_BOTTOM: u64 = 1
 priv const OCCLUSION_VISIBLE: u64 = 2
+priv const STYLE_BORDERLESS: u64 = 0
+priv const BACKING_BUFFERED: u64 = 2
+priv const LEVEL_MENU_BAR: i64 = 25
 
 /// The icon's size in points.
 priv const ICON_W: f64 = 15.0
@@ -51,9 +54,49 @@ priv enum MacEvent {
     Menu
     Open
     Quit
+    Screens
     Window { e: WinEvent }
     /// A screen reader moved to the part with this address, or pressed it.
     Part { raw: i64, press: bool }
+}
+
+/// What the last press of the mouse button on the icon is for. The press alone closes an open popover, and AppKit reports the click later.
+@derive(Copy, Eq)
+priv enum Press {
+    /// The popover was closed, so the click opens it.
+    Nothing
+    Close
+    /// The popover was open on another display, so the click opens it on this one.
+    Move
+}
+
+/// A popover, and the view in it that holds the panel.
+@derive(Copy)
+priv struct Popover {
+    obj: NsObj
+    holder: NsObj
+}
+
+priv fn Popover.new(listener: NsObj) -> Popover needs { Cocoa } {
+    let holder = Cocoa.init_frame(Cocoa.alloc(Cocoa.view_class()), cg_rect(PANEL_W, PANEL_H))
+    let controller = Cocoa.new_obj(Cocoa.view_controller_class())
+    Cocoa.set_view(controller, holder)
+    let obj = Cocoa.new_obj(Cocoa.popover_class())
+    Cocoa.set_controller(obj, controller)
+    Cocoa.set_behavior(obj, BEHAVIOR_TRANSIENT)
+    Cocoa.set_appearance(obj, Cocoa.appearance(Cocoa.appearance_class(), ns_string("NSAppearanceNameDarkAqua")))
+    Cocoa.set_delegate(obj, listener)
+    Popover { obj, holder }
+}
+
+/// An unseen window that a popover can hang on. macOS would push a movable one aside when a display comes or goes.
+priv fn anchor_window() -> NsObj needs { Cocoa } {
+    let window = Cocoa.init_window(Cocoa.alloc(Cocoa.window_class()), cg_rect(1.0, 1.0), STYLE_BORDERLESS, BACKING_BUFFERED, false)
+    Cocoa.set_alpha(window, 0.0)
+    Cocoa.ignore_mouse(window, true)
+    Cocoa.set_level(window, LEVEL_MENU_BAR)
+    Cocoa.set_movable(window, false)
+    window
 }
 
 /// The menu bar icon and its popover.
@@ -65,7 +108,15 @@ pub struct Mac {
     voice: Voice
     layer: NsObj
     backdrop: NsObj
-    popover: NsObj
+    popover: Popover
+    /// Takes over when the panel moves to another display, because macOS needs half a second to close a popover.
+    spare: Popover
+    /// Stands where the icon was clicked. While the panel moves, macOS takes the icon back to the first display, and a popover follows the window that it hangs on.
+    anchor: NsObj
+    /// Where the icon was at the last press.
+    clicked: CgRect
+    /// The view that the next popover hangs on, in the icon or in the anchor.
+    hook: NsObj
     menu: NsObj
     mode: NsObj
     space: u64
@@ -74,8 +125,7 @@ pub struct Mac {
     height: f64
     /// The popover's window while it is open.
     window: Option<NsObj>
-    /// Whether the popover was open when the mouse button went down on the icon. That alone closes the popover.
-    pressed_open: bool
+    pressed: Press
     /// Whether the popover just closed, so that the app in front of which it was open gets the keyboard back.
     leaving: bool
 }
@@ -127,21 +177,14 @@ pub fn Mac.open(mut art: Art) -> Option<Mac> needs { Access, Cocoa, Runtime, Gra
     // A screen reader would stop there and have nothing to say.
     Access.set_element(backdrop, false)
 
-    let controller = Cocoa.new_obj(Cocoa.view_controller_class())
-    Cocoa.set_view(controller, view)
-    let popover = Cocoa.new_obj(Cocoa.popover_class())
-    Cocoa.set_controller(popover, controller)
-    Cocoa.set_behavior(popover, BEHAVIOR_TRANSIENT)
-    Cocoa.set_appearance(popover, Cocoa.appearance(Cocoa.appearance_class(), ns_string("NSAppearanceNameDarkAqua")))
-    Cocoa.set_delegate(popover, listener)
     let menu = Cocoa.new_obj(Cocoa.menu_class())
     Cocoa.set_target(Cocoa.add_item(menu, ns_string("Quit Vial"), choose_quit(), ns_string("q")), listener)
     let mode = Cocoa.retain(ns_string("kCFRunLoopDefaultMode"))
-    .Some(Mac { app, item, button, view, voice, layer: Cocoa.layer(view), backdrop, popover, menu, mode, space, surfaces: Surfaces {}, height: PANEL_H, window: .None, pressed_open: false, leaving: false })
+    .Some(Mac { app, item, button, view, voice, layer: Cocoa.layer(view), backdrop, popover: Popover.new(listener), spare: Popover.new(listener), anchor: anchor_window(), clicked: cg_rect(0.0, 0.0), hook: button, menu, mode, space, surfaces: Surfaces {}, height: PANEL_H, window: .None, pressed: .Nothing, leaving: false })
 }
 
 pub fn Mac.close(m: Mac) needs { Cocoa } {
-    if Cocoa.is_shown(m.popover) { Cocoa.close_popover(m.popover, .None) }
+    if Cocoa.is_shown(m.popover.obj) { Cocoa.close_popover(m.popover.obj, .None) }
     Cocoa.remove_item(Cocoa.system_bar(Cocoa.status_bar_class()), m.item)
 }
 
@@ -156,17 +199,32 @@ priv fn Mac.icon_place(m: Mac) -> Option<f64> needs { Cocoa } {
     if is_visible(.Some(bar)) && std.f64.abs(gap) < 1.0 { .Some(at.origin.x) } else { .None }
 }
 
+/// Whether the popover is open on another display than this window.
+priv fn Mac.is_elsewhere(m: Mac, other: Option<NsObj>) -> bool needs { Cocoa } {
+    let .Some(popover) = m.window else { return false }
+    let .Some(window) = other else { return false }
+    let .Some(ours) = Cocoa.screen(popover) else { return false }
+    let .Some(theirs) = Cocoa.screen(window) else { return false }
+    let (a, b) = (Cocoa.frame(ours).origin, Cocoa.frame(theirs).origin)
+    a.x != b.x || a.y != b.y
+}
+
 pub fn Mac.is_in_sight(m: Mac) -> bool needs { Cocoa } { is_visible(m.window) }
 
 pub fn Mac.show(mut m: Mac) needs { Cocoa } {
-    if Cocoa.window(m.button) is .Some(bar) && Cocoa.screen(bar) is .Some(screen) {
+    if Cocoa.window(m.hook) is .Some(bar) && Cocoa.screen(bar) is .Some(screen) {
         let room = Cocoa.visible_frame(screen).size.height - POPOVER_ROOM
         m.height = std.f64.max(MIN_HEIGHT, std.f64.min(PANEL_H, std.f64.floor(room)))
     }
-    Cocoa.set_content_size(m.popover, CgSize { width: PANEL_W, height: m.height })
+    let Popover { obj, holder } = m.popover
+    Cocoa.set_content_size(obj, CgSize { width: PANEL_W, height: m.height })
+    Cocoa.set_frame(holder, cg_rect(PANEL_W, m.height))
+    Cocoa.set_frame(m.view, cg_rect(PANEL_W, m.height))
+    Cocoa.add(holder, m.view)
     // Without this the panel gets no keys until the first click.
     Cocoa.activate(m.app, true)
-    Cocoa.show_popover(m.popover, cg_rect(0.0, 0.0), m.button, EDGE_BOTTOM)
+    Cocoa.show_popover(obj, cg_rect(0.0, 0.0), m.hook, EDGE_BOTTOM)
+    m.hook = m.button
     m.window = Cocoa.window(m.view)
     let .Some(window) = m.window else { return }
     Cocoa.make_key(window)
@@ -178,9 +236,18 @@ pub fn Mac.show(mut m: Mac) needs { Cocoa } {
     }
 }
 
+/// Lets the next popover hang where the icon was clicked.
+priv fn Mac.hang_on_anchor(mut m: Mac) needs { Cocoa } {
+    let .Some(view) = Cocoa.content_view(m.anchor) else { return }
+    Cocoa.place_window(m.anchor, m.clicked, false)
+    Cocoa.order_front(m.anchor)
+    m.hook = view
+}
+
 /// Takes note that the popover closed.
 priv fn Mac.closed(mut m: Mac) needs { Cocoa, Graphics } {
     m.window = .None
+    Cocoa.order_out(m.anchor, .None)
     Cocoa.set_contents(m.layer, 0)
     m.surfaces.drop()
     m.leaving = true
@@ -301,6 +368,7 @@ priv fn Mac.next(mut m: Mac, wait: Option<f64>) -> Vec<MacEvent> needs { Cocoa }
                 SAY_MENU => out.push(.Menu),
                 SAY_QUIT => out.push(.Quit),
                 SAY_REOPEN => out.push(.Open),
+                SAY_SCREENS => out.push(.Screens),
                 SAY_REACH => out.push(.Part { raw: Cocoa.about(event), press: false }),
                 SAY_PRESS => out.push(.Part { raw: Cocoa.about(event), press: true }),
                 _ => (),
@@ -309,7 +377,10 @@ priv fn Mac.next(mut m: Mac, wait: Option<f64>) -> Vec<MacEvent> needs { Cocoa }
         }
         let over = Cocoa.event_window(event)
         // Every display has its own window for the icon, so any window but the popover counts as the icon.
-        if kind == TYPE_LEFT_DOWN { m.pressed_open = m.window.is_some() && over != m.window }
+        if kind == TYPE_LEFT_DOWN {
+            m.pressed = if m.window.is_none() || over == m.window { .Nothing } else if m.is_elsewhere(over) { .Move } else { .Close }
+            if over is .Some(icon) { m.clicked = Cocoa.frame(icon) }
+        }
         let ours = m.window.is_some() && over == m.window
         // AppKit would beep at a key that no view takes.
         if ours && kind == TYPE_KEY_DOWN { type_key(event, mut out) } else {
@@ -349,22 +420,38 @@ priv fn MacApp.show(mut a: MacApp) needs { MacDesktop } {
 }
 
 /// Asks the popover to close. `see_close` does the rest.
-priv fn MacApp.hide(a: MacApp) needs { Cocoa } { if a.mac.window.is_some() { Cocoa.close_popover(a.mac.popover, .None) } }
+priv fn MacApp.hide(a: MacApp) needs { Cocoa } { if a.mac.window.is_some() { Cocoa.close_popover(a.mac.popover.obj, .None) } }
 
 /// Notices that the popover closed, whoever closed it.
 priv fn MacApp.see_close(mut a: MacApp) needs { MacDesktop } {
-    if a.mac.window.is_none() || Cocoa.is_shown(a.mac.popover) { return }
+    if a.mac.window.is_none() || Cocoa.is_shown(a.mac.popover.obj) { return }
     a.mac.closed()
     a.panel.set_visible(false, now_ms())
+}
+
+/// Opens the panel on the display whose icon was clicked, without a wait for the popover on the other one.
+priv fn MacApp.move_here(mut a: MacApp) needs { MacDesktop } {
+    log("opening on the display that was clicked")
+    a.mac.closed()
+    a.panel.set_visible(false, now_ms())
+    let Mac { popover, spare, .. } = a.mac
+    a.mac.popover = spare
+    a.mac.spare = popover
+    a.mac.hang_on_anchor()
+    a.show()
 }
 
 priv fn MacApp.take(mut a: MacApp, what: MacEvent) needs { MacDesktop } {
     a.see_close()
     match what {
         .Toggle => {
-            let was_open = a.mac.pressed_open || a.mac.window.is_some()
-            a.mac.pressed_open = false
-            if was_open { a.hide() } else { a.show() }
+            let press = a.mac.pressed
+            a.mac.pressed = .Nothing
+            match press {
+                .Nothing => if a.mac.window.is_none() { a.show() } else { a.hide() },
+                .Close => a.hide(),
+                .Move => a.move_here(),
+            }
         },
         .Menu => a.mac.show_menu(),
         .Open => a.show(),
@@ -374,6 +461,8 @@ priv fn MacApp.take(mut a: MacApp, what: MacEvent) needs { MacDesktop } {
             a.hide()
             if a.panel.must_finish() { log("waiting for the last command") }
         },
+        // The popover stays where the display was, out of sight, and would still get the keys.
+        .Screens => if a.mac.window is .Some(w) && Cocoa.screen(w).is_none() { a.hide() },
         .Window { e } => {
             // Escape first closes what lies over the panel, and then the popover.
             if e is .Key { sym, .. } && sym == KEY_ESCAPE && !a.panel.form.open && a.panel.error.is_empty() {

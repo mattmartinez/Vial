@@ -33,6 +33,7 @@ pub shareable extern service Cocoa {
     @objc_class("NSViewController") fn view_controller_class() -> NsObj;
     @objc_class("NSTrackingArea") fn tracking_area_class() -> NsObj;
     @objc_class("NSPopover") fn popover_class() -> NsObj;
+    @objc_class("NSWindow") fn window_class() -> NsObj;
     @objc_class("NSAppearance") fn appearance_class() -> NsObj;
     @objc_class("NSMenu") fn menu_class() -> NsObj;
     @objc_class("NSCursor") fn cursor_class() -> NsObj;
@@ -100,6 +101,7 @@ pub shareable extern service Cocoa {
     @objc("bounds") fn bounds(view: NsObj) -> CgRect;
     @objc("setFrame:") fn set_frame(view: NsObj, move frame: CgRect);
     @objc("setAutoresizingMask:") fn set_resizing(view: NsObj, mask: u64);
+    @objc("addSubview:") fn add(view: NsObj, sub: NsObj);
     @objc("addSubview:positioned:relativeTo:") fn add_below(view: NsObj, sub: NsObj, place: i64, other: NsObj);
     @objc("setBoxType:") fn set_box_type(o: NsObj, kind: u64);
     @objc("setBorderWidth:") fn set_border_width(o: NsObj, w: f64);
@@ -117,6 +119,14 @@ pub shareable extern service Cocoa {
     @objc("isShown") fn is_shown(popover: NsObj) -> bool;
     @objc("performClose:") fn close_popover(popover: NsObj, sender: Option<NsObj>);
 
+    @objc("initWithContentRect:styleMask:backing:defer:") fn init_window(o: NsObj, move at: CgRect, style: u64, backing: u64, later: bool) -> NsObj;
+    @objc("setAlphaValue:") fn set_alpha(window: NsObj, alpha: f64);
+    @objc("setIgnoresMouseEvents:") fn ignore_mouse(window: NsObj, on: bool);
+    @objc("setLevel:") fn set_level(window: NsObj, level: i64);
+    @objc("setMovable:") fn set_movable(window: NsObj, on: bool);
+    @objc("setFrame:display:") fn place_window(window: NsObj, move at: CgRect, draw: bool);
+    @objc("orderFrontRegardless") fn order_front(window: NsObj);
+    @objc("orderOut:") fn order_out(window: NsObj, sender: Option<NsObj>);
     @objc("window") fn window(view: NsObj) -> Option<NsObj>;
     @objc("screen") fn screen(window: NsObj) -> Option<NsObj>;
     @objc("frame") fn frame(o: NsObj) -> CgRect;
@@ -142,6 +152,7 @@ pub shareable extern service Cocoa {
     @c_symbol("vial_icon_pressed") fn pressed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
     @c_symbol("vial_quit_chosen") fn quit_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
     @c_symbol("vial_popover_closed") fn closed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
+    @c_symbol("vial_screens_changed") fn screens_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
     @c_symbol("vial_reopened") fn reopened_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64, u8) -> u8>;
 }
 
@@ -184,6 +195,7 @@ pub const SAY_REOPEN: i16 = 5
 pub const SAY_ANSWER: i16 = 6
 pub const SAY_REACH: i16 = 7
 pub const SAY_PRESS: i16 = 8
+pub const SAY_SCREENS: i16 = 9
 
 /// Leaves a message in the event queue. Callbacks have no state of their own, and any thread may do this.
 pub fn say(what: i16) needs { Cocoa, Runtime } { post_message(what, 0) }
@@ -213,6 +225,10 @@ pub fn on_quit_chosen(this: std.ffi.Ptr<u8>, cmd: Selector, sender: u64) { provi
 @c_fn("vial_popover_closed")
 pub fn on_popover_closed(this: std.ffi.Ptr<u8>, cmd: Selector, note: u64) { provide { Cocoa, Runtime } { say(SAY_CLOSED) } }
 
+/// macOS says this when a display comes or goes.
+@c_fn("vial_screens_changed")
+pub fn on_screens_changed(this: std.ffi.Ptr<u8>, cmd: Selector, note: u64) { provide { Cocoa, Runtime } { say(SAY_SCREENS) } }
+
 /// macOS asks this when the user opens the app again. The answer is that Vial does the rest itself.
 @c_fn("vial_reopened")
 pub fn on_reopened(this: std.ffi.Ptr<u8>, cmd: Selector, app: u64, visible: u8) -> u8 {
@@ -232,6 +248,7 @@ pub fn listener() -> Option<NsObj> needs { Cocoa, Runtime } {
     let made = Runtime.add_action(cls, press_icon(), Cocoa.pressed_cb(), action)
         && Runtime.add_action(cls, choose_quit(), Cocoa.quit_cb(), action)
         && Runtime.add_action(cls, Runtime.selector(c"popoverDidClose:"), Cocoa.closed_cb(), action)
+        && Runtime.add_action(cls, Runtime.selector(c"applicationDidChangeScreenParameters:"), Cocoa.screens_cb(), action)
         && Runtime.add_question(cls, Runtime.selector(c"applicationShouldHandleReopen:hasVisibleWindows:"), Cocoa.reopened_cb(), question)
     if !made { return .None }
     Runtime.register_class(cls)

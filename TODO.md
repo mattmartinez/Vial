@@ -2,7 +2,6 @@
 
 ## Any time
 
-- [ ] Test a second display on macOS. The automatic tests do not cover it.
 - [ ] Notarize the macOS app, so that a copy from a browser opens.
 - [ ] Submit `vial-vm-bin` to the Arch User Repository.
 - [ ] Add a Homebrew formula in a tap of our own. Homebrew already has a keyboard tool named `vial`.
