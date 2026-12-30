@@ -253,8 +253,8 @@ agent=vial-agent
 if [ "$(uname -s)" = Darwin ]; then
 	agent=vial-agent.tar
 	tar -tf "$agent" > "$stub/objects"
-	if grep -v '\.o$' "$stub/objects"; then exit 1; fi
-	# The release ships this file, so it must not name the account that built it.
+	# The release ships this file, so it must not name the account or the folder that built it.
+	if grep -v '^[^/]*\.o$' "$stub/objects"; then exit 1; fi
 	if tar -tvf "$agent" | grep -v '^-[rwx-]*  *0 0  *0 '; then exit 1; fi
 fi
 if [ -e "$agent" ]; then
