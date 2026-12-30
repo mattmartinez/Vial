@@ -167,7 +167,7 @@ priv fn Panel.draw_base(mut p: Panel, mut s: Stage) {
     p.vials = []
     p.bars = []
     s.e.c = s.backdrop.clone()
-    if p.log.open { p.draw_log(mut s.e) } else { p.draw_main(mut s.e) }
+    if p.log.open { p.draw_log(mut s.e) } else if p.disk.open { p.draw_disk(mut s.e) } else { p.draw_main(mut s.e) }
     for v in p.vials { if !p.is_moving(v) { p.draw_vial(mut s.e, v) } }
     s.e.c.unclip()
     let main = std.mem.take(mut p.parts)
@@ -231,7 +231,12 @@ priv fn Panel.draw_main(mut p: Panel, mut e: Easel) {
         let below = p.draw_rack(mut e, top)
         p.draw_details(mut e, below)
     }
-    p.main_room = std.f64.max(0.0, bottom - top - p.main().h)
+    p.end_main(mut e, bottom - top)
+}
+
+/// Takes note of how far the main part scrolls, now that its height is known.
+priv fn Panel.end_main(mut p: Panel, mut e: Easel, full: f64) {
+    p.main_room = std.f64.max(0.0, full - p.main().h)
     if p.main_scroll > p.main_room {
         p.main_scroll = p.main_room
         p.dirty = true
@@ -335,12 +340,20 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
         ("Disk", q.storage, q.disk, "${gib(q.storage)} / ${gib(q.disk)} GiB"),
     ]
     for t in stats {
+        let opens = t.0 == "Disk" && q.is_on()
+        let link = if opens && p.is_hot(.Disk) { HOT } else { TEXT }
         e.put(ROW, t.0, LEFT, y + 14.5, SOFT)
-        let value = e.put_right(ROW, if q.sampled { t.3.clone() } else { "—" }, RIGHT, y + 14.5, TEXT)
-        p.tell(t.0, "${t.0} ${if q.sampled { t.3.replace("/", "of") } else { "unknown" }}", Rect { x: LEFT, y, w: wide, h: 30.0 })
+        let value = e.put_right(ROW, if q.sampled { t.3.clone() } else { "—" }, RIGHT, y + 14.5, link)
+        p.tell(t.0, "${t.0} ${if q.sampled { t.3.replace("/", "of") } else { "unknown" }}", Rect { x: LEFT, y, w: if opens { wide - value - 6.0 } else { wide }, h: 30.0 })
         let bar = Rect { x: LEFT + 68.0, y: y + 10.5, w: wide - 78.0 - std.f64.max(value, 108.0), h: 8.0 }
         p.draw_bar(mut e, bar, if q.sampled { percent(t.1, t.2) } else { 0 }, t.0, q.cpu)
         e.rule(Rect { x: LEFT, y, w: wide, h: 30.0 }, ROW_LINE)
+        if opens {
+            let text = Rect { x: RIGHT - value, y: y + 6.5, w: value, h: 17.0 }
+            draw_link_line(mut e, text, link)
+            p.ring_around(mut e, text, 3.0, .Disk)
+            p.offer(Spot { at: Rect { h: 30.0, y, ..text }, clip: p.main(), target: .Disk, tip: "Click to see what fills the disk.", enabled: !p.busy }, "What fills the disk")
+        }
         y += 30.0
     }
     if !q.warning.is_empty() {
@@ -376,6 +389,9 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     }
     y
 }
+
+/// The line below a text that opens something.
+priv fn draw_link_line(mut e: Easel, text: Rect, color: u32) { e.fill(Rect { x: text.x, y: text.y + 14.5, w: text.w, h: 1.0 }, 0.0, color & 0xffffff70) }
 
 /// The small button at the end of a row that starts or stops what the row names.
 priv fn Panel.draw_switch(mut p: Panel, mut e: Easel, me: Target, name: str, on: bool, mid: f64) {
@@ -423,7 +439,7 @@ priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: 
     let used = e.put_right(ROW, ports, RIGHT - 34.0, mid, link)
     if !c.url.is_empty() {
         let text = Rect { x: RIGHT - 34.0 - used, y: mid - 8.0, w: used, h: 17.0 }
-        e.fill(Rect { x: text.x, y: mid + 6.5, w: used, h: 1.0 }, 0.0, link & 0xffffff70)
+        draw_link_line(mut e, text, link)
         p.ring_around(mut e, text, 3.0, web)
     }
     let vein = Rect { x: RIGHT - 34.0 - ports_w - 64.0, y: mid - 3.0, w: 54.0, h: 6.0 }
@@ -478,9 +494,103 @@ priv fn Panel.draw_log(mut p: Panel, mut e: Easel) {
 priv fn Panel.draw_log_note(mut p: Panel, mut e: Easel, view: Rect) {
     let failed = !p.log.problem.is_empty()
     let text = if failed { p.log.problem.clone() } else if p.log.loaded { "No output yet." } else { "Reading the log…" }
-    let lines = e.wrap(SMALL, text, view.w)
-    for i in 0..lines.len() { e.put(SMALL, lines[i], LEFT, view.y + 8.5 + i.to_f64() * 17.0, if failed { ALERT } else { MUTED }) }
-    p.tell("log note", text, Rect { x: LEFT, y: view.y, w: view.w, h: lines.len().to_f64() * 17.0 })
+    let _ = p.draw_remark(mut e, "log note", text, view.y, failed)
+}
+
+/// A text across the window. Returns where it ends.
+priv fn Panel.draw_remark(mut p: Panel, mut e: Easel, key: str, text: str, y: f64, failed: bool) -> f64 {
+    let lines = e.wrap(SMALL, text, RIGHT - LEFT)
+    for i in 0..lines.len() { e.put(SMALL, lines[i], LEFT, y + 8.5 + i.to_f64() * 17.0, if failed { ALERT } else { MUTED }) }
+    let at = Rect { x: LEFT, y, w: RIGHT - LEFT, h: lines.len().to_f64() * 17.0 }
+    p.tell(key, text, at)
+    at.bottom()
+}
+
+/// What fills the disk of a machine, in place of the machines.
+priv fn Panel.draw_disk(mut p: Panel, mut e: Easel) {
+    let .Some(q) = p.current() else { return }
+    p.rack = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    e.clip(p.main())
+    let top = MAIN_TOP - p.main_scroll
+    let head = Rect { x: LEFT, y: top, w: RIGHT - LEFT, h: 35.0 }
+    let name = "Disk of ${q.name}"
+    let level = if q.sampled { "${gib(q.storage)} / ${gib(q.disk)} GiB" } else { q.state.clone() }
+    let used = e.put_right(SMALL, level, RIGHT, top + 17.3, TEXT)
+    e.put(BODY, e.fit(BODY, name, head.w - used - 10.0), LEFT, top + 17.3, TEXT)
+    p.spots.push(Spot { at: head, clip: p.main(), target: .Nothing, tip: "$name · $level" })
+    p.tell("disk head", "$name, ${level.replace("/", "of")}", head)
+    p.draw_bar(mut e, Rect { x: LEFT, y: head.bottom() + 2.0, w: head.w, h: 8.0 }, if q.sampled { percent(q.storage, q.disk) } else { 0 }, "Disk", q.cpu)
+    let y = head.bottom() + 20.0
+    if !p.disk.problem.is_empty() { y = p.draw_remark(mut e, "disk note", p.disk.problem.clone(), y, true) + 8.0 } else if !p.disk.loaded { y = p.draw_remark(mut e, "disk note", "Reading the disk…", y, false) }
+    for i in 0..p.disk.rows.len() { y = p.draw_stored(mut e, i, y, q.is_on()) }
+    p.end_main(mut e, y - top + 4.0)
+}
+
+/// One row of the disk's page, with a bin if it can go. Returns where the next one starts.
+priv fn Panel.draw_stored(mut p: Panel, mut e: Easel, i: u64, y: f64, on: bool) -> f64 {
+    let r = p.disk.rows[i].clone()
+    let (name, size) = p.disk.words(i)
+    let listed = r.kind == "image" || r.kind == "volume"
+    let unused = r.users.is_empty()
+    let me: Target = .Bin { index: i }
+    let can_go = on && p.disk.can_go(i)
+    let asks = can_go && p.disk.asked == r.key()
+    let mid = y + 15.5
+    let row = Rect { x: LEFT, y, w: RIGHT - LEFT - 30.0, h: 30.0 }
+    if asks {
+        let box = Rect { x: LEFT - 7.0, y: y + 1.0, w: RIGHT - LEFT + 14.0, h: 58.0 }
+        e.fill(box, 7.0, 0x2b121aff)
+        e.outline(box, 7.0, FRAME)
+    } else if i == 0 || p.disk.asked != p.disk.rows[i - 1].key() {
+        e.rule(Rect { x: LEFT, y, w: RIGHT - LEFT, h: 1.0 }, ROW_LINE)
+    }
+    let used = e.put_right(if listed { ROW } else { SMALL }, size, RIGHT - 34.0, mid, if listed && !unused { DIM } else { SOFT })
+    let room = row.w - used - 32.0
+    if listed {
+        e.signal(LEFT, mid, !unused)
+        e.put(ROW, fit_name(e, name, room), LEFT + 18.0, mid, if unused { MUTED } else { TEXT })
+        p.spots.push(Spot { at: row, clip: p.main(), target: .Nothing, tip: "${r.name}\n${r.usage()}" })
+        p.tell(r.key(), "${if r.kind == "image" { "Image" } else { "Volume" }} ${r.name}, $size. ${r.usage()}", row)
+    } else {
+        e.put(SMALL, name, LEFT, mid, DIM)
+        p.tell(r.key(), if size.is_empty() { name } else { "$name, $size" }, row)
+    }
+    if can_go {
+        let at = Rect { x: RIGHT - 24.0, y: mid - 12.0, w: 24.0, h: 24.0 }
+        let what = match r.kind { "images" => "all unused images", "cache" => "the build cache", _ => r.name.clone() }
+        e.icon(.Bin, at.cx(), at.cy(), 16.0, if asks || p.is_hot(me) { RING } else { 0x9e878dff })
+        p.ring_around(mut e, at.grow(-3.0), 3.0, me)
+        p.offer(Spot { at, clip: p.main(), target: me, tip: "remove $what", enabled: !p.busy }, "Remove $what")
+    }
+    if !asks { return y + 30.0 }
+    e.put(SMALL, p.disk.price(i), LEFT, y + 43.0, ALERT)
+    p.tell("price", p.disk.price(i), Rect { x: LEFT, y: y + 30.0, w: row.w - 80.0, h: 28.0 })
+    p.draw_word(mut e, "Keep", RIGHT - 56.0, y + 43.0, .Keep, SOFT)
+    p.draw_word(mut e, "Remove", RIGHT + 6.0, y + 43.0, .Remove, HOT)
+    y + 60.0
+}
+
+/// A word that takes clicks, which ends at `right`.
+priv fn Panel.draw_word(mut p: Panel, mut e: Easel, word: str, right: f64, mid: f64, me: Target, color: u32) {
+    let w = e.width(SMALL, word) + 12.0
+    let at = Rect { x: right - w, y: mid - 14.0, w, h: 30.0 }
+    e.put(SMALL, word, at.x + 6.0, mid, if p.is_hot(me) { TEXT } else { color })
+    p.ring_around(mut e, Rect { x: at.x + 3.0, y: mid - 9.0, w: w - 6.0, h: 18.0 }, 3.0, me)
+    p.offer(Spot { at, clip: p.main(), target: me, enabled: !p.busy }, word)
+}
+
+/// The end of a long image name says more than its registry, so the front of it goes first. All names go with an image, so this counts those that find no
+/// place.
+fn fit_name(e: Easel, name: str, room: f64) -> str {
+    if e.width(ROW, name) <= room { return name.clone() }
+    let names = name.split(", ")
+    let more = if names.len() > 1 { " +${names.len() - 1}" } else { "" }
+    let parts = names[0].split("/")
+    for i in 0..parts.len() {
+        let short = "${if i > 0 { "…/" } else { "" }}${std.text.join(parts.slice(i, parts.len()), "/")}$more"
+        if e.width(ROW, short) <= room { return short }
+    }
+    "${e.fit(ROW, parts[parts.len() - 1], room - e.width(ROW, more))}$more"
 }
 
 /// The rows in view, whatever the scrolling leaves of the first one.
@@ -541,8 +651,9 @@ priv fn Panel.draw_footer(mut p: Panel, mut e: Easel) {
     e.slope(bar, 0.0, 95.0, 0x1e0e13ff, 0x140d10ff, 1.0)
     e.fill(Rect { x: bar.x, y: bar.y, w: bar.w, h: 1.0 }, 0.0, 0x412029ff)
     let y = bar.y + 13.0
-    if p.log.open {
+    if p.log.open || p.disk.open {
         p.draw_button(mut e, LEFT, y, .None, "Back", .Back, false, true)
+        if p.disk.open { return }
         let .Some(i) = p.log_index() else { return }
         let on = p.log_state().0
         let label = if on { "Stop container" } else { "Start container" }

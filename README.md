@@ -23,6 +23,8 @@ More than three profiles shrink into rows with running machines first. Hover ove
 
 Select the name of a container to read the last 300 lines of its log. While the container runs, new lines appear every two seconds. Scroll with the wheel, the arrow keys, `Page Up`, `Page Down`, `Home`, or `End`. Press `Escape` or select **Back** to return to your machines.
 
+Select the underlined disk usage to see the images, volumes, and build cache of a machine, with the space that each one frees. A red light marks what a container uses. Everything else has a trash icon, which asks before it removes anything. A removed volume takes its data with it. An image that you built shares layers with the build cache, and that part comes back once both are gone.
+
 Press `Tab` to move through the panel in reading order. Press `Space` or `Enter` to use the highlighted item. Orca on Linux and VoiceOver on macOS can read every machine, number, container, button, and text field. They also speak the result of each command.
 
 On Linux, the panel requires a Wayland desktop. The flask requires a bar that shows system tray icons. GNOME requires the AppIndicator extension. Without a tray, closing the window quits the panel. The panel logs to `~/.local/state/vial/panel.log` on Linux and to `~/Library/Logs/vial-panel.log` on macOS.

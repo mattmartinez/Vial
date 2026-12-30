@@ -1,0 +1,84 @@
+namespace vial
+
+const USAGE: str = """
+{"LayersSize":900,"Images":[
+{"Id":"sha256:aaaaaaaaaaaaaaaa","RepoTags":["app:1"],"RepoDigests":["app@sha256:aa"],"Size":500,"SharedSize":100,"Containers":0},
+{"Id":"sha256:bbbbbbbbbbbbbbbb","RepoTags":["db:17","hub/db:17"],"Size":900,"SharedSize":-1,"Containers":2},
+{"Id":"sha256:cccccccccccccccc","RepoTags":null,"RepoDigests":[],"Size":700,"SharedSize":100,"Containers":0},
+{"Id":"sha256:dddddddddddddddd","RepoTags":[],"RepoDigests":["<none>@<none>","tool@sha256:dd"],"Size":-1,"SharedSize":20,"Containers":1}],
+"Volumes":[{"Name":"data","UsageData":{"RefCount":1,"Size":80}},{"Name":"old","UsageData":{"RefCount":0,"Size":30}},{"Name":"nfs","UsageData":null}],
+"BuildCache":null}
+"""
+
+const CONTAINERS_NOW: str = """
+[{"Names":["/api/db","/web"],"ImageID":"sha256:bbbbbbbbbbbbbbbb","Mounts":[{"Type":"volume","Name":"data"},{"Type":"bind","Source":"/old","Destination":"/x"}]},
+{"Names":["/k8s_app_pod-1_shop_u_0"],"ImageID":"sha256:bbbbbbbbbbbbbbbb","Mounts":[]},
+{"Names":["/k8s_POD_dns_kube-system_u_0"],"ImageID":"sha256:dddddddddddddddd","Mounts":null},
+{"Names":["/k8s_dns_dns_kube-system_u_0"],"ImageID":"sha256:dddddddddddddddd"}]
+"""
+
+test "what can go stands in front, the largest on top, and the rest names its containers" {
+    let rows = read_stock(USAGE, CONTAINERS_NOW) ?? []
+    let said = ["${r.kind} ${r.name} ${r.frees} ${std.text.join(r.users, "+")}" for r in rows]
+    assert said == [
+        "image untagged cccccccccccc 600 ", "image app:1 400 ", "image db:17, hub/db:17 900 web+shop/pod-1/app", "image tool@sha256:dd 0 Kubernetes",
+        "volume old 30 ", "volume nfs 0 ", "volume data 80 web", "cache  0 ",
+    ]
+    assert rows[1].id == "sha256:aaaaaaaaaaaaaaaa" && rows[4].id == "old"
+    assert read_stock("{}", "[]") is .Some(empty) && empty.len() == 1
+    for bad in [("", "[]"), ("{\"Images\":[{\"Id\":1}]}", "[]"), (USAGE, "{}"), (USAGE, "")] { assert read_stock(bad.0, bad.1) is .None }
+}
+
+test "the cache frees its own layers and its own copy of those that an image has too" {
+    let rows: [(str, u64, u64); 6] = [
+        ("\"Size\":100,\"Shared\":false,\"Description\":\"\"", 100, 0),
+        ("\"Size\":100,\"Shared\":true,\"Description\":\"[2/3] COPY . /app\"", 50, 100),
+        ("\"Size\":100,\"Shared\":true,\"Description\":\"\"", 0, 100),
+        ("\"Size\":100,\"Shared\":true,\"Description\":\"pulled from docker.io/library/alpine:3\"", 0, 100),
+        ("\"Size\":100,\"Shared\":false,\"InUse\":true", 0, 0),
+        ("\"Size\":-1", 0, 0),
+    ]
+    for r in rows {
+        let cache = (read_stock("{\"BuildCache\":[{${r.0}}]}", "[]") ?? [])[0].clone()
+        assert cache.kind == "cache" && cache.frees == r.1 && cache.shares == r.2
+    }
+}
+
+/// Plays Docker. Returns what Vial makes of the answer, and what it has asked.
+priv fn played(answer: Option<str>) -> (Reply, str) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let (ours, docker) = std.sys.Unix.pair()?
+    defer std.sys.close_quiet(move docker)
+    if answer is .Some(text) {
+        let _ = (try std.sys.Net.send(docker, std.bytes.of_str(text).view_of())).is_ok()
+        let _ = (try std.sys.Net.shutdown_write(docker)).is_ok()
+    }
+    let reply = talk_to_docker(move ours, "DELETE $DOCKER_API/volumes/old", 100_000_000)
+    (reply, vm.read_all_timeout(docker, 1000, 100_000_000) ?? "")
+}
+
+test "Docker's answer comes in one piece, or says why there is none" {
+    provide { std.sys.Host } {
+        let answers: [(Option<str>, u8, str, str); 6] = [
+            (.Some("HTTP/1.0 200 OK\r\nContent-Type: application/json\r\n\r\n[1]\r\n\r\n[2]"), 0, "[1]\r\n\r\n[2]", ""),
+            (.Some("HTTP/1.0 204 No Content\r\n\r\n"), 0, "", ""),
+            (.Some("HTTP/1.0 409 Conflict\r\n\r\n{\"message\":\"volume is in use\"}\n"), 1, "", "volume is in use"),
+            (.Some("HTTP/1.0 500 Internal Server Error\r\n\r\nboom"), 1, "", "Docker answered with status 500."),
+            (.Some(""), 1, "", "Docker stopped before its answer was complete."),
+            (.None, 1, "", "Docker did not answer in time."),
+        ]
+        for a in answers {
+            let (r, asked) = played(a.0)?
+            assert r.code == a.1 && r.out == a.2 && r.err == a.3
+            assert asked == "DELETE /v1.44/volumes/old HTTP/1.0\r\n\r\n"
+        }
+    }
+}
+
+test "the panel can remove only what has a plain name" {
+    let id = "sha256:${"0123456789abcdef".repeat(4)}"
+    for good in [("image", id.clone()), ("volume", "a"), ("volume", "App_db.data-1"), ("images", ""), ("cache", "")] { assert is_removable(good.0, good.1) }
+    for bad in [
+        ("image", ""), ("image", "nginx"), ("image", "sha256:"), ("image", "$id/x"), ("volume", ""), ("volume", ".."), ("volume", "-f"), ("volume", "a/b"),
+        ("volume", "a b"), ("volume", "a\r\n"), ("volumes", ""), ("images", "x"), ("cache", "x"), ("container", "a"),
+    ] { assert !is_removable(bad.0, bad.1) }
+}

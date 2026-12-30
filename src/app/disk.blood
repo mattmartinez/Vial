@@ -1,0 +1,222 @@
+/// What fills the disk of a machine, and what comes back once something is gone. The panel asks for both.
+namespace vial
+
+/// A version of Docker's interface, because the answers of one version keep their form.
+const DOCKER_API: str = "/v1.44"
+/// Docker adds up the files of every volume for its answer, and it deletes them one by one.
+const LOOK_NS: u64 = 60_000_000_000
+const REMOVE_NS: u64 = 600_000_000_000
+const ANSWER_BYTES: u64 = 67_108_864
+const ALL_UNUSED: str = "%7B%22dangling%22%3A%5B%22false%22%5D%7D"
+
+@derive(std.Json)
+struct Stored {
+    // An `image`, a `volume`, or the `cache` of builds.
+    kind: str
+    id: str = ""
+    name: str = ""
+    // The bytes that come back once it is gone.
+    frees: u64 = 0
+    // The containers that use it.
+    users: Vec<str> = []
+    // The bytes in the cache that images hold too.
+    shares: u64 = 0
+}
+
+/// A container uses its image and its volumes.
+struct Use { what: str, by: str }
+
+/// What Docker wrote, or why it refused.
+fn read_answer(text: str) -> Reply {
+    let status = std.text.splitn(text, " ", 3)
+    let parts = std.text.splitn(text, "\r\n\r\n", 2)
+    if status.len() < 3 || parts.len() < 2 { return Reply { code: 1, err: "Docker stopped before its answer was complete." } }
+    if status[1].starts_with("2") { return Reply { code: 0, out: parts[1].clone() } }
+    let said = (try std.json.Cursor.new(std.bytes.of_str(parts[1])).str_or("message", "")).ok() ?? ""
+    Reply { code: 1, err: if said.is_empty() { "Docker answered with status ${status[1]}." } else { said } }
+}
+
+/// Sends one request and waits for the whole answer. With HTTP 1.0 it comes in one piece, and Docker hangs up after it.
+fn talk_to_docker(move fd: std.os.Fd, request: str, wait_ns: u64) -> Reply needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    defer std.sys.close_quiet(move fd)
+    let sent = (try std.sys.Net.send(fd, std.bytes.of_str("$request HTTP/1.0\r\n\r\n").view_of())).is_ok()
+    let answer: Option<str> = if sent { vm.read_all_timeout(fd, ANSWER_BYTES, wait_ns) } else { .None }
+    if answer is .Some(text) { read_answer(text) } else { Reply { code: 1, err: "Docker did not answer in time." } }
+}
+
+/// Asks Docker itself, because the docker command would clear the cache of whatever builder the user has chosen.
+fn ask_docker(p: Profile, method: str, path: str, wait_ns: u64) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let socket = if use_native() { quiet_socket(p, native_dir(p.name)) } else { p.socket.clone() }
+    match try std.sys.Unix.connect(socket.replace("unix://", "")) {
+        .Ok(fd) => talk_to_docker(move fd, "$method $DOCKER_API$path", wait_ns),
+        .Err(e) => Reply { code: 1, err: "Could not reach Docker in ${p.name}. ${e.kind.message()}" },
+    }
+}
+
+fn strings(c: std.json.Cursor, key: str) -> Vec<str> fails { std.json.Bad } {
+    let found: Vec<str> = []
+    let .Some(list) = c.opt_field(key)? else { return found }
+    let rest = list
+    while rest.next_elem()? is .Some(s) { found.push(s.as_str()?) }
+    found
+}
+
+/// A size of Docker's, which is negative while Docker does not know it.
+fn bytes_in(c: std.json.Cursor, key: str) -> u64 fails { std.json.Bad } { std.num.max(c.i64_or(key, 0)?, 0).to_u64() }
+
+/// What to call a container. It has another name below each container that links to it, and only its own one has no slash inside.
+fn caller(names: Vec<str>) -> str {
+    for n in names {
+        let parts = n.split("/")
+        if parts.len() == 2 && !shown_name(parts[1]).is_empty() { return shown_name(parts[1]) }
+    }
+    "Kubernetes"
+}
+
+fn read_uses(text: str) -> Vec<Use> fails { std.json.Bad } {
+    let uses: Vec<Use> = []
+    let containers = std.json.Cursor.new(std.bytes.of_str(text))
+    while containers.next_elem()? is .Some(c) {
+        let by = caller(strings(c, "Names")?)
+        uses.push(Use { what: c.str_or("ImageID", "")?, by: by.clone() })
+        let .Some(mounts) = c.opt_field("Mounts")? else { continue }
+        let places = mounts
+        while places.next_elem()? is .Some(m) { if m.str_or("Type", "")? == "volume" { uses.push(Use { what: m.str_or("Name", "")?, by: by.clone() }) } }
+    }
+    uses
+}
+
+fn users_of(uses: Vec<Use>, what: str) -> Vec<str> {
+    let found: Vec<str> = []
+    for u in uses { if u.what == what && !found.contains(u.by) { found.push(u.by.clone()) } }
+    found
+}
+
+/// The names of an image. One without any goes by the start of its ID.
+fn image_name(image: std.json.Cursor, id: str) -> str fails { std.json.Bad } {
+    let names = strings(image, "RepoTags")?
+    if names.is_empty() { names = [d.clone() for d in strings(image, "RepoDigests")? if !d.starts_with("<none>")] }
+    let short = id.replace("sha256:", "")
+    if names.is_empty() { "untagged ${short[..std.num.min(short.len(), 12)]}" } else { std.text.join(names, ", ") }
+}
+
+fn read_images(usage: std.json.Cursor, uses: Vec<Use>) -> Vec<Stored> fails { std.json.Bad } {
+    let rows: Vec<Stored> = []
+    let .Some(images) = usage.opt_field("Images")? else { return rows }
+    let rest = images
+    while rest.next_elem()? is .Some(image) {
+        let id = image.str_or("Id", "")?
+        // The layers that another image has too stay with that one.
+        let frees = std.u64.saturating_sub(bytes_in(image, "Size")?, bytes_in(image, "SharedSize")?)
+        rows.push(Stored { kind: "image", id: id.clone(), name: image_name(image, id)?, frees, users: users_of(uses, id) })
+    }
+    in_order(rows)
+}
+
+fn read_volumes(usage: std.json.Cursor, uses: Vec<Use>) -> Vec<Stored> fails { std.json.Bad } {
+    let rows: Vec<Stored> = []
+    let .Some(volumes) = usage.opt_field("Volumes")? else { return rows }
+    let rest = volumes
+    while rest.next_elem()? is .Some(volume) {
+        let name = volume.str_or("Name", "")?
+        let data = volume.opt_field("UsageData")?
+        rows.push(Stored { kind: "volume", id: name.clone(), name: name.clone(), frees: if data is .Some(d) { bytes_in(d, "Size")? } else { 0 }, users: users_of(uses, name) })
+    }
+    in_order(rows)
+}
+
+/// Puts what can go first, and the largest of it on top.
+fn in_order(move rows: Vec<Stored>) -> Vec<Stored> {
+    rows.sort_by { a, b => a.name.cmp(b.name) }
+    rows.sort_by { a, b => b.frees.cmp(a.frees) }
+    let list: Vec<Stored> = []
+    for used in [false, true] { for r in rows { if r.users.is_empty() != used { list.push(r.clone()) } } }
+    list
+}
+
+/// What the cache of builds frees at least. Docker keeps each layer packed and unpacked. An image shares the packed form of a layer that was built here with
+/// the cache, and it has an unpacked one of its own. So the cache's unpacked form comes back too, which is the larger half. A layer that a build pulled is
+/// shared in both forms.
+fn read_cache(usage: std.json.Cursor) -> Stored fails { std.json.Bad } {
+    let row = Stored { kind: "cache" }
+    let .Some(records) = usage.opt_field("BuildCache")? else { return row }
+    let rest = records
+    while rest.next_elem()? is .Some(r) {
+        if r.bool_or("InUse", false)? { continue }
+        let size = bytes_in(r, "Size")?
+        let origin = r.str_or("Description", "")?
+        if !r.bool_or("Shared", false)? { row.frees += size; continue }
+        row.shares += size
+        if !origin.is_empty() && !origin.starts_with("pulled from ") { row.frees += size / 2 }
+    }
+    row
+}
+
+/// Puts Docker's answers about its disk and about its containers together.
+fn read_stock(usage: str, containers: str) -> Option<Vec<Stored>> {
+    try {
+        let uses = read_uses(containers)?
+        let c = std.json.Cursor.new(std.bytes.of_str(usage))
+        let rows = read_images(c, uses)?
+        for r in read_volumes(c, uses)? { rows.push(r.clone()) }
+        rows.push(read_cache(c)?)
+        .Some(rows)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Prints what fills the disk. This look neither wakes the machine nor keeps it awake.
+fn print_stock(p: Profile) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if p.state != "Running" { return error("${p.name} is not running.") }
+    let usage = ask_docker(p, "GET", "/system/df?type=image&type=volume&type=build-cache", LOOK_NS)
+    if usage.code != 0 { return finish(usage) }
+    let containers = ask_docker(p, "GET", "/containers/json?all=1", LOOK_NS)
+    if containers.code != 0 { return finish(containers) }
+    let .Some(rows) = read_stock(usage.out, containers.out) else { return error("Could not read Docker's answer.") }
+    say(std.json.encode(rows))
+    0
+}
+
+fn is_image_id(s: str) -> bool { s.starts_with("sha256:") && container_id(s[7..]) }
+
+/// Docker has the same rule for the names of volumes.
+fn is_volume_name(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let plain = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
+        if !plain && (i == 0 || (b != '_' && b != '.' && b != '-')) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Whether the panel may ask to remove this. `images` stands for all images that no container uses.
+fn is_removable(kind: str, id: str) -> bool {
+    match kind {
+        "image" => is_image_id(id),
+        "volume" => is_volume_name(id),
+        "images" | "cache" => id.is_empty(),
+        _ => false,
+    }
+}
+
+/// An image goes with its last name. Docker refuses to take that from one that a container uses.
+fn remove_image(p: Profile, id: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let found = ask_docker(p, "GET", "/images/$id/json", LOOK_NS)
+    if found.code != 0 { return found }
+    let names = (try strings(std.json.Cursor.new(std.bytes.of_str(found.out)), "RepoTags")).ok() ?? []
+    if names.is_empty() { names.push(id.clone()) }
+    for name in names {
+        let gone = ask_docker(p, "DELETE", "/images/$name", REMOVE_NS)
+        if gone.code != 0 { return gone }
+    }
+    Reply { code: 0 }
+}
+
+fn remove_stored(p: Profile, kind: str, id: str) -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    if p.state != "Running" { return error("${p.name} is not running.") }
+    finish(match kind {
+        "image" => remove_image(p, id),
+        "volume" => ask_docker(p, "DELETE", "/volumes/$id", REMOVE_NS),
+        "images" => ask_docker(p, "POST", "/images/prune?filters=$ALL_UNUSED", REMOVE_NS),
+        _ => ask_docker(p, "POST", "/build/prune?all=1", REMOVE_NS),
+    })
+}
