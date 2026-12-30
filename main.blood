@@ -83,6 +83,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.F
         if native_problem(arch) is .Some(msg) { code = error(msg) }
         else { say(if std.os.target() is .MacOs { "Apple virtualization ok" } else { "/dev/kvm and /dev/vhost-vsock ok" }) }
         if check_internet() != 0 { code = 1 }
+        check_names()
     }
     if run(["docker", "compose", "version"], false).code != 0 {
         say("Docker Compose is missing, so docker compose will not work.")
@@ -164,6 +165,8 @@ fn describe(p: Profile) -> str {
         }
         msg.push("\ncontainers   $count running")
         for item in p.containers { msg.push("\n             ${item.name}  ·  ${item.state}  ${item.ports}") }
+        let pages = [item.url.clone() for item in p.containers if !item.url.is_empty()]
+        if !pages.is_empty() { msg.push("\nweb pages    ${std.text.join(pages, "\n             ")}") }
     }
     msg
 }

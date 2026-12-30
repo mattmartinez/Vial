@@ -7,6 +7,8 @@ struct Container {
     state: str
     ports: str
     project: str = ""
+    // The address of its web page, if it has one.
+    url: str = ""
     cpu: u64 = 0
     used: u64 = 0
 }

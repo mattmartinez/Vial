@@ -17,7 +17,7 @@ Run Docker in local Linux virtual machines on macOS and Linux. Vial manages prof
 
 Run `./vial ui` to open the panel and place the Vial flask in your top bar. Click the flask to show or hide the panel. The flask stays in the bar after you close the terminal or the panel. Right-click the flask to quit Vial without stopping your machines.
 
-Each vial holds one profile. The blood level shows the share of memory in use. The blood sloshes harder as processor load rises. A red light marks a running machine. An empty ring marks one that is stopped or asleep. Select a vial to view processor, memory, disk usage, containers, and published ports. Each running container draws a stream of blood that speeds up with its processor use. Hover over a stream to see its exact numbers.
+Each vial holds one profile. The blood level shows the share of memory in use. The blood sloshes harder as processor load rises. A red light marks a running machine. An empty ring marks one that is stopped or asleep. Select a vial to view processor, memory, disk usage, containers, and published ports. Each running container draws a stream of blood that speeds up with its processor use. Hover over a stream to see its exact numbers. Select an underlined port to open the container's page in your browser.
 
 More than three profiles shrink into rows with running machines first. Hover over a small vial to see its full name and memory use. Use **+** to create a profile. Use **SSH** to open a guest shell in your terminal. Use the machine buttons to start, stop, or restart a profile. Use the button beside a container to start or stop it. The containers of a Docker Compose project stand together under its name, with one button for all of them.
 
@@ -125,6 +125,20 @@ A Docker volume is the safest place for the data of a database. On Linux, files 
 
 Run `./vial --help` for all commands. Vial stores profiles in `~/.local/share/vial/vms` or `$VIAL_NATIVE_HOME` and keeps the base disk at `_base/vialbase-1.img`.
 
+## Open web pages by name
+
+Two machines can publish the same port. Your browser reaches each container by its own name, always through port 8425 of your computer.
+
+	./vial docker --profile dev run -d --name web -p 8080:80 nginx:alpine
+	curl http://web.dev.localhost:8425
+
+- `web.dev.localhost:8425` opens the container `web` in the machine `dev`. It also opens the Compose service `web`, if only one project in the machine has such a service.
+- `web.shop.dev.localhost:8425` opens the service `web` of the Compose project `shop`.
+- `9000.dev.localhost:8425` opens port 9000 of the machine, such as a Kubernetes service or the second port of a container.
+- `dev.localhost:8425` lists the pages of a machine, and `localhost:8425` lists all machines.
+
+`vial status` lists these addresses too. The container has to publish a port, and the number of that port does not matter. If it publishes several, the name leads to the one that most likely serves web pages. The names work for HTTP only, and other computers cannot use them. If another program already has port 8425, `vial doctor` says so.
+
 ## Copy a machine
 
 `vial fork` copies a machine with its images, containers, and volumes. Give each coding agent a copy, and your own databases stay as they are.
@@ -145,7 +159,7 @@ A copy differs from its source in some ways:
 
 - It has its own identity, SSH host keys, and token. A Kubernetes cluster in it also gets its own port and kubeconfig.
 - It shares no directories. Pass `--mount` to share some. Containers that need a missing directory stay off.
-- Ports that the source publishes on your computer stay with the source, even while the source is off. To reach such a service in the copy, use `vial docker --profile agent-1 exec`, or publish it under another port. New ports work as usual. Once you delete the source, the copy gets its ports.
+- Ports that the source publishes on your computer stay with the source, even while the source is off. Open the copy's web pages [by name](#open-web-pages-by-name), such as `web.agent-1.localhost:8425`. To reach another service in the copy, use `vial docker --profile agent-1 exec`, or publish it under another port. New ports work as usual. Once you delete the source, the copy gets its ports.
 - It holds every secret of the source, such as passwords and registry logins. A container that acts outside the machine, such as a worker that sends mail, now runs twice.
 
 ## Start a machine at login
@@ -180,7 +194,7 @@ A machine stays awake for as long as one of these is true:
 
 Vial runs [k3s](https://k3s.io) inside the machine. It requires `kubectl` on your computer and 500 MiB of free guest memory.
 
-Kubernetes shares the machine's Docker engine, so pods run local images built with `vial docker`. Tag local images with something other than `latest`, or Kubernetes pulls from a registry. `LoadBalancer` and `NodePort` services answer on `127.0.0.1`. On Linux, unprivileged users cannot bind ports below 1024, so assign port 1024 or higher to `LoadBalancer` services.
+Kubernetes shares the machine's Docker engine, so pods run local images built with `vial docker`. Tag local images with something other than `latest`, or Kubernetes pulls from a registry. `LoadBalancer` and `NodePort` services answer on `127.0.0.1`. On Linux, unprivileged users cannot bind ports below 1024. Give a `LoadBalancer` service port 1024 or higher, or open port 80 as `80.dev.localhost:8425`.
 
 Vial leaves `~/.kube/config` untouched. For tools such as Helm, export the kubeconfig path shown by `vial status dev`.
 

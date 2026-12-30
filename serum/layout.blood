@@ -418,7 +418,14 @@ priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: 
     e.signal(left, mid, on)
     let ports = e.fit(ROW, published(c.ports), (RIGHT - LEFT) * 0.4)
     let ports_w = std.f64.max(58.0, e.width(ROW, ports))
-    e.put_right(ROW, ports, RIGHT - 34.0, mid, MUTED)
+    let web: Target = .Web { index: i }
+    let link = if c.url.is_empty() { MUTED } else if p.is_hot(web) { HOT } else { TEXT }
+    let used = e.put_right(ROW, ports, RIGHT - 34.0, mid, link)
+    if !c.url.is_empty() {
+        let text = Rect { x: RIGHT - 34.0 - used, y: mid - 8.0, w: used, h: 17.0 }
+        e.fill(Rect { x: text.x, y: mid + 6.5, w: used, h: 1.0 }, 0.0, link & 0xffffff70)
+        p.ring_around(mut e, text, 3.0, web)
+    }
     let vein = Rect { x: RIGHT - 34.0 - ports_w - 64.0, y: mid - 3.0, w: 54.0, h: 6.0 }
     p.draw_bar(mut e, vein, if on { 100 } else { 0 }, c.id, c.cpu)
     let log: Target = .Log { index: i }
@@ -433,6 +440,7 @@ priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: 
     for s in tips { p.spots.push(Spot { at: s.0, clip: p.main(), target: .Nothing, tip: s.1.clone() }) }
     p.tell("row ${c.id}", c.spoken(), Rect { x: row.right(), y, w: RIGHT - 30.0 - row.right(), h: 30.0 })
     p.offer(Spot { at: row, clip: p.main(), target: log, tip: "${c.name} · ${c.state}\nClick to see its log.", enabled: !p.busy }, "Log of ${c.name}")
+    if !c.url.is_empty() { p.offer(Spot { at: tips[2].0, clip: p.main(), target: web, tip: "${c.ports}\nClick to open ${c.page()}.", enabled: !p.busy }, "Open ${c.page()}") }
     p.draw_switch(mut e, Target.Container { index: i }, c.name, on, mid)
 }
 

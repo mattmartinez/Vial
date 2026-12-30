@@ -2,10 +2,6 @@
 /// `vm.DOOR`.
 namespace vial
 
-const SOL_SOCKET_DARWIN: i32 = 0xffff
-const DARWIN_SETFD: i32 = 2
-const DARWIN_CLOEXEC: i32 = 1
-const DARWIN_AF_UNIX: i32 = 1
 const DARWIN_NOFILE: i32 = 8
 const DARWIN_USER_INITIATED: u32 = 25
 /// As many files as the two relays can use at most. macOS starts a program with 256.
@@ -15,15 +11,6 @@ const SESSION_TIMEOUT_NS: u64 = 5_000_000_000
 const DOOR_TRIES: u64 = 50
 /// How much a line takes at once. With the 8 KiB that macOS gives it, a large transfer wakes this program for each 8 KiB.
 const LINE_ROOM: i32 = 131_072
-
-/// The path of a socket as Darwin's `struct sockaddr_un`.
-fn unix_address(path: str) -> Vec<u8> {
-    let raw = std.bytes.of_str(path)
-    let all: Vec<u8> = [(raw.len() + 3).to_u8(), DARWIN_AF_UNIX.to_u8()]
-    for b in raw { all.push(b) }
-    all.push(0)
-    all
-}
 
 /// macOS refuses a connection while more than 128 wait to be accepted, so this tries again for a moment.
 fn reach(fd: i32, path: str) needs { VsockConnectSys, std.sys.Clock } fails { std.sys.IoError } {
@@ -39,7 +26,7 @@ fn reach(fd: i32, path: str) needs { VsockConnectSys, std.sys.Clock } fails { st
 /// Connects to a socket in the machine's directory, and sends a request. The answer arrives on the descriptor that this
 /// returns.
 fn request(path: str, text: [u8]) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
-    let raw = try { VsockConnectSys.socket(DARWIN_AF_UNIX, vm.SOCK_STREAM, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
+    let raw = try { VsockConnectSys.socket(AF_UNIX, vm.SOCK_STREAM, 0)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, path) }
     let fd = std.os.from_raw(raw)
     errdefer std.sys.close_quiet(move fd)
     let _ = keep_quiet(raw)
@@ -66,37 +53,17 @@ fn mac_session(dir: str, kind: str) -> std.os.Fd needs { VsockConnectSys, std.sy
     fd
 }
 
-/// Keeps a socket out of other programs that this one starts, and keeps a write to a closed one from ending this program.
-/// Fails if the other end has closed it already.
-fn keep_quiet(raw: i32) -> bool needs { VsockConnectSys } {
-    VsockConnectSys.fcntl(raw, DARWIN_SETFD, DARWIN_CLOEXEC) == 0
-        && VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_NOSIGPIPE, [1], 4) == 0
-}
-
-/// Takes the connection that a message brought. Nothing listens on the port if the other end closed without one.
-fn take_descriptor(from: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
-    let at = VsockConnectSys.malloc(vm.MESSAGE_BYTES)
-    if at == 0 { return .None }
-    defer VsockConnectSys.free(at)
-    let words = vm.descriptor_words(at, 0)
-    let _ = VsockConnectSys.fill(at, words.view_of(), vm.MESSAGE_BYTES)
-    let message = vm.descriptor_message(at)
-    if VsockConnectSys.recvmsg(from.borrow().raw_fd(), mut message, 0) <= 0 { return .None }
-    let _ = VsockConnectSys.read(mut words, at, vm.MESSAGE_BYTES)
-    let .Some(raw) = vm.passed_descriptor(message, words.view_of()) else { return .None }
-    let fd = std.os.from_raw(raw)
-    if keep_quiet(raw) {
-        let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_SNDBUF, [LINE_ROOM], 4)
-        return .Some(fd)
-    }
-    std.sys.close_quiet(move fd)
-    .None
+/// Takes the connection to the guest that a message brought. Nothing listens on the port if the other end closed without one.
+fn take_line(from: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
+    let .Some(line) = take_socket(from.borrow().raw_fd()) else { return .None }
+    let _ = VsockConnectSys.setsockopt(line.borrow().raw_fd(), SOL_SOCKET_DARWIN, std.os.SO_SNDBUF, [LINE_ROOM], 4)
+    .Some(line)
 }
 
 fn mac_connect(dir: str, port: u32) -> std.os.Fd needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
     let answer = knock(dir, port)?
     defer std.sys.close_quiet(move answer)
-    if vm.wait_readable(answer, std.sys.Clock.now() + DOOR_TIMEOUT_NS) && take_descriptor(answer) is .Some(guest) { return guest }
+    if vm.wait_readable(answer, std.sys.Clock.now() + DOOR_TIMEOUT_NS) && take_line(answer) is .Some(guest) { return guest }
     fail std.sys.io_of(std.os.ECONNREFUSED, "port $port of $dir")
 }
 

@@ -1,0 +1,80 @@
+/// Tells the computer which containers there are, and which port of the guest leads to the web page of each.
+namespace agent
+
+/// What web servers in containers usually listen on, the most likely one first.
+const WEB_PORTS: [u64; 8] = [80, 8080, 3000, 8000, 5173, 4200, 5000, 8888]
+/// The ports of programs that a browser cannot talk to, such as databases, and of web servers that take only HTTPS.
+const OTHER_PORTS: [u64; 31] = [
+    21, 22, 25, 53, 110, 143, 389, 443, 465, 587, 993, 995, 1025, 1433, 1521, 1883, 2181, 2379, 3306, 4222, 4317, 5432, 5672, 6379, 6443, 8443, 9042, 9092,
+    11_211, 27_017, 33_060,
+]
+
+/// All containers, and the state of Docker's files about them when this agent has read those.
+struct WebApps {
+    files: str = ""
+    list: Vec<vm.WebApp> = []
+}
+
+/// How well a port of a container fits for a web page. Less is better.
+fn web_rank(port: u64) -> Option<u64> {
+    for i in 0..WEB_PORTS.len() { if WEB_PORTS[i] == port { return .Some(i) } }
+    for other in OTHER_PORTS { if other == port { return .None } }
+    .Some(WEB_PORTS.len() + port)
+}
+
+/// The port of the guest that Docker publishes a container's port on, or 0 if this agent cannot reach it.
+fn outer_port(places: std.json.Cursor) -> u64 fails { std.json.Bad } {
+    if places.kind()? is .Null { return 0 }
+    let rest = places
+    while rest.next_elem()? is .Some(place) {
+        let ip = place.str_or("HostIp", "")?
+        if ip.is_empty() || ip == "0.0.0.0" || ip == "::" || ip == "127.0.0.1" || ip == "::1" { return number(place.str_or("HostPort", "")?) }
+    }
+    0
+}
+
+/// The guest's port for the best of a container's own ports, or 0 if none fits.
+fn web_port(published: std.json.Cursor) -> u16 fails { std.json.Bad } {
+    if published.kind()? is .Null { return 0 }
+    let best = std.u64.MAX
+    let port: u64 = 0
+    let rest = published
+    while rest.next_field()? is .Some(f) {
+        let .Ok(inner) = try std.text.strip_suffix(f.key_str()?, "/tcp") else { continue }
+        let rank = web_rank(number(inner)) ?? best
+        let outer = if rank < best { outer_port(f.value)? } else { 0 }
+        if outer > 0 && outer <= 65_535 { best = rank; port = outer }
+    }
+    port.to_u16()
+}
+
+/// Reads Docker's own file about a container. The ones of Kubernetes have no ports there.
+fn read_app(file: str) -> Option<vm.WebApp> {
+    try {
+        let c = std.json.Cursor.new(std.bytes.of_str(file))
+        let name = c.field("Name")?.as_str()?
+        if name.len() < 2 || name.starts_with("/k8s_") { return .None }
+        let app = vm.WebApp { name: name[1..].clone(), on: c.field("State")?.bool_or("Running", false)?, port: web_port(c.field("NetworkSettings")?.field("Ports")?)? }
+        let .Some(labels) = c.field("Config")?.opt_field("Labels")? else { return .Some(app) }
+        // `docker compose run` makes a container without a number, next to those of the service.
+        app.number = number(labels.str_or("com.docker.compose.container-number", "")?)
+        if app.number > 0 {
+            app.service = labels.str_or("com.docker.compose.service", "")?
+            app.project = labels.str_or("com.docker.compose.project", "")?
+        }
+        .Some(app)
+    } catch { std.json.Bad { .. } => .None }
+}
+
+/// Reads Docker's files again if one of them is new, gone, or different.
+fn refresh_apps(mut apps: WebApps) needs { std.sys.Fs } {
+    let ids = names(CONTAINERS)
+    let files = ""
+    for id in ids {
+        let .Ok(st) = try std.sys.Fs.stat("$CONTAINERS/$id/config.v2.json") else { continue }
+        files.push("$id ${st.inode} ${st.modified.ns}\n")
+    }
+    if files == apps.files { return }
+    apps.files = files
+    apps.list = [app for id in ids if read_app(read("$CONTAINERS/$id/config.v2.json")) is .Some(app)]
+}

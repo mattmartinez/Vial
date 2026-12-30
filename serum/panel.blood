@@ -40,6 +40,7 @@ pub enum Target {
     Vial { index: u64 }
     Container { index: u64 }
     Log { index: u64 }
+    Web { index: u64 }
     Project { index: u64 }
     Back
     Ssh
@@ -177,6 +178,7 @@ pub fn Panel.act(mut p: Panel, move args: Vec<str>) {
         "stop" => "Stopping",
         "restart" => "Restarting",
         "ssh" => "Opening SSH for",
+        "web" => "Opening a page of",
         "container-start" => "Starting a container in",
         "project-start" => "Starting ${args[2]} in",
         "project-stop" => "Stopping ${args[2]} in",
@@ -238,7 +240,7 @@ fn Panel.name_at(p: Panel, t: Target) -> str {
     let i = p.current_index()
     match t {
         .Vial { index } if index < p.profiles.len() => p.profiles[index].name.clone(),
-        .Container { index } | .Log { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
+        .Container { index } | .Log { index } | .Web { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
         .Project { index } if i < p.profiles.len() && index < p.profiles[i].projects().len() => p.profiles[i].projects()[index].clone(),
         _ => "",
     }
@@ -253,7 +255,11 @@ priv fn Panel.follow_name(p: Panel, t: Target, name: str) -> Target {
         for i in 0..q.projects().len() { if q.projects()[i] == name { return .Project { index: i } } }
         return .Nothing
     }
-    for i in 0..q.containers.len() { if q.containers[i].id == name { return if t is .Log { .. } { .Log { index: i } } else { .Container { index: i } } } }
+    for i in 0..q.containers.len() {
+        if q.containers[i].id != name { continue }
+        if t is .Container { .. } { return .Container { index: i } }
+        return if t is .Web { .. } && !q.containers[i].url.is_empty() { .Web { index: i } } else { .Log { index: i } }
+    }
     .Nothing
 }
 
@@ -263,6 +269,7 @@ priv fn Panel.subject(p: Panel, t: Target) -> str {
     if i >= p.profiles.len() { return "" }
     match t {
         .Container { index } if index < p.profiles[i].containers.len() => "${p.profiles[i].containers[index].id} ${p.profiles[i].containers[index].state}",
+        .Web { index } if index < p.profiles[i].containers.len() => p.profiles[i].containers[index].url.clone(),
         .Project { .. } => "${p.name_at(t)} ${p.profiles[i].tally(p.name_at(t)).0 > 0}",
         .Ssh | .Restart | .Power => "${p.profiles[i].name} ${p.profiles[i].state}",
         _ => p.name_at(t),
@@ -540,6 +547,7 @@ priv fn Panel.activate(mut p: Panel, t: Target) -> Effect {
             p.act([if on > 0 { "project-stop" } else { "project-start" }, name, project])
         },
         .Log { index } => { if p.current() is .Some(q) && index < q.containers.len() { p.open_log(name, q.containers[index]) } },
+        .Web { index } => { if p.current() is .Some(q) && index < q.containers.len() { p.act(["web", name, q.containers[index].url.clone()]) } },
         .Back => p.close_log(),
         .Ssh => p.act(["ssh", name]),
         .Restart => p.act(["restart", name]),

@@ -1,0 +1,83 @@
+/// Hands an open socket from one process of Vial to another. The one that takes it has an inbox, which is a socket in its machine's directory. Each message to
+/// an inbox brings one socket, and one end of a pair that says by its end that the socket has arrived.
+namespace vial
+
+const AF_UNIX: i32 = 1
+const SOCK_DGRAM: i32 = 2
+const FD_CLOEXEC: i32 = 1
+const SOL_SOCKET_DARWIN: i32 = 0xffff
+
+/// The path of a socket as `struct sockaddr_un`.
+fn unix_address(path: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(path)
+    let all: Vec<u8> = if std.os.target() is .MacOs { [(raw.len() + 3).to_u8(), AF_UNIX.to_u8()] } else { [AF_UNIX.to_u8(), 0] }
+    for b in raw { all.push(b) }
+    all.push(0)
+    all
+}
+
+/// Keeps a socket out of other programs that this one starts. On macOS, this also keeps a write to a closed socket from ending this program, and it fails if the
+/// other end has closed it already.
+fn keep_quiet(raw: i32) -> bool needs { VsockConnectSys } {
+    VsockConnectSys.fcntl(raw, F_SETFD, FD_CLOEXEC) == 0
+        && (std.os.target() is .Linux || VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, std.os.SO_NOSIGPIPE, [1], 4) == 0)
+}
+
+/// A new socket for messages that never makes this process wait, or none.
+fn message_socket() -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Net, std.sys.Fs } {
+    let .Ok(raw) = try VsockConnectSys.socket(AF_UNIX, SOCK_DGRAM, 0) else { return .None }
+    let fd = std.os.from_raw(raw)
+    if keep_quiet(raw) && (try std.sys.Net.set_nonblocking(fd, true)).is_ok() { return .Some(fd) }
+    std.sys.close_quiet(move fd)
+    .None
+}
+
+fn open_inbox(path: str) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Net, std.sys.Fs } {
+    remove_file_quiet(path)
+    let .Some(inbox) = message_socket() else { return .None }
+    let address = unix_address(path)
+    if VsockConnectSys.bind_path(inbox.borrow().raw_fd(), address.view_of(), address.len().to_u32()) == 0 { return .Some(inbox) }
+    std.sys.close_quiet(move inbox)
+    .None
+}
+
+/// What became of a socket for an inbox. An inbox is full while many come at once. `arrived` ends once the other process has the socket, and until then this one has
+/// to keep it open too. macOS can break a socket on its way if no process has it.
+@derive(Copy, Eq)
+enum Sent { Yes { arrived: i32 }, Full, Nobody }
+
+fn send_socket(raw: i32, inbox: str) -> Sent needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Fs } {
+    let .Some(from) = message_socket() else { return .Full }
+    defer std.sys.close_quiet(move from)
+    let address = unix_address(inbox)
+    if (try VsockConnectSys.connect_path(from.borrow().raw_fd(), address.view_of(), address.len().to_u32())).is_err() { return .Nobody }
+    let at = VsockConnectSys.malloc(vm.MESSAGE_BYTES)
+    if at == 0 { return .Full }
+    defer VsockConnectSys.free(at)
+    let .Ok((arrived, end)) = try std.sys.Unix.pair() else { return .Full }
+    defer std.sys.close_quiet(move end)
+    let _ = VsockConnectSys.fill(at, vm.descriptor_words(at, [raw, end.borrow().raw_fd()]).view_of(), vm.MESSAGE_BYTES)
+    if VsockConnectSys.sendmsg(from.borrow().raw_fd(), vm.descriptor_message(at, 2), 0) > 0 { return .Yes { arrived: std.os.into_raw(move arrived) } }
+    std.sys.close_quiet(move arrived)
+    .Full
+}
+
+/// Takes the socket that the next message brings, or none if there is no message or nothing in it.
+fn take_socket(from: i32) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
+    let at = VsockConnectSys.malloc(vm.MESSAGE_BYTES)
+    if at == 0 { return .None }
+    defer VsockConnectSys.free(at)
+    let words = vm.descriptor_words(at, [])
+    let _ = VsockConnectSys.fill(at, words.view_of(), vm.MESSAGE_BYTES)
+    let message = vm.descriptor_message(at, 2)
+    if VsockConnectSys.recvmsg(from, mut message, 0) <= 0 { return .None }
+    let _ = VsockConnectSys.read(mut words, at, vm.MESSAGE_BYTES)
+    let fds = vm.passed_descriptors(message, words.view_of())
+    if fds.is_empty() { return .None }
+    for end in fds[1..] { std.sys.close_quiet(std.os.from_raw(end)) }
+    let raw = fds[0]
+    let fd = std.os.from_raw(raw)
+    if keep_quiet(raw) { return .Some(fd) }
+    std.sys.close_quiet(move fd)
+    .None
+}

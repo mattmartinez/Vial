@@ -67,6 +67,7 @@ struct ServeState {
     nat_udp: Vec<u16> = []
     udp_before: Vec<vm.UdpSocket> = []
     turn: u64 = 0
+    apps: WebApps = WebApps {}
     known_err: str = ""
     // When something needed this machine last.
     needed_at: u64 = 0
@@ -351,9 +352,10 @@ fn dispatch_pending(
     let udp = vm.merge_ports(vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of()).view_of(), st.nat_udp.view_of())
     let need = use_of(st.before.containers.len(), st.docker_relay.active_count(), ports.len() + udp.len())
     if need is .Some(_) { st.needed_at = now }
-    let reply = if payload == "sleep" { answer_sleep(mut st, need, now) }
-        else { control_reply(payload, st.last, ports.view_of(), udp.view_of(), st.far.on, less(now, st.needed_at) / SECOND) }
-    send_text_and_close(std.os.from_raw(raw), reply)
+    if payload == "sleep" { send_text_and_close(std.os.from_raw(raw), answer_sleep(mut st, need, now)); return }
+    if payload == "status" { refresh_apps(mut st.apps) }
+    let status = vm.AgentStatus { ports: ports, udp: udp, far: st.far.on, idle: less(now, st.needed_at) / SECOND, apps: st.apps.list.clone() }
+    send_text_and_close(std.os.from_raw(raw), control_reply(payload, st.last, status))
 }
 
 fn accept_allowed(ln: std.os.Fd) -> Option<std.os.Fd> needs { std.sys.Net, std.sys.Fs, VsockListenSys } {

@@ -1,0 +1,196 @@
+/// Names for web pages: `web.dev.localhost` is the container `web` of the machine `dev`. Browsers take every name below `localhost` for this computer, so two
+/// machines can publish the same port, and each still has an address of its own.
+namespace vial
+
+/// The keys for VIAL on a telephone.
+const WEB_PORT: u16 = 8425
+const MAX_HEAD: u64 = 16_384
+const MAX_LINKS: u64 = 50
+
+/// The host that a request names, from what has arrived of the request so far.
+@derive(Eq)
+enum Asked { More, Nothing, Host { name: str } }
+
+fn asked_host(head: [u8]) -> Asked {
+    if head.len == 0 || head[0] < 65 || head[0] > 90 { return .Nothing }
+    let lines = std.text.from_utf8_lossy(head).split("\n")
+    // The last piece is a line that is still arriving.
+    for i in 0..lines.len() - 1 {
+        if i == 0 { if lines[0].contains(" HTTP/1.") { continue }; return .Nothing }
+        let .Ok(field) = try std.text.split_once(lines[i], ":") else { return .Nothing }
+        if std.text.ascii_lower_str(field.before) == "host" { return .Host { name: field.after.trim() } }
+    }
+    if head.len < MAX_HEAD { .More } else { .Nothing }
+}
+
+/// A host below `localhost`, taken apart.
+struct WebName {
+    // The machine, or nothing for this computer itself.
+    machine: str = ""
+    // What stands before the machine.
+    inner: str = ""
+    // What the browser needs behind each name, such as `:8425`.
+    port: str = ""
+}
+
+fn is_host(s: str) -> bool {
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !(b >= 97 && b <= 122 || b >= 48 && b <= 57 || b == 45 || b == 46 || b == 95) { return false }
+    }
+    !s.is_empty()
+}
+
+/// Any other host gets nothing, although it leads here too. A page from elsewhere could otherwise point a name of its own at this computer, and read what a
+/// container serves.
+fn web_name(host: str) -> Option<WebName> {
+    let parts = std.text.ascii_lower_str(host).split(":")
+    let port = if parts.len() == 2 { number(parts[1]) } else { 0 }
+    if parts.len() > 2 || (parts.len() == 2 && (port == 0 || port > 65_535)) { return .None }
+    let found = WebName { port: if port == 0 { "" } else { ":$port" } }
+    if parts[0] == "localhost" || parts[0] == "127.0.0.1" { return .Some(found) }
+    let .Ok(below) = try std.text.strip_suffix(parts[0], ".localhost") else { return .None }
+    if !is_host(below) { return .None }
+    match try std.text.rsplit_once(below, ".") {
+        .Ok(cut) => { found.inner = cut.before; found.machine = cut.after },
+        .Err(_) => found.machine = below,
+    }
+    .Some(found)
+}
+
+fn is_only_project(apps: [vm.WebApp], app: vm.WebApp) -> bool {
+    for a in apps { if a.service == app.service && a.project != app.project { return false } }
+    true
+}
+
+/// How a name fits a container: its own name, then `service.project`, then the service alone if no other project has one like it.
+fn name_rank(apps: [vm.WebApp], app: vm.WebApp, name: str) -> Option<u64> {
+    if std.text.ascii_lower_str(app.name) == name { return .Some(0) }
+    if app.service.is_empty() { return .None }
+    let service = std.text.ascii_lower_str(app.service)
+    if "$service.${app.project}" == name { return .Some(1) }
+    if service == name && is_only_project(apps, app) { .Some(2) } else { .None }
+}
+
+/// The container that a name means. A running one goes first, then the one that fits best, then the first of its service.
+fn find_app(apps: [vm.WebApp], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    let least = std.u64.MAX
+    for i in 0..apps.len {
+        let .Some(fit) = name_rank(apps, apps[i], name) else { continue }
+        let rank = (if apps[i].on { 0 } else { 1 << 40 }) + (fit << 32) + std.num.min(apps[i].number, 0xffff_ffff)
+        if rank < least { least = rank; found = .Some(i) }
+    }
+    found
+}
+
+/// What a client of the names gets.
+enum Answer {
+    // More of the request, or a newer report of the guest, may still change the answer.
+    Wait
+    Open { port: u16 }
+    Pass { machine: str }
+    Show { page: WebPage }
+}
+
+/// Finds what a name means in a machine. Anything may stand in front of it, because some web apps have a name for each of their customers.
+fn find_web(apps: [vm.WebApp], ports: [u16], n: WebName, fresh: bool) -> Answer {
+    let rest = n.inner.clone()
+    while !rest.is_empty() {
+        if find_app(apps, rest) is .Some(i) {
+            if apps[i].on && apps[i].port > 0 { return .Open { port: apps[i].port } }
+            return if fresh { .Show { page: closed_page(apps, i, n) } } else { .Wait }
+        }
+        let port = number(rest)
+        if port > 0 && port <= 65_535 && holds(ports, port.to_u16()) { return .Open { port: port.to_u16() } }
+        rest = match try std.text.split_once(rest, ".") { .Ok(cut) => cut.after, .Err(_) => "" }
+    }
+    if n.inner.is_empty() { return .Show { page: machine_page(apps, n) } }
+    if fresh { .Show { page: WebPage { code: "404 Not Found", title: "${n.machine} has no web page called ${n.inner}", ..machine_page(apps, n) } } } else { .Wait }
+}
+
+/// The shortest name that leads to a container, below the one of its machine. Nothing if a browser cannot use it.
+fn app_name(apps: [vm.WebApp], i: u64) -> str {
+    let a = apps[i]
+    if !a.on || a.port == 0 { return "" }
+    for name in [a.service.clone(), "${a.service}.${a.project}", a.name.clone()] {
+        let short = std.text.ascii_lower_str(name)
+        if is_host(short) && find_app(apps, short) == .Some(i) { return short }
+    }
+    ""
+}
+
+fn web_address(apps: [vm.WebApp], i: u64, machine: str) -> str {
+    let name = app_name(apps, i)
+    if name.is_empty() { "" } else { "http://$name.$machine.localhost:$WEB_PORT" }
+}
+
+fn has_pages(apps: [vm.WebApp]) -> bool {
+    for i in 0..apps.len { if !app_name(apps, i).is_empty() { return true } }
+    false
+}
+
+/// Tells for each container of a machine where its web page is.
+fn add_addresses(mut items: Vec<Container>, apps: [vm.WebApp], machine: str) {
+    for item in mut items {
+        for i in 0..apps.len { if apps[i].name == item.name { item.url = web_address(apps, i, machine) } }
+    }
+}
+
+/// A page of Vial's own, in place of one from a container.
+struct WebPage {
+    code: str = "200 OK"
+    title: str = ""
+    text: str = ""
+    // Other addresses, each with a word about it.
+    links: Vec<(str, str)> = []
+}
+
+fn machine_page(apps: [vm.WebApp], n: WebName) -> WebPage {
+    let links: Vec<(str, str)> = []
+    for i in 0..apps.len {
+        let name = app_name(apps, i)
+        if !name.is_empty() { links.push(("$name.${n.machine}.localhost${n.port}", apps[i].name.clone())) }
+    }
+    links.sort_by { a, b => a.0.cmp(b.0) }
+    WebPage { title: "${n.machine}", text: if links.is_empty() { "No running container publishes a port for web pages." } else { "These containers have web pages." }, links }
+}
+
+fn closed_page(apps: [vm.WebApp], i: u64, n: WebName) -> WebPage {
+    let name = apps[i].name.clone()
+    if !apps[i].on { return WebPage { code: "503 Service Unavailable", title: "$name is off", text: "To start it, run vial docker --profile ${n.machine} start $name" } }
+    WebPage { code: "404 Not Found", title: "$name has no web page", text: "It publishes no port that a browser can use. Another port of ${n.machine} opens as 9000.${n.machine}.localhost${n.port}, with its number in front." }
+}
+
+/// Lists the machines, for this computer's own name and for a machine that cannot answer.
+fn machines_page(profiles: Vec<Profile>, n: WebName) -> WebPage {
+    let page = WebPage { title: "Machines", links: [("${p.name}.localhost${n.port}", p.state.clone()) for p in profiles] }
+    if page.links.is_empty() { page.text = "There are none yet. Run vial start." }
+    if n.machine.is_empty() { return page }
+    page.code = "404 Not Found"
+    page.title = "There is no machine called ${n.machine}"
+    for p in profiles {
+        if p.name != n.machine { continue }
+        page.code = "503 Service Unavailable"
+        page.title = "${p.name} does not answer"
+        page.text = if p.state == "Stopped" { "It is off. Run vial start ${p.name}." }
+            else if p.state == ASLEEP { "It is asleep. The next docker command wakes it." }
+            else { "It is still starting, or an older Vial has started it. In that case, run vial restart ${p.name}." }
+    }
+    page
+}
+
+fn html(s: str) -> str { s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;").replace("\"", "&quot;") }
+
+const STYLE: str = "body{margin:12vh auto;max-width:36rem;padding:0 1.5rem;background:#12090b;color:#f2e6e7;font:16px/1.6 system-ui,sans-serif}h1{font-size:1.5rem;color:#ff4856}a{color:#ff9aa2}li{margin:.4rem 0}"
+
+/// The whole answer of the server. A client that asks for the head alone gets no page.
+fn page_text(p: WebPage, whole: bool) -> str {
+    let items = ""
+    for i in 0..std.num.min(p.links.len(), MAX_LINKS) {
+        let (address, note) = p.links[i]
+        items.push("<li><a href=\"http://${html(address)}/\">${html(address)}</a> · ${html(note)}</li>\n")
+    }
+    let body = "<!doctype html>\n<html lang=\"en\">\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width\">\n<title>${html(p.title)}</title>\n<style>$STYLE</style>\n<h1>${html(p.title)}</h1>\n<p>${html(p.text)}</p>\n<ul>\n$items</ul>\n</html>\n"
+    "HTTP/1.1 ${p.code}\r\nServer: Vial\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n${if whole { body } else { "" }}"
+}

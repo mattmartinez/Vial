@@ -84,6 +84,7 @@ struct DaemonState {
     fwd_pool: OutPool = OutPool { tok_base: DAEMON_TOK_FWD_BASE, cap: MAX_FWD_PENDING }
     host: HostSide = HostSide {}
     udp: UdpSide = UdpSide {}
+    web: WebSide = WebSide {}
     boot: str = ""
     // Ports that this computer already uses for something else.
     taken: Vec<str> = []
@@ -163,6 +164,7 @@ fn close_daemon_state(mut st: DaemonState, mut poller: std.sys.Poller) needs { s
     close_host_side(mut st.host, mut poller)
     for slot in mut st.forwards { close_forward(mut poller, mut slot) }
     close_udp(mut st.udp, mut poller)
+    close_web(mut st.web, mut poller)
     if st.docker_relay.active_count() > 0 { st.docker_relay.close_all(mut poller) }
     if st.port_relay.active_count() > 0 { st.port_relay.close_all(mut poller) }
 }
@@ -193,6 +195,9 @@ fn sync_daemon_listeners(mut st: DaemonState, mut poller: std.sys.Poller, doors:
         if !st.forwards[i].active { continue }
         set_listener_armed(mut poller, st.forwards[i].raw, DAEMON_TOK_PORT_BASE + i, want_port, mut st.forwards[i].armed)
     }
+    let want_web = has_web_room(st)
+    set_listener_armed(mut poller, st.web.door, TOK_WEB_DOOR, want_web, mut st.web.door_armed)
+    set_listener_armed(mut poller, st.web.inbox, TOK_WEB_INBOX, want_web, mut st.web.inbox_armed)
     if !want_port && !st.port_paused_logged {
         daemon_log("port forward limit reached; pausing accepts")
         st.port_paused_logged = true
@@ -290,6 +295,9 @@ fn sync_guest_clock(m: Machine, guest_at: u64) needs { std.sys.Clock, std.sys.Ne
 
 struct GuestNews {
     status: vm.AgentStatus
+    asked_at: u64
+    // All ports that programs in the guest listen on, also those that another machine keeps on this computer.
+    ports: Vec<u16>
     // The time at which the guest had nothing against sleep, or none if the machine has to stay awake.
     unused_at: Option<u64> = .None
 }
@@ -321,15 +329,17 @@ fn guest_poller_worker(m: Machine, cfg: NativeConfig, stop_ch: std.sync.Channel<
             .Err(_) => (),
         }
         steer_guest(m, mut steering)
+        let asked_at = std.sys.Clock.now()
         let .Some(raw_json) = native_control_query(m, "status", 2_000_000_000) else { continue }
         let .Some(status) = (try std.json.decode<vm.AgentStatus>(raw_json.trim())).ok() else { continue }
         pause = 1_000_000_000
         sync_guest_clock(m, status.at)
+        let ports = status.ports.clone()
         if port_keeper((try std.path.parent(m.dir)).ok() ?? "", cfg) is .Some(_) {
             status.ports = [port for port in status.ports if !cfg.their_ports.contains(port)]
             status.udp = [port for port in status.udp if !cfg.their_ports.contains(port)]
         }
-        let news = GuestNews { unused_at: may_sleep(m, cfg, status.idle), status }
+        let news = GuestNews { asked_at, ports, unused_at: may_sleep(m, cfg, status.idle), status }
         let _ = std.sync.Channel.try_send(news_ch, news)
     }
 }
@@ -615,13 +625,13 @@ priv fn dispatch_daemon_event(
     doors: Doors,
     ev: std.sys.PollEvent,
     now: u64,
-) -> DaemonEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
+) -> DaemonEvent needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
     if st.docker_relay.handle(mut poller, ev) || st.port_relay.handle(mut poller, ev) { return .Continue }
     let tok = ev.token.raw
     if tok == DAEMON_TOK_SIGNAL {
         return if std.sys.Signals.try_recv(watch)?.is_some() { .Stop } else { .Continue }
     }
-    if host_event(mut st, mut poller, m, tok, now) || udp_event(mut st.udp, mut poller, ev, now) { return .Continue }
+    if host_event(mut st, mut poller, m, tok, now) || udp_event(mut st.udp, mut poller, ev, now) || web_event(mut st, mut poller, m, tok, now) { return .Continue }
     if tok == DAEMON_TOK_CONTROL {
         accept_ctrl_clients(mut st, mut poller, doors.control, now)
     } else if tok == DAEMON_TOK_DOCKER {
@@ -706,6 +716,9 @@ fn take_news(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, news_c
             if is_unused(st, at) { return true }
             stay_awake(m.dir, "a program has just connected to it")
         }
+        st.web.apps = news.status.apps.clone()
+        st.web.ports = news.ports.clone()
+        st.web.asked_at = news.asked_at
         notice_boot(mut st, mut poller, news.status, now)
         reconcile_forwards(mut st, mut poller, news.status.ports.view_of())
         reconcile_udp(mut st, mut poller, m, news.status, now)
@@ -743,6 +756,7 @@ fn daemon_loop(
             if running.ended() is .Some(code) { return .Off { code } }
             limit_console(console, console_limit(), mut told)
             sweep_far(mut st.udp, mut poller, now)
+            sweep_web(mut st, mut poller, m, now)
         }
         let stuck = st.docker_relay.tick(mut poller, now) + st.port_relay.tick(mut poller, now)
         if stuck > 0 { daemon_log("closed connections that one side had left and the other one no longer read: $stuck") }
@@ -766,7 +780,7 @@ fn daemon_loop(
 }
 
 /// Waits while the machine is off, until a program connects to Docker. Answers with none then, or with the end of the daemon.
-fn sleep_loop(m: Machine, watch: std.sys.SignalWatcher, mut poller: std.sys.Poller, doors: Doors) -> Option<LoopEnd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
+fn sleep_loop(m: Machine, watch: std.sys.SignalWatcher, mut poller: std.sys.Poller, doors: Doors) -> Option<LoopEnd> needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, VsockConnectSys } fails { std.sys.IoError } {
     let st = DaemonState {}
     defer close_daemon_state(mut st, mut poller)
     arm_doors(mut st, mut poller, doors, true, true)
@@ -794,7 +808,7 @@ fn sleep_loop(m: Machine, watch: std.sys.SignalWatcher, mut poller: std.sys.Poll
 
 /// What a machine leaves behind when it is off.
 fn cleanup_machine(dir: str) needs { std.sys.Fs } {
-    for file in ["qmp.sock", vm.DOOR, "qemu.meta"] { remove_file_quiet(std.path.join(dir, file)) }
+    for file in ["qmp.sock", vm.DOOR, WEB_INBOX, "qemu.meta"] { remove_file_quiet(std.path.join(dir, file)) }
 }
 
 fn cleanup_daemon_sockets(dir: str) needs { std.sys.Fs } {

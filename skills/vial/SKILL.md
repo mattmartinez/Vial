@@ -27,7 +27,8 @@ The copy gets as much memory and as many processor cores as its source. For a sm
 `localhost` still leads to the user's machine. A port that the source publishes stays with the source, so `localhost:5432` is the user's database and not yours. Check the address before you run a migration, a test suite, or anything else that writes.
 
 - Run the client inside the copy, with `vial docker --profile agent-1 exec` or in a container on the same network.
-- To connect from the computer, publish the service in the copy under a port that the source does not use. For a Compose project, add the port in a second file.
+- Open web pages by name, such as `http://web.agent-1.localhost:8425` for the container or the Compose service `web`. This works although the port stays with the source. `vial status agent-1` lists the addresses.
+- To connect to anything else from the computer, publish the service in the copy under a port that the source does not use. For a Compose project, add the port in a second file.
 
 		services:
 		  db:

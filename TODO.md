@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Open web containers by names such as `web.dev.localhost`, so that two machines can publish the same port.
 - [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
 - [ ] Show containers a changed shared file at once on macOS. Today they can see an old or cut-off version for a few seconds.
@@ -67,8 +66,8 @@ All four programs are in Blood. On Linux they link only libc. On macOS, the pane
 
 Vial makes these calls itself:
 
-- [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel, and in `vial` and `vial-machine` on macOS. Blood's library cannot pass an open file to another program yet.
-- [ ] Replace the calls for `AF_VSOCK`, for terminals in the guest, and for the limit on open files. Blood's library covers none of them yet.
+- [ ] Replace `sendmsg`, `recvmsg`, `malloc`, and `free` in the Linux panel, in `vial`, and in `vial-machine` on macOS. Blood's library cannot pass an open file to another program yet.
+- [ ] Replace the calls for `AF_VSOCK`, for packets and network namespaces in the guest, for terminals there, and for the limit on open files. Blood's library covers none of them yet.
 - [ ] Replace `statvfs` and `fallocate` in the recorder. Blood's library covers neither yet.
 - [ ] Replace the calls of the file server for shared folders on Linux. Blood's library covers only some of them yet, and it cannot share memory with another program.
 

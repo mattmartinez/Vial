@@ -525,6 +525,7 @@ fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, s
     if ps.code == 0 {
         p.containers = parse_containers(ps.out)
         if status is .Some(st) && st.sampled { add_loads(mut p.containers, st.containers) }
+        if status is .Some(st) && has_pages(st.apps) && has_names(p.name) { add_addresses(mut p.containers, st.apps, p.name) }
     } else {
         trouble.push("Docker unavailable. Check the CLI and guest socket.")
     }

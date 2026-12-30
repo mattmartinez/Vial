@@ -304,8 +304,9 @@ fn kept_ports(root: str, cfg: NativeConfig) -> str needs { std.sys.Fs } {
     "${std.text.join(["$port" for port in cfg.their_ports], ", ")} stay with $keeper"
 }
 
-fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
-    let root = native_root()
+fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } { profiles_in(native_root()) }
+
+fn profiles_in(root: str) -> Vec<Profile> needs { std.sys.Fs } {
     let list: Vec<Profile> = []
     for entry in std.sys.Fs.list(root) ?? [] {
         if !valid_name(entry.name) { continue }

@@ -123,5 +123,6 @@ fn fork_profile(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.
     if read_native_config(native_dir(name)) is .Some(made) && !made.their_ports.is_empty() {
         say("Ports of this computer: ${kept_ports(native_root(), made)}")
     }
+    if has_pages(guest_status(name).apps) && has_names(name) { say("Web pages of $name: http://$name.localhost:$WEB_PORT") }
     code
 }
