@@ -1,0 +1,105 @@
+namespace agent
+
+// `vial fork` copies the disk of a machine, and with it everything that tells one machine from another. The copy starts once without a network and with an order
+// for this file. The agent runs before Docker and Kubernetes, so neither ever sees the copy under its old identity.
+const CONSOLE: str = "/dev/hvc0"
+const HOST_FILE: str = "/etc/hostname"
+const MACHINE_ID: str = "/etc/machine-id"
+const NEW_ID: str = "/proc/sys/kernel/random/uuid"
+const SSH_DIR: str = "/etc/ssh"
+const JOURNALS: str = "/var/log/journal"
+const OLD_STATE: [str; 4] = ["/var/lib/docker/engine-id", "/var/lib/systemd/random-seed", RECORD, "$RECORD.old"]
+const CONTAINERS: str = "/var/lib/docker/containers"
+const CLUSTER_CONF: str = "/etc/rancher/k3s/config.yaml"
+const CLUSTER_ACCESS: str = "/var/lib/rancher/k3s/server/cred"
+const CLUSTER_PORT: str = "https-listen-port: "
+
+fn cluster_port(conf: str) -> u64 {
+    for line in conf.lines() {
+        if line.starts_with(CLUSTER_PORT) { return std.num.parse_u64(line[CLUSTER_PORT.len()..line.len()].trim()) ?? 0 }
+    }
+    0
+}
+
+/// The node of the cluster keeps the name that it got in the first machine. Under a new name, it would be a new node without the volumes of the old one.
+fn moved_cluster(conf: str, node: str, order: vm.CopyOrder) -> str {
+    let out = ""
+    let named = false
+    for line in conf.lines() {
+        if line.starts_with("node-name: ") { named = true }
+        if line.starts_with(CLUSTER_PORT) { out.push("$CLUSTER_PORT${order.port}\n") }
+        else if line.starts_with("write-kubeconfig-name: ") { out.push("write-kubeconfig-name: ${order.host}\n") }
+        else { out.push("$line\n") }
+    }
+    if !named { out.push("node-name: $node\n") }
+    out
+}
+
+/// The parts of k3s find each other on the port after its own. It writes that one down in its first start and never again.
+fn move_cluster(node: str, order: vm.CopyOrder) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let conf = read(CLUSTER_CONF)
+    let port = cluster_port(conf)
+    if port == 0 { return }
+    std.sys.Fs.write(CLUSTER_CONF, std.bytes.of_str(moved_cluster(conf, node, order)))?
+    for name in names(CLUSTER_ACCESS) {
+        if !name.ends_with(".kubeconfig") { continue }
+        let path = "$CLUSTER_ACCESS/$name"
+        let moved = read(path).replace("https://127.0.0.1:${port + 1}\n", "https://127.0.0.1:${order.port.to_u64() + 1}\n")
+        std.sys.Fs.write(path, std.bytes.of_str(moved))?
+    }
+}
+
+fn take_identity(order: vm.CopyOrder) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
+    let id = read(NEW_ID).trim().replace("-", "")
+    if id.len() != 32 { fail std.sys.IoError { kind: .Invalid, path: NEW_ID } }
+    move_cluster(read(HOST_FILE).trim(), order)?
+    std.sys.Fs.write(HOST_FILE, std.bytes.of_str("${order.host}\n"))?
+    std.sys.Fs.write(MACHINE_ID, std.bytes.of_str("$id\n"))?
+    let old: Vec<str> = [path.clone() for path in OLD_STATE]
+    for name in names(SSH_DIR) { if name.starts_with("ssh_host_") { old.push("$SSH_DIR/$name") } }
+    for name in names(JOURNALS) { old.push("$JOURNALS/$name") }
+    for path in old { std.sys.Fs.remove_tree(path)? }
+    repair_step(["ssh-keygen", "-A"]) && repair_step(["sync"])
+}
+
+/// The ports in the settings of a container, such as `"HostPort":"8080"`. A container can also name a range, and it gets one port of it.
+fn host_ports(settings: str) -> Vec<str> {
+    let ports: Vec<str> = []
+    let parts = settings.split("\"HostPort\":\"")
+    for i in 1..parts.len() {
+        let ends = [std.num.parse_u64(end) ?? 0 for end in parts[i].split("\"")[0].split("-")]
+        if ends[0] == 0 { continue }
+        for port in ends[0]..=std.num.min(ends[ends.len() - 1], 65_535) { ports.push("$port") }
+    }
+    ports
+}
+
+/// The ports that containers publish under the same number in each start. Docker chooses the other ones anew.
+fn fixed_ports() -> Vec<str> needs { std.sys.Fs } {
+    let ports: Vec<str> = []
+    for id in names(CONTAINERS) {
+        for port in host_ports(read("$CONTAINERS/$id/hostconfig.json")) { if !ports.contains(port) { ports.push(port.clone()) } }
+    }
+    ports
+}
+
+fn tell_console(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let console = std.sys.Fs.open(CONSOLE, .WriteOnly)?
+    defer std.sys.close_quiet(move console)
+    std.sys.Fs.write_all(console, std.bytes.of_str("\nvial-agent: $text\n"))?
+}
+
+/// Makes a copied machine a machine of its own and turns it off.
+fn settle_copy(text: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
+    log("giving this copy an identity of its own")
+    let said = try {
+        let order = std.json.decode<vm.CopyOrder>(text)?
+        if take_identity(order)? { "${vm.COPY_DONE} ${std.text.join(fixed_ports(), " ")}" } else { "a command failed" }
+    } catch {
+        std.sys.IoError { kind, path } => "${std.sys.IoKind.message(kind)} at $path",
+        std.json.Bad { .. } => "the order is not readable",
+    }
+    if (try tell_console(said)).is_err() { log("cannot write to $CONSOLE") }
+    // Everything is on the disk. The services that are starting right now would hold up a normal shutdown for 20 seconds.
+    if repair_step(["systemctl", "poweroff", "--force", "--force"]) { 0 } else { 1 }
+}

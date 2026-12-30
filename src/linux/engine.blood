@@ -31,8 +31,38 @@ fn read_local_agent() -> Option<Vec<u8>> needs { std.sys.Process, std.sys.Fs } {
     (try std.sys.Fs.read(path)).ok()
 }
 
-/// Whether the script in the guest got to its end. A message of the kernel can cut one of systemd's characters in two, so the console's log is not always text.
-fn base_is_ready(log: [u8]) -> bool { std.text.from_utf8_lossy(log).contains("VIAL_BASE_OK") }
+/// What the guest wrote after the word for the end of its work, or none if it did not get there. A message of the kernel can cut one of systemd's characters
+/// in two, so the console's log is not always text.
+fn last_words(log: [u8], word: str) -> Option<str> {
+    for line in std.text.from_utf8_lossy(log).lines() {
+        let parts = std.text.splitn(line, word, 2)
+        if parts.len() == 2 { return .Some(parts[1].trim()) }
+    }
+    .None
+}
+
+/// Runs a machine that shuts itself down, and that writes `word` to its console once all is done. Answers with the rest of that line. A Ctrl-C ends it too.
+fn run_to_end(dir: str, cfg: NativeConfig, purpose: Purpose, firmware: Option<str>, word: str) -> Reply needs { std.sys.Fs, std.sys.Process } {
+    let argv = machine_argv(dir, cfg, purpose, firmware)
+    let program = argv[0].clone()
+    let console = std.path.join(dir, "serial.log")
+    let qlog = machine_log(dir)
+    let child = match try std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions {
+        stdin: .Null, stdout: .File { path: qlog.clone(), append: false },
+        stderr: .MergeStdout, own_group: false, reset_sigpipe: true
+    }) {
+        .Ok(c) => c,
+        .Err(_) => return Reply { code: 1, err: "Could not start $program." },
+    }
+    let waited = (try child.wait_within(360_000_000_000)).ok() ?? .None
+    if waited is .None {
+        child.abort()
+        return Reply { code: 1, err: "The machine did not finish in time. See $console and $qlog." }
+    }
+    let _ = (try child.wait()).is_ok()
+    if last_words((std.sys.Fs.read(console) ?? []).view_of(), word) is .Some(out) { return Reply { code: 0, out } }
+    Reply { code: 1, err: "The machine stopped early. See $console and $qlog." }
+}
 
 fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, VsockConnectSys } {
     let .Some(agent_bytes) = read_local_agent() else {
@@ -63,26 +93,8 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
     if std.os.target() is .MacOs { let _ = run(["tmutil", "addexclusion", native_root()], false) }
     say("Building the native base disk from official Ubuntu 26.04 and Docker packages. This happens once.")
     let cfg = NativeConfig { name: "base", cid: 0, arch: arch.clone(), cpu: 2, memory: 2, disk: 10 }
-    let argv = machine_argv(draft, cfg, false, true, firmware)
-    let program = argv[0].clone()
-    let qcmd = std.sys.argv_command(argv)
-    let qlog = machine_log(draft)
-    let child = match try std.sys.spawn_io(qcmd, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .File { path: qlog.clone(), append: false },
-        stderr: .MergeStdout, own_group: true, reset_sigpipe: true
-    }) {
-        .Ok(c) => c,
-        .Err(_) => return Reply { code: 1, err: "Could not start $program." },
-    }
-    let waited = (try child.wait_within(360_000_000_000)).ok() ?? .None
-    if waited is .None {
-        child.abort()
-        return base_problem("Timed out building the native base disk. See $draft/serial.log and $qlog.")
-    }
-    let _ = (try child.wait()).is_ok()
-    if !base_is_ready((std.sys.Fs.read(std.path.join(draft, "serial.log")) ?? []).view_of()) {
-        return base_problem("Native base provisioning failed. See $draft/serial.log and $qlog.")
-    }
+    let built = run_to_end(draft, cfg, .Base, firmware, "VIAL_BASE_OK")
+    if built.code != 0 { return base_problem("Could not build the native base disk. ${built.err}") }
     let base_disk = native_base_disk()
     if (try std.sys.Fs.rename(disk, base_disk)).is_err() {
         return Reply { code: 1, err: "Could not finalize the native base disk." }
@@ -105,10 +117,12 @@ fn grow_disk(path: str, gib: u64) -> Reply needs { std.sys.Fs } {
 }
 
 /// Both systems can share the blocks of the two files until one of them changes.
-fn copy_disk(from: str, to: str) -> Reply needs { std.sys.Process } {
-    if std.os.target() is .MacOs { return run(["cp", "-c", from.clone(), to.clone()], true) }
-    run(["cp", "--reflink=auto", "--sparse=always", from.clone(), to.clone()], true)
+fn copy_argv(from: str, to: str) -> Vec<str> {
+    if std.os.target() is .MacOs { return ["cp", "-c", from.clone(), to.clone()] }
+    ["cp", "--reflink=auto", "--sparse=always", from.clone(), to.clone()]
 }
+
+fn copy_disk(from: str, to: str) -> Reply needs { std.sys.Process } { run(copy_argv(from, to), true) }
 
 fn validate_host_mounts(mounts: Option<Vec<str>>) -> Option<str> needs { std.sys.Fs } {
     let .Some(paths) = mounts else { return .None }
@@ -124,20 +138,31 @@ fn validate_host_mounts(mounts: Option<Vec<str>>) -> Option<str> needs { std.sys
     .None
 }
 
+/// Takes a lock that lasts as long as the descriptor, and says what it waits for.
+fn wait_for_lock(path: str, note: str) -> std.os.Fd needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+    errdefer std.sys.close_quiet(move fd)
+    if (try std.sys.Fs.lock(fd, .ExclusiveNonBlocking)).is_err() {
+        say(note)
+        std.sys.Fs.lock(fd, .Exclusive)?
+    }
+    fd
+}
+
+/// Lets one machine at a time come into being.
+fn hold_creation() -> std.os.Fd needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let cache = std.sys.cache_dir() ?? "/tmp"
+    std.sys.Fs.make_dir_all(cache)?
+    wait_for_lock(std.path.join(cache, "vial-native-base.lock"), "Waiting for another native vial start to finish.")?
+}
+
 fn native_create(name: str, c: Config) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Random, std.tasks.Tasks, VsockConnectSys } {
     if validate_host_mounts(c.mounts) is .Some(msg) {
         return Reply { code: 1, err: msg }
     }
-    let cache = std.sys.cache_dir() ?? "/tmp"
     try {
-        std.sys.Fs.make_dir_all(cache)?
-        let lock_fd = std.sys.Fs.open(std.path.join(cache, "vial-native-base.lock"), .ReadWriteCreate)?
-        defer std.sys.close_quiet(move lock_fd)
-        let free = try { std.sys.Fs.lock(lock_fd, .ExclusiveNonBlocking)?; true } catch { std.sys.IoError { .. } => false }
-        if !free {
-            say("Waiting for another native vial start to finish.")
-            std.sys.Fs.lock(lock_fd, .Exclusive)?
-        }
+        let lock = hold_creation()?
+        defer std.sys.close_quiet(move lock)
         native_create_locked(name, c)
     } catch {
         std.sys.IoError { path, .. } => Reply { code: 1, err: "Could not lock native base disk at $path." },
@@ -152,7 +177,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
     if std.sys.Fs.exists(std.path.join(dir, "config.json")) ?? false {
         return Reply { code: 1, err: "Another vial start already created $name." }
     }
-    let fw: Option<str> = if arch == "aarch64" && std.os.target() is .Linux { find_aarch64_firmware() } else { .None }
+    let fw = machine_firmware(arch)
     let base = native_base_disk()
     if !(std.sys.Fs.exists(base) ?? false) {
         let built = native_build_base(arch, fw)

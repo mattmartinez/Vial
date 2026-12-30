@@ -23,6 +23,7 @@ package() {
   cd "vial-v$pkgver-linux-$CARCH"
   install -Dm755 -t "$pkgdir/usr/lib/vial" vial vial-agent vial-panel
   install -Dm644 -t "$pkgdir/usr/lib/vial/panel" panel/*.woff2 panel/*.webp panel/*.svg
+  install -Dm644 -t "$pkgdir/usr/lib/vial/skills/vial" skills/vial/SKILL.md
   install -Dm644 -t "$pkgdir/usr/share/applications" dev.mattmartinez.Vial.desktop
   install -Dm644 -t "$pkgdir/usr/share/icons/hicolor/symbolic/apps" panel/vial-symbolic.svg
   install -Dm644 -t "$pkgdir/usr/share/licenses/$pkgname" LICENSE panel/*-OFL.txt

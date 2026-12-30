@@ -184,18 +184,22 @@ fn apple_shares(paths: [str], empty: str) -> Apple needs { Vz } {
     all
 }
 
+fn apple_network(address: str) -> Apple needs { Vz } fails { AppleRefused } {
+    let network = Vz.new_obj(Vz.network_class())
+    Vz.set_attachment(network, Vz.new_obj(Vz.nat_class()))
+    let .Some(parsed) = Vz.parse_address(Vz.alloc(Vz.address_class()), ns(address)) else {
+        fail AppleRefused { why: "$address is no network address." }
+    }
+    Vz.set_address(network, parsed)
+    network
+}
+
 fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz } fails { AppleRefused } {
     let disks = ns_list(apple_disk(p.disk, false)?)
     Vz.add(disks, apple_disk(p.seed, true)?)
     Vz.set_disks(plan, disks)
 
-    let network = Vz.new_obj(Vz.network_class())
-    Vz.set_attachment(network, Vz.new_obj(Vz.nat_class()))
-    let .Some(address) = Vz.parse_address(Vz.alloc(Vz.address_class()), ns(p.address)) else {
-        fail AppleRefused { why: "${p.address} is no network address." }
-    }
-    Vz.set_address(network, address)
-    Vz.set_networks(plan, ns_list(network))
+    if p.address != "none" { Vz.set_networks(plan, ns_list(apple_network(p.address)?)) }
 
     let error: Option<Apple> = .None
     let .Some(log) = Vz.open_log(Vz.alloc(Vz.log_class()), ns_file(p.log), false, mut error) else {

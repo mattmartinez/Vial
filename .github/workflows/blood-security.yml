@@ -43,7 +43,7 @@ jobs:
           "$RUNNER_TEMP/blood-scanner" scan . --profile public-registry "${args[@]}" \
             --format markdown --report "json=$RUNNER_TEMP/scan.json" >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Reject high severity findings outside the native interface and the four guest scripts
+      - name: Reject high severity findings outside the native interface and the five guest scripts
         run: |
           jq -e '
             .schemaVersion == "blood-scan-result.v2" and
@@ -53,5 +53,5 @@ jobs:
               (.severity != "high" and .severity != "critical") or
               (.severity == "high" and (.id | IN("UNSAFE_CODE", "FFI_SELF", "SHELL_WRAPPER")))
             ) and
-            ([.evidence[] | select(.ruleId == "SHELL_WRAPPER")] | length <= 4)
+            ([.evidence[] | select(.ruleId == "SHELL_WRAPPER")] | length <= 5)
           ' "$RUNNER_TEMP/scan.json"

@@ -27,7 +27,7 @@ mkdir -p dist
 stage=$(mktemp -d)
 trap 'rm -rf -- "$stage"' EXIT
 mkdir -p "$stage/$name/panel"
-cp LICENSE vial "$stage/$name/"
+cp -R LICENSE skills vial "$stage/$name/"
 cp panel/*.txt panel/*.woff2 panel/*.webp panel/*.svg "$stage/$name/panel/"
 
 if [ "$system" = macos ]; then

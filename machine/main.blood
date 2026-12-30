@@ -142,7 +142,7 @@ fn keep(m: AppleMachine, console: str, mut turn: i32, mut poller: std.sys.Poller
 }
 
 fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
-    if args.len() < 4 { log("usage: vial-machine DIRECTORY CPUS MEMORY_GIB ADDRESS [SHARE ...]"); return 2 }
+    if args.len() < 4 { log("usage: vial-machine DIRECTORY CPUS MEMORY_GIB ADDRESS|none [SHARE ...]"); return 2 }
     let dir = args[0]
     // No two processes may write to one disk.
     let .Some(lock) = vm.take_lock("$dir/machine.lock") else { log("another process runs the machine in $dir"); return 1 }

@@ -18,6 +18,9 @@ struct NativeConfig {
     disk: u64
     mounts: Vec<str> = []
     token: str = ""
+    // Only for a copy: the machine it comes from, the one before that, and so on, and the ports that they publish on this computer.
+    copied_from: Vec<str> = []
+    their_ports: Vec<u16> = []
 }
 
 @derive(std.Json, Copy)
@@ -156,6 +159,11 @@ fn find_aarch64_firmware() -> Option<str> needs { std.sys.Process, std.sys.Fs } 
     .None
 }
 
+/// A PC and Apple's framework bring their own.
+fn machine_firmware(arch: str) -> Option<str> needs { std.sys.Process, std.sys.Fs } {
+    if arch == "aarch64" && std.os.target() is .Linux { find_aarch64_firmware() } else { .None }
+}
+
 fn cloud_image_info(arch: str) -> Option<(str, str, str)> {
     if arch == "x86_64" { return .Some((CLOUD_AMD64_NAME, CLOUD_AMD64_URL, CLOUD_AMD64_SHA256)) }
     if arch == "aarch64" { return .Some((CLOUD_ARM64_NAME, CLOUD_ARM64_URL, CLOUD_ARM64_SHA256)) }
@@ -270,6 +278,21 @@ fn acquire_host_cid(preferred: u32) -> Option<(std.os.Fd, u32)> needs { std.sys.
     .None
 }
 
+/// The machine that keeps the ports which a copy has from it. The copy would otherwise take them whenever that machine is off, and programs on this computer
+/// would change the wrong database.
+fn port_keeper(root: str, cfg: NativeConfig) -> Option<str> needs { std.sys.Fs } {
+    if cfg.their_ports.is_empty() { return .None }
+    for name in cfg.copied_from {
+        if std.sys.Fs.exists("$root/$name/config.json") ?? false { return .Some(name.clone()) }
+    }
+    .None
+}
+
+fn kept_ports(root: str, cfg: NativeConfig) -> str needs { std.sys.Fs } {
+    let .Some(keeper) = port_keeper(root, cfg) else { return "" }
+    "${std.text.join(["$port" for port in cfg.their_ports], ", ")} stay with $keeper"
+}
+
 fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
     let root = native_root()
     let list: Vec<Profile> = []
@@ -286,6 +309,7 @@ fn native_profiles() -> Vec<Profile> needs { std.sys.Env, std.sys.Fs } {
             disk: cfg.disk * 1024
             socket: "unix://$dir/sock/docker.sock"
             mounts: cfg.mounts.clone()
+            kept_ports: kept_ports(root, cfg)
         })
     }
     list.sort_by { a, b => a.name.cmp(b.name) }
@@ -476,6 +500,8 @@ struct SeedIso {
     user_data: str
     mounts: Vec<str> = []
     token: str = ""
+    // Only for the first start of a copy.
+    copy: Option<vm.CopyOrder> = .None
 }
 
 fn mount_manifest(mounts: [str]) -> str {
@@ -497,6 +523,9 @@ fn write_cidata_iso(seed: SeedIso, move agent_bytes: Vec<u8>) -> bool needs { st
         vm.IsoFile { name: "vial-mounts", mode: 0o100644, data: std.bytes.of_str(mount_manifest(seed.mounts.view_of())) },
         vm.IsoFile { name: "vial-token", mode: 0o100600, data: std.bytes.of_str(if seed.token.is_empty() { "" } else { "${seed.token}\n" }) },
     ]
+    if seed.copy is .Some(order) {
+        files.push(vm.IsoFile { name: vm.COPY_FILE, mode: 0o100600, data: std.bytes.of_str(std.json.encode(order)) })
+    }
     if !agent_bytes.is_empty() {
         files.push(vm.IsoFile { name: agent_file(), mode: 0o100755, data: agent_bytes })
     }
@@ -534,18 +563,24 @@ fn network_address(dir: str) -> str {
     text.into_str_lossy()
 }
 
-fn mac_machine_argv(program: str, dir: str, cfg: NativeConfig) -> Vec<str> {
-    let argv: Vec<str> = [program.clone(), dir.clone(), "${cfg.cpu}", "${cfg.memory}", network_address(dir)]
+/// What a machine runs for. A daemon serves the one that people use. The other two end by themselves: the one that builds the base disk, and the first start
+/// of a copy. Such a copy still looks like the machine it comes from, so it has no network.
+@derive(Copy)
+enum Purpose { Use, Base, Copy }
+
+fn mac_machine_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose) -> Vec<str> {
+    let address = if purpose is .Copy { "none" } else { network_address(dir) }
+    let argv: Vec<str> = [program.clone(), dir.clone(), "${cfg.cpu}", "${cfg.memory}", address]
     for path in cfg.mounts { argv.push(path.clone()) }
     argv
 }
 
-priv fn machine_argv(dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
-    if std.os.target() is .MacOs { return mac_machine_argv(beside(MAC_MACHINE), dir, cfg) }
-    qemu_argv(qemu_program(cfg.arch), dir, cfg, with_vsock, no_reboot, firmware)
+fn machine_argv(dir: str, cfg: NativeConfig, purpose: Purpose, firmware: Option<str>) -> Vec<str> needs { std.sys.Process, std.sys.Fs } {
+    if std.os.target() is .MacOs { return mac_machine_argv(beside(MAC_MACHINE), dir, cfg, purpose) }
+    qemu_argv(qemu_program(cfg.arch), dir, cfg, purpose, firmware)
 }
 
-priv fn qemu_argv(program: str, dir: str, cfg: NativeConfig, with_vsock: bool, no_reboot: bool, firmware: Option<str>) -> Vec<str> {
+fn qemu_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose, firmware: Option<str>) -> Vec<str> {
     let arm = cfg.arch == "aarch64"
     let argv: Vec<str> = [
         program.clone(),
@@ -560,21 +595,16 @@ priv fn qemu_argv(program: str, dir: str, cfg: NativeConfig, with_vsock: bool, n
         argv.push("-bios")
         argv.push(fw.clone())
     }
-    for base in [
+    argv.append_move([
         "-drive", "file=$dir/disk.img,if=virtio,format=raw,discard=unmap",
         "-drive", "file=$dir/cidata.iso,if=virtio,format=raw,readonly=on",
-        "-netdev", "user,id=net0",
-        // The guest names its network card after its place on the bus. The PC's graphics card, now gone, had the first one.
-        // No machine boots from the network, and Debian only recommends the package with that boot code, so the card goes without it.
-        "-device", if arm { "virtio-net-pci,netdev=net0,romfile=" } else { "virtio-net-pci,netdev=net0,addr=02.0,romfile=" },
-        "-device", "virtio-rng-pci",
-    ] {
-        argv.push(base.clone())
-    }
-    if with_vsock {
-        argv.push("-device")
-        argv.push("vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}")
-    }
+    ])
+    // The guest names its network card after its place on the bus. The PC's graphics card, now gone, had the first one.
+    // No machine boots from the network, and Debian only recommends the package with that boot code, so the card goes without it.
+    let card = if arm { "virtio-net-pci,netdev=net0,romfile=" } else { "virtio-net-pci,netdev=net0,addr=02.0,romfile=" }
+    argv.append_move(if purpose is .Copy { ["-nic", "none"] } else { ["-netdev", "user,id=net0", "-device", card] })
+    argv.append_move(["-device", "virtio-rng-pci"])
+    if purpose is .Use { argv.append_move(["-device", "vhost-vsock-pci,id=vsock0,guest-cid=${cfg.cid}"]) }
     for extra in [
         "-qmp", "unix:$dir/qmp.sock,server=on,wait=off",
         "-display", "none",
@@ -588,6 +618,6 @@ priv fn qemu_argv(program: str, dir: str, cfg: NativeConfig, with_vsock: bool, n
     ] {
         argv.push(extra.clone())
     }
-    if no_reboot { argv.push("-no-reboot") }
+    if !(purpose is .Use) { argv.push("-no-reboot") }
     argv
 }
