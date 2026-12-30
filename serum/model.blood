@@ -71,7 +71,7 @@ pub fn Profile.tally(p: Profile, project: str) -> (u64, u64) {
 }
 
 /// Guest text can be any length. This much fills a tooltip.
-priv const MAX_TEXT: u64 = 400
+const MAX_TEXT: u64 = 400
 
 /// A share in whole percent. A guest can report any number, so this never overflows.
 pub fn percent(value: u64, max: u64) -> u64 { std.f64.round(clamp01(value.to_f64() / std.num.max(max, 1).to_f64()) * 100.0).to_u64() }
@@ -104,7 +104,7 @@ pub fn Container.page(c: Container) -> str { c.url.replace("http://", "") }
 pub fn Container.usage(c: Container) -> str { if c.is_on() { "${c.cpu}% CPU · ${c.used} MiB" } else { c.state.clone() } }
 
 /// The first `max` bytes of `text`, without half a character at the end.
-priv fn cut(text: str, max: u64) -> str {
+fn cut(text: str, max: u64) -> str {
     if text.len() <= max { return text.clone() }
     let end = max
     while !text.is_char_boundary(end) { end -= 1 }

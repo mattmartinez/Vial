@@ -380,12 +380,12 @@ test "the keyboard reaches every button and stays on its machine when the order 
         let p = opened([WEB, LAB])
         s.draw(mut p)
         let reached: Vec<Target> = []
-        for _ in 0..11 {
+        for _ in 0..12 {
             p.tap(0xff09)
             reached.push(p.focus)
         }
         assert reached == [
-            Target.Vial { index: 1 }, Target.Log { index: 0 }, Target.Container { index: 0 }, Target.Log { index: 1 }, Target.Container { index: 1 },
+            Target.Vial { index: 1 }, .Disk, Target.Log { index: 0 }, Target.Container { index: 0 }, Target.Log { index: 1 }, Target.Container { index: 1 },
             .Ssh, .Restart, .Power, .New, .Close, Target.Vial { index: 0 },
         ]
         assert p.ring
@@ -608,7 +608,7 @@ test "a screen reader finds everything in the order of the window" {
         s.draw(mut p)
         assert p.spoken() == [
             "1 running, 2 profiles", "New profile", "Close", "web, Running, 50% RAM", "lab, Stopped",
-            "web, 4 CPUs, 8 GiB, x86_64", "CPU 40%", "Memory 4 of 8 GiB", "Disk 8.8 of 60 GiB",
+            "web, 4 CPUs, 8 GiB, x86_64", "CPU 40%", "Memory 4 of 8 GiB", "Disk 8.8 of 60 GiB", "What fills the disk",
             "Containers (2)", "api, running, port 8080, 7% CPU, 64 MiB", "Log of api", "Stop api", "job, exited", "Log of job", "Start job",
             "SSH to web", "Restart web", "Stop web",
         ]
@@ -737,7 +737,7 @@ test "the containers of a Compose project stand together, and one button acts on
         assert [c.short_name() for c in dev.containers] == ["solo", "job", "db_1", "web-1", "db-1"]
         assert dev.projects() == ["blog", "shop"] && dev.tally("shop") == (1, 2) && dev.tally("blog") == (0, 1)
         let said = p.spoken()
-        assert said[9..] == [
+        assert said[10..] == [
             "solo, running, 0% CPU, 0 MiB", "Log of solo", "Stop solo", "job, exited", "Log of job", "Start job",
             "Project blog, 0 of 1 running", "Start blog", "blog_db_1, exited", "Log of blog_db_1", "Start blog_db_1",
             "Project shop, 1 of 2 running", "Stop shop", "shop-web-1, running, 0% CPU, 0 MiB", "Log of shop-web-1", "Stop shop-web-1", "shop-db-1, exited", "Log of shop-db-1", "Start shop-db-1",
@@ -930,6 +930,207 @@ test "a log waits while the panel is hidden or a dialog is open, and closes for 
         p.write("new")
         p.tap(KEY_RETURN)
         assert !p.log.open && p.sent() == [["create", "new", "4", "8", "60"]]
+    }
+}
+
+/// Whether a screen reader that follows the pointer finds each part in its own middle.
+priv fn Panel.parts_stand_apart(p: Panel) -> bool {
+    for i in 0..p.parts.len() {
+        let at = p.parts[i].at
+        for later in p.parts[i + 1..] { if later.at.has(at.cx(), at.cy()) { return false } }
+    }
+    true
+}
+
+/// What the vial command says about the disk of a machine.
+priv const FULL: str = """
+[{"kind":"image","id":"sha256:a1","name":"hub.example.com/team/api:2, api:latest","frees":140000000},
+{"kind":"image","id":"sha256:b2","name":"api:1","frees":1000000},
+{"kind":"image","id":"sha256:c3","name":"postgres:17","frees":426372518,"users":["db","db-2"]},
+{"kind":"volume","id":"old","name":"old","frees":90000000},
+{"kind":"volume","id":"pgdata","name":"pgdata","frees":87227476,"users":["db"]},
+{"kind":"cache","frees":70000000}]
+"""
+
+/// A panel that shows the disk of the machine `web`.
+priv fn on_disk(mut s: Stage, said: str) -> Panel {
+    let p = opened([WEB, LAB])
+    let _ = p.click(mut s, .Disk)
+    p.tick(0.0)
+    assert p.sent() == [["disk", "web"]]
+    p.receive(said, "", 0.0)
+    p.news = ""
+    p
+}
+
+test "a click on the disk shows what fills it until someone goes back" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        p.height = 460.0
+        p.point(mut s, .Disk)
+        p.wheel(60.0)
+        let scrolled = p.main_scroll
+        assert p.click(mut s, .Disk) == .Nothing && scrolled > 0.0
+        assert p.disk.open && p.sent().is_empty() && std.mem.take(mut p.news) == "Disk of web" && p.focus == .Back
+        s.draw(mut p)
+        assert p.main_scroll == 0.0 && p.is_flowing() && p.has_way_back() && p.part("disk note").name == "Reading the disk…"
+        p.tick(1.0)
+        assert p.sent() == [["disk", "web"]] && p.is_waiting() && !p.must_finish()
+        p.receive(FULL, "", 1501.0)
+        s.draw(mut p)
+        assert p.spoken() == [
+            "1 running, 2 profiles", "New profile", "Close", "Disk of web, 8.8 of 60 GiB",
+            "Images (3), 2 unused", "Remove all unused images",
+            "Image hub.example.com/team/api:2, api:latest, 134 MiB. No container uses it.", "Remove hub.example.com/team/api:2, api:latest",
+            "Image api:1, 977 KiB. No container uses it.", "Remove api:1", "Image postgres:17, 407 MiB. Used by db, db-2.",
+            "Volumes (2), 1 unused", "Volume old, 86 MiB. No container uses it.", "Remove old", "Volume pgdata, 83 MiB. Used by db.",
+            "Build cache, 67 MiB", "Remove the build cache", "Back",
+        ]
+        assert p.parts_stand_apart()
+        // The list of machines comes as always. The next look at the disk waits ten times as long as this one took.
+        p.tick(4000.0)
+        assert p.sent() == [["snapshot"]]
+        p.receive(list([WEB, LAB]), "", 4000.0)
+        p.tick(16500.0)
+        assert p.sent() == [["snapshot"]]
+        p.receive(list([WEB, LAB]), "", 16500.0)
+        p.tick(16501.0)
+        assert p.sent() == [["disk", "web"]]
+        p.receive("", "vial: Docker did not\n  answer in time.", 16600.0)
+        s.draw(mut p)
+        assert p.part("disk note").name == "vial: Docker did not answer in time." && p.part("volume old").key == "volume old" && p.error.is_empty()
+        p.tick(26600.0)
+        p.receive(list([WEB, LAB]), "", 26600.0)
+        p.tick(26600.0)
+        assert p.sent() == [["snapshot"], ["disk", "web"]]
+        p.receive("what", "", 26600.0)
+        assert p.disk.problem == "Could not read what fills the disk."
+        p.tap(KEY_ESCAPE)
+        assert !p.disk.open && !p.has_way_back() && p.focus == .Disk && p.main_scroll == scrolled
+        s.draw(mut p)
+        assert p.part("vial web").chosen && p.main_scroll == scrolled
+        p.tick(30600.0)
+        p.receive(list([WEB, LAB]), "", 30600.0)
+        p.tick(99999.0)
+        assert p.sent() == [["snapshot"], ["snapshot"]]
+    }
+}
+
+test "something goes from the disk only after a question" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = on_disk(mut s, FULL)
+        let old: Target = .Bin { index: 5 }
+        let _ = p.click(mut s, old)
+        assert p.disk.asked == "volume old" && p.focus == .Keep && std.mem.take(mut p.news) == "old. Deletes its data for good."
+        s.draw(mut p)
+        assert p.part("price").name == "Deletes its data for good." && p.part("keep").name == "Keep" && p.part("remove").name == "Remove" && p.parts_stand_apart()
+        // A double click, Enter, or Escape changes nothing.
+        let _ = p.press(0.0, 0.0)
+        let _ = p.release(0.0)
+        assert p.disk.asked.is_empty()
+        for way in [KEY_RETURN, KEY_ESCAPE] {
+            let _ = p.click(mut s, old)
+            s.draw(mut p)
+            p.tap(way)
+            assert p.disk.asked.is_empty() && p.disk.open && p.focus == old
+        }
+        let _ = p.click(mut s, old)
+        let _ = p.click(mut s, .Keep)
+        assert p.disk.asked.is_empty() && p.sent().is_empty() && !p.busy
+        let wanted: [(u64, str, str, str, str); 4] = [
+            (0, "images", "", "Frees about 134 MiB.", "Removing the unused images from web…"),
+            (1, "image", "sha256:a1", "You can pull or build it again.", "Removing an image from web…"),
+            (5, "volume", "old", "Deletes its data for good.", "Removing a volume from web…"),
+            (7, "cache", "", "The next builds take longer.", "Clearing the build cache of web…"),
+        ]
+        for w in wanted {
+            let _ = p.click(mut s, Target.Bin { index: w.0 })
+            s.draw(mut p)
+            assert p.part("price").name == w.3
+            let _ = p.click(mut s, .Remove)
+            assert p.sent() == [["remove", "web", w.1.clone(), w.2.clone()]] && p.notice == w.4 && p.focus == .Back && p.disk.asked.is_empty()
+            // The new list brings a new look at the disk.
+            p.receive("", "", 0.0)
+            p.receive(list([WEB, LAB]), "", 0.0)
+            p.tick(0.0)
+            assert p.sent() == [["snapshot"], ["disk", "web"]] && !p.busy
+            p.receive(FULL, "", 0.0)
+        }
+        let _ = p.click(mut s, old)
+        let _ = p.click(mut s, .Remove)
+        p.receive("", "remove old: volume is in use", 0.0)
+        assert p.error == "remove old: volume is in use" && p.disk.open
+        let shared = on_disk(mut s, FULL.replace("70000000}", "70000000,\"shares\":9000000}"))
+        let _ = shared.click(mut s, Target.Bin { index: 2 })
+        s.draw(mut shared)
+        assert shared.part("price").name == "The build cache may keep a part."
+    }
+}
+
+test "a question follows its row and goes with it" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = on_disk(mut s, FULL)
+        p.reach(Target.Bin { index: 5 })
+        s.draw(mut p)
+        p.tap(KEY_RETURN)
+        s.draw(mut p)
+        p.tap(KEY_TAB)
+        assert p.focus == .Remove && p.disk.asked == "volume old"
+        let less = FULL.replace("{\"kind\":\"image\",\"id\":\"sha256:b2\",\"name\":\"api:1\",\"frees\":1000000},\n", "")
+        p.disk_at = .Some(0.0)
+        p.tick(0.0)
+        p.receive(less, "", 0.0)
+        assert p.disk.asked == "volume old" && p.focus == .Remove
+        s.draw(mut p)
+        // While the button is down, a container takes the volume.
+        p.point(mut s, .Remove)
+        let _ = p.press(0.0, 0.0)
+        p.disk_at = .Some(0.0)
+        p.tick(0.0)
+        p.receive(less.replace("\"frees\":90000000", "\"frees\":90000000,\"users\":[\"db\"]"), "", 0.0)
+        let _ = p.release(0.0)
+        assert p.disk.asked.is_empty() && p.focus == .Nothing && !p.busy
+        p.reach(Target.Bin { index: 1 })
+        p.disk_at = .Some(0.0)
+        p.tick(0.0)
+        p.receive(FULL.replace("[{", "[{\"kind\":\"image\",\"id\":\"sha256:d4\",\"name\":\"new\",\"frees\":999999999},{"), "", 0.0)
+        assert p.focus == (Target.Bin { index: 2 })
+    }
+}
+
+test "the page of a disk waits while its machine is off, and closes with it" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = on_disk(mut s, FULL)
+        let _ = p.click(mut s, Target.Bin { index: 5 })
+        let asleep = WEB.replace("Running", "Asleep").replace("\"sampled\":true", "\"sampled\":false")
+        p.tick(4000.0)
+        p.receive(list([asleep, LAB]), "", 4000.0)
+        s.draw(mut p)
+        assert p.disk.asked.is_empty() && p.part("disk head").name == "Disk of web, Asleep" && p.part("bin volume old").key == "missing" && p.part("volume old").name.starts_with("Volume old, 86 MiB")
+        p.tick(7999.0)
+        assert p.sent() == [["snapshot"]]
+        p.tick(8000.0)
+        p.receive(list([WEB, LAB]), "", 8000.0)
+        p.tick(8000.0)
+        assert p.sent() == [["snapshot"], ["disk", "web"]]
+        p.receive(FULL, "", 8000.0)
+        p.set_visible(false, 8000.0)
+        p.tick(99999.0)
+        assert p.sent().is_empty()
+        p.set_visible(true, 99999.0)
+        p.receive(list([WEB, LAB]), "", 99999.0)
+        p.tick(99999.0)
+        assert p.sent() == [["snapshot"], ["disk", "web"]]
+        p.receive(FULL, "", 99999.0)
+        p.tick(103999.0)
+        p.receive(list([LAB]), "", 103999.0)
+        assert !p.disk.open && p.selected == "lab"
+        s.draw(mut p)
+        assert p.part("vial lab").chosen && p.part("disk").key == "missing"
     }
 }
 

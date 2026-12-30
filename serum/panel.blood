@@ -9,6 +9,8 @@ priv const LIMITS: [(str, u64, u64); 3] = [("CPUs", 1, 128), ("Memory", 2, 1024)
 
 priv const REFRESH_MS: f64 = 4000.0
 priv const LOG_MS: f64 = 2000.0
+/// Docker adds up every file in every volume for a look at the disk. So the next look waits this long, or ten times as long as the last one took.
+priv const DISK_MS: f64 = 10000.0
 /// How long the pointer rests before a tooltip opens, and how far a resting hand may still move it.
 priv const TIP_MS: f64 = 400.0
 priv const TIP_SLACK: f64 = 4.0
@@ -42,6 +44,10 @@ pub enum Target {
     Log { index: u64 }
     Web { index: u64 }
     Project { index: u64 }
+    Disk
+    Bin { index: u64 }
+    Keep
+    Remove
     Back
     Ssh
     Restart
@@ -97,6 +103,8 @@ pub struct Panel {
     refresh_at: Option<f64> = .None
     pub log: Log = Log {}
     log_at: Option<f64> = .None
+    pub disk: Disk = Disk {}
+    disk_at: Option<f64> = .None
     pub form: Form = Form {}
     pub focus: Target = .Nothing
     /// Only the keyboard shows where the focus is.
@@ -152,7 +160,7 @@ priv fn Panel.find(p: Panel, name: str) -> Option<u64> {
 }
 
 /// Whether a command only reads. The panel sends such a one by itself.
-fn is_question(args: Vec<str>) -> bool { args[0] == "snapshot" || args[0] == "logs" }
+fn is_question(args: Vec<str>) -> bool { args[0] == "snapshot" || args[0] == "logs" || args[0] == "disk" }
 
 priv fn Panel.send(mut p: Panel, move args: Vec<str>) {
     p.pending = args.clone()
@@ -165,6 +173,12 @@ priv fn Panel.refresh(mut p: Panel) {
 
 priv fn Panel.read_log(mut p: Panel) {
     if p.visible && p.log.open && !p.form.open { p.send(["logs", p.log.machine.clone(), p.log.id.clone()]) }
+}
+
+priv fn Panel.read_disk(mut p: Panel) {
+    if !p.visible || !p.disk.open || p.form.open { return }
+    p.disk.sent_at = p.now
+    p.send(["disk", p.disk.machine.clone()])
 }
 
 /// Runs a command for the user. A command given during a refresh goes next.
@@ -182,6 +196,12 @@ pub fn Panel.act(mut p: Panel, move args: Vec<str>) {
         "container-start" => "Starting a container in",
         "project-start" => "Starting ${args[2]} in",
         "project-stop" => "Stopping ${args[2]} in",
+        "remove" => match args[2] {
+            "image" => "Removing an image from",
+            "images" => "Removing the unused images from",
+            "volume" => "Removing a volume from",
+            _ => "Clearing the build cache of",
+        },
         _ => "Stopping a container in",
     }
     p.notice = "$doing ${args[1]}…"
@@ -205,6 +225,10 @@ pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
         p.take_log(done[2], output, failure)
         return
     }
+    if done[0] == "disk" {
+        p.take_disk(done[1], output, failure)
+        return
+    }
     if done[0] != "snapshot" {
         if failure.is_empty() && (done[0] == "create" || done[0] == "start" || done[0] == "stop") {
             p.selected = done[1].clone()
@@ -222,9 +246,10 @@ pub fn Panel.receive(mut p: Panel, output: str, failure: str, now: f64) {
     p.poll_failed = !problem.is_empty()
     p.notice = ""
     if p.busy && p.error.is_empty() { p.news = "Done. ${p.status()}" }
-    p.busy = false
+    let changed = std.mem.replace(mut p.busy, false)
     p.refresh_at = .Some(now + REFRESH_MS)
     if p.log.open { p.follow_log() }
+    if p.disk.open { p.follow_disk(changed) }
 }
 
 priv fn Panel.fail_with(mut p: Panel, text: str) {
@@ -235,21 +260,25 @@ priv fn Panel.fail_with(mut p: Panel, text: str) {
     p.notice = ""
 }
 
-/// The name of a machine or a project, or the ID of a container.
+/// The name of a machine or a project, the ID of a container, or the key of a row on the disk's page.
 fn Panel.name_at(p: Panel, t: Target) -> str {
     let i = p.current_index()
     match t {
         .Vial { index } if index < p.profiles.len() => p.profiles[index].name.clone(),
         .Container { index } | .Log { index } | .Web { index } if i < p.profiles.len() && index < p.profiles[i].containers.len() => p.profiles[i].containers[index].id.clone(),
         .Project { index } if i < p.profiles.len() && index < p.profiles[i].projects().len() => p.profiles[i].projects()[index].clone(),
+        .Bin { index } if index < p.disk.rows.len() => p.disk.rows[index].key(),
+        .Keep | .Remove => p.disk.asked.clone(),
         _ => "",
     }
 }
 
-/// Where the machine, project or container that `t` meant lies in the new list.
+/// Where what `t` meant lies in the new list.
 priv fn Panel.follow_name(p: Panel, t: Target, name: str) -> Target {
     if name.is_empty() { return t }
     if t is .Vial { .. } { return if p.find(name) is .Some(i) { .Vial { index: i } } else { .Nothing } }
+    if t is .Bin { .. } { return if p.disk.place(name) is .Some(i) { .Bin { index: i } } else { .Nothing } }
+    if t is .Keep || t is .Remove { return if p.disk.asked == name { t } else { .Nothing } }
     let .Some(q) = p.current() else { return .Nothing }
     if t is .Project { .. } {
         for i in 0..q.projects().len() { if q.projects()[i] == name { return .Project { index: i } } }
@@ -271,17 +300,27 @@ priv fn Panel.subject(p: Panel, t: Target) -> str {
         .Container { index } if index < p.profiles[i].containers.len() => "${p.profiles[i].containers[index].id} ${p.profiles[i].containers[index].state}",
         .Web { index } if index < p.profiles[i].containers.len() => p.profiles[i].containers[index].url.clone(),
         .Project { .. } => "${p.name_at(t)} ${p.profiles[i].tally(p.name_at(t)).0 > 0}",
-        .Ssh | .Restart | .Power => "${p.profiles[i].name} ${p.profiles[i].state}",
+        .Ssh | .Restart | .Power | .Disk => "${p.profiles[i].name} ${p.profiles[i].state}",
         _ => p.name_at(t),
     }
 }
 
-/// Shows a new list of machines. The keyboard focus stays on the same machine or container when the order changes.
+/// What the keyboard, the pointer and the window mean while a list changes.
+priv struct Meaning { focused: str, pressed: str, shown: Vec<str> }
+
+priv fn Panel.meaning(p: Panel) -> Meaning { Meaning { focused: p.name_at(p.focus), pressed: p.subject(p.pressed), shown: [p.subject(s.target) for s in p.spots] } }
+
+/// Keeps the focus on the same thing after a list has changed. The window still shows the old list, so what changed takes no clicks until the next drawing.
+priv fn Panel.keep_meaning(mut p: Panel, was: Meaning) {
+    p.focus = p.follow_name(p.focus, was.focused)
+    if p.subject(p.pressed) != was.pressed { p.pressed = .Nothing }
+    for i in 0..p.spots.len() { if p.subject(p.spots[i].target) != was.shown[i] { p.spots[i].enabled = false } }
+    p.settle_hover()
+}
+
+/// Shows a new list of machines.
 priv fn Panel.adopt(mut p: Panel, move rows: Vec<Profile>) {
-    let focused = p.name_at(p.focus)
-    let pressed = p.subject(p.pressed)
-    let shown: Vec<str> = []
-    for s in p.spots { shown.push(p.subject(s.target)) }
+    let was = p.meaning()
     p.profiles = move rows
     p.loaded = true
     if p.find(p.selected) is .Some(i) {
@@ -290,11 +329,7 @@ priv fn Panel.adopt(mut p: Panel, move rows: Vec<Profile>) {
         p.selected = if p.profiles.is_empty() { "" } else { p.profiles[0].name.clone() }
     }
     p.follow = false
-    p.focus = p.follow_name(p.focus, focused)
-    if p.subject(p.pressed) != pressed { p.pressed = .Nothing }
-    // The window still shows the old list. What changed takes no clicks until the next drawing.
-    for i in 0..p.spots.len() { if p.subject(p.spots[i].target) != shown[i] { p.spots[i].enabled = false } }
-    p.settle_hover()
+    p.keep_meaning(was)
     p.pour()
 }
 
@@ -329,6 +364,7 @@ pub fn Panel.set_visible(mut p: Panel, on: bool, now: f64) {
     if on { p.refresh() } else {
         p.refresh_at = .None
         p.log_at = .None
+        p.disk_at = .None
     }
 }
 
@@ -391,6 +427,10 @@ pub fn Panel.tick(mut p: Panel, now: f64) {
         p.log_at = .None
         p.read_log()
     }
+    if p.pending.is_empty() && p.disk_at is .Some(at) && now >= at {
+        p.disk_at = .None
+        p.read_disk()
+    }
     if p.tip_at is .Some(at) && now >= at {
         p.tip_at = .None
         p.tip = p.pointer
@@ -408,7 +448,7 @@ pub fn Panel.patience(p: Panel, now: f64) -> Option<f64> {
     let soonest: Option<f64> = .None
     // While a command runs, only its answer can bring the next one.
     let free = p.pending.is_empty()
-    for due in [(p.refresh_at, free), (p.log_at, free), (p.tip_at, true), (.Some(p.blink_at), p.form.open)] {
+    for due in [(p.refresh_at, free), (p.log_at, free), (p.disk_at, free), (p.tip_at, true), (.Some(p.blink_at), p.form.open)] {
         if due.1 && due.0 is .Some(t) && (soonest is .None || t < (soonest ?? t)) { soonest = .Some(t) }
     }
     if soonest is .Some(t) { .Some(std.f64.max(0.0, t - now)) } else { .None }
@@ -548,7 +588,11 @@ priv fn Panel.activate(mut p: Panel, t: Target) -> Effect {
         },
         .Log { index } => { if p.current() is .Some(q) && index < q.containers.len() { p.open_log(name, q.containers[index]) } },
         .Web { index } => { if p.current() is .Some(q) && index < q.containers.len() { p.act(["web", name, q.containers[index].url.clone()]) } },
-        .Back => p.close_log(),
+        .Disk => p.open_disk(name),
+        .Bin { .. } => p.ask_about(t),
+        .Keep => p.keep_asked(),
+        .Remove => p.remove_asked(),
+        .Back => p.close_page(),
         .Ssh => p.act(["ssh", name]),
         .Restart => p.act(["restart", name]),
         .Power => {
@@ -601,6 +645,79 @@ priv fn Panel.take_log(mut p: Panel, id: str, text: str, problem: str) {
     p.log.take(text, problem, LOG_ROW_H)
     // A stopped container writes nothing new, and one that cannot be read is asked again after the next list.
     if problem.is_empty() && p.log_index() is .Some(i) && p.current() is .Some(q) && q.containers[i].is_on() { p.log_at = .Some(p.now + LOG_MS) }
+}
+
+priv fn Panel.open_disk(mut p: Panel, machine: str) {
+    p.disk = Disk { open: true, machine: machine.clone(), back_to: p.main_scroll }
+    p.disk_at = .Some(p.now)
+    p.main_scroll = 0.0
+    p.news = "Disk of $machine"
+    p.focus = .Back
+    p.drop_tip()
+}
+
+priv fn Panel.close_disk(mut p: Panel) {
+    p.main_scroll = p.disk.back_to
+    p.disk = Disk {}
+    p.disk_at = .None
+    p.focus = .Disk
+    p.reveal = .Disk
+    p.dirty = true
+}
+
+/// Goes back to the machines.
+priv fn Panel.close_page(mut p: Panel) { if p.disk.open { p.close_disk() } else if p.log.open { p.close_log() } }
+
+/// Looks at the disk again after a command. The page closes with its machine, and it has nothing to read while that is off.
+priv fn Panel.follow_disk(mut p: Panel, changed: bool) {
+    let on = if p.current() is .Some(q) && q.name == p.disk.machine { q.is_on() } else {
+        p.close_disk()
+        return
+    }
+    if !on {
+        if !p.disk.asked.is_empty() { p.keep_asked() }
+        p.disk_at = .None
+    } else if changed || p.disk_at.is_none() {
+        p.disk_at = .Some(p.now)
+    }
+}
+
+priv fn Panel.take_disk(mut p: Panel, machine: str, text: str, problem: str) {
+    if !p.disk.open || p.disk.machine != machine { return }
+    let was = p.meaning()
+    p.disk.take(text, problem)
+    let can_still_go = if p.disk.place(p.disk.asked) is .Some(i) { p.disk.can_go(i) } else { false }
+    if !can_still_go { p.disk.asked = "" }
+    p.keep_meaning(was)
+    p.disk_at = .Some(p.now + std.f64.max(DISK_MS, 10.0 * (p.now - p.disk.sent_at)))
+}
+
+/// Asks before something goes. The keyboard stands on the harmless answer, and a second click on the bin takes the question back.
+priv fn Panel.ask_about(mut p: Panel, t: Target) {
+    let key = p.name_at(t)
+    if key == p.disk.asked {
+        p.disk.asked = ""
+        return
+    }
+    let .Some(i) = p.disk.place(key) else { return }
+    p.disk.asked = key
+    p.news = "${p.disk.words(i).0}. ${p.disk.price(i)}"
+    p.focus = .Keep
+    p.reveal = .Keep
+}
+
+priv fn Panel.keep_asked(mut p: Panel) {
+    let i = p.disk.place(p.disk.asked)
+    p.disk.asked = ""
+    p.focus = if i is .Some(index) { .Bin { index } } else { .Nothing }
+}
+
+priv fn Panel.remove_asked(mut p: Panel) {
+    let .Some(i) = p.disk.place(p.disk.asked) else { return }
+    let r = p.disk.rows[i].clone()
+    p.disk.asked = ""
+    p.focus = .Back
+    p.act(["remove", p.disk.machine.clone(), r.kind, r.id])
 }
 
 /// Scrolls the log for a key that does so. Returns whether it was one.
@@ -663,6 +780,7 @@ priv fn Panel.submit(mut p: Panel) {
     for f in p.form.fields { args.push(f.text.clone()) }
     p.form = Form {}
     p.log = Log {}
+    p.disk = Disk {}
     p.focus = .Nothing
     p.act(move args)
 }
@@ -770,8 +888,7 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
         return .Nothing
     }
     if sym == KEY_ESCAPE {
-        if p.form.open { p.close_form() } else if !p.error.is_empty() { p.error = "" } else if p.log.open { p.close_log() }
-        p.dirty = true
+        p.step_back()
         return .Nothing
     }
     let enter = sym == KEY_RETURN || sym == KEY_ENTER
@@ -790,8 +907,14 @@ pub fn Panel.key(mut p: Panel, sym: u32, ctrl: bool, now: f64) -> Effect {
     if enter || sym == ' ' { p.use_focus() } else { .Nothing }
 }
 
+/// Closes what was opened last.
+priv fn Panel.step_back(mut p: Panel) {
+    p.dirty = true
+    if p.form.open { p.close_form() } else if !p.error.is_empty() { p.error = "" } else if !p.disk.asked.is_empty() { p.keep_asked() } else { p.close_page() }
+}
+
 /// Whether Escape closes something in the panel, and not the panel itself.
-pub fn Panel.has_way_back(p: Panel) -> bool { p.form.open || p.log.open || !p.error.is_empty() }
+pub fn Panel.has_way_back(p: Panel) -> bool { p.form.open || p.log.open || p.disk.open || !p.error.is_empty() }
 
 /// Does what a click on the thing with the keyboard focus does.
 pub fn Panel.use_focus(mut p: Panel) -> Effect {

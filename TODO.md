@@ -9,7 +9,6 @@
 
 ## After v0.4.0
 
-- [ ] Show images, volumes, and build cache in the panel, with the space that each one frees.
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
 - [ ] Show containers a changed shared file at once on macOS. Today they can see an old or cut-off version for a few seconds.
 - [ ] Run `amd64` images on Apple silicon through Rosetta.

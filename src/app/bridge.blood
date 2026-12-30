@@ -80,6 +80,8 @@ fn panel_request(args: Vec<str>) -> u8 needs { std.sys.Process, std.sys.Stdio, s
             cli(["docker", "--profile", name.clone(), "compose", "-p", args[3].clone(), action])
         },
         "logs" if on_container => dispatch("_logs", name, [args[3].clone()], false),
+        "disk" if args.len() == 3 => dispatch("_disk", name, [], false),
+        "remove" if args.len() == 5 && is_removable(args[3], args[4]) => dispatch("_remove", name, [args[3].clone(), args[4].clone()], false),
         _ => error("Invalid panel request"),
     }
 }

@@ -474,12 +474,39 @@ perl -e 'use Fcntl ":flock"; $| = 1; open F, ">>", $ARGV[0]; flock F, LOCK_EX; p
 holder=$!
 for _ in $(seq 50); do grep held "$nstub/held" >/dev/null && break; sleep 0.1; done
 nrun list | grep '^web  ·  Running' >/dev/null
-: > "$nstub/vms/web/sock/quiet.sock"
+perl -MIO::Socket::UNIX -e '
+	alarm 60;
+	chdir $ARGV[0] or die;
+	my $door = IO::Socket::UNIX->new(Local => "quiet.sock", Listen => 5) or die;
+	while (my $c = $door->accept) {
+		my $asked = <$c>;
+		while (<$c>) { last if /^\r?\n$/ }
+		open my $log, ">>", $ARGV[1]; print $log $asked; close $log;
+		my $said = $asked =~ m{/df\?} ? q({"Images":[{"Id":"sha256:ab","RepoTags":["a:1"],"Size":9,"SharedSize":2}],"Volumes":[{"Name":"old","UsageData":{"Size":5}}]})
+			: $asked =~ m{/containers/} ? q([{"Names":["/api"],"ImageID":"sha256:ab"}]) : q({"message":"volume is in use"});
+		print $c "HTTP/1.0 ", ($asked =~ /^DELETE/ ? "409 Conflict" : "200 OK"), "\r\n\r\n$said"; close $c;
+	}' "$nstub/vms/web/sock" "$nstub/asked" &
+docker=$!
+for _ in $(seq 50); do test -S "$nstub/vms/web/sock/quiet.sock" && break; sleep 0.1; done
+nrun _panel disk web | jq -e 'map([.kind, .name, .frees, .users]) == [["image", "a:1", 7, ["api"]], ["volume", "old", 5, []], ["cache", "", 0, []]]' >/dev/null
+if nrun _panel remove web volume old 2>"$nstub/err"; then exit 1; fi
+test "$(cat "$nstub/err")" = 'volume is in use'
+nrun _panel remove web cache ''
+grep -F 'POST /v1.44/build/prune?all=1 HTTP/1.0' "$nstub/asked" >/dev/null
+test "$(wc -l < "$nstub/asked")" -eq 4
+for bad in 'volume ../old' 'image a:1' 'container api'; do
+	if nrun _panel remove web ${bad% *} "${bad#* }" 2>/dev/null; then exit 1; fi
+done
+if nrun _panel remove web cache 2>/dev/null; then exit 1; fi
+test "$(wc -l < "$nstub/asked")" -eq 4
+kill "$docker"
 nrun _panel logs web 123456789abc
 grep -x -- "--host unix://$nstub/vms/web/sock/quiet.sock logs --tail 300 123456789abc" "$nstub/docked" >/dev/null
 : > "$nstub/vms/web/asleep"
-if nrun _panel logs web 123456789abc 2>"$nstub/err"; then exit 1; fi
-grep 'web is not running' "$nstub/err" >/dev/null
+for look in 'logs web 123456789abc' 'disk web' 'remove web volume old'; do
+	if nrun _panel $look 2>"$nstub/err"; then exit 1; fi
+	grep 'web is not running' "$nstub/err" >/dev/null
+done
 nrun _panel snapshot | jq -e '.[0].state == "Asleep" and .[0].sleep == 0 and .[0].warning == ""' >/dev/null
 nrun status web | grep 'Asleep  ·  the next docker command wakes it' >/dev/null
 if nrun use web | grep 'not running'; then exit 1; fi

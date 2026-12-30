@@ -1,0 +1,113 @@
+/// What fills a machine's disk, and what comes back once something is gone.
+namespace serum
+
+@derive(std.Json)
+pub struct Stored {
+    /// An `image`, a `volume`, or the `cache` of builds. `images` and `volumes` are the heads above the others.
+    pub kind: str
+    pub id: str = ""
+    pub name: str = ""
+    /// The bytes that come back once it is gone.
+    pub frees: u64 = 0
+    /// The containers that use it.
+    pub users: Vec<str> = []
+    /// The bytes in the cache that images hold too.
+    pub shares: u64 = 0
+}
+
+pub struct Disk {
+    pub open: bool = false
+    pub machine: str = ""
+    pub rows: Vec<Stored> = []
+    pub loaded: bool = false
+    /// Why Docker did not say what fills the disk.
+    pub problem: str = ""
+    /// The row that asks whether it should go.
+    pub asked: str = ""
+    /// How far the machines were scrolled.
+    pub back_to: f64 = 0.0
+    pub sent_at: f64 = 0.0
+}
+
+/// Stays the same wherever the row moves.
+pub fn Stored.key(s: Stored) -> str { "${s.kind} ${s.id}" }
+
+/// Takes the answer of the vial command.
+pub fn Disk.take(mut d: Disk, text: str, problem: str) {
+    d.loaded = true
+    d.problem = std.text.join(problem.split_whitespace(), " ")
+    if !problem.is_empty() { return }
+    let .Some(found) = (try std.json.decode<Vec<Stored>>(text)).ok() else {
+        d.problem = "Could not read what fills the disk."
+        return
+    }
+    d.rows = []
+    for part in [("images", "image"), ("volumes", "volume"), ("", "cache")] {
+        if !part.0.is_empty() { d.rows.push(Stored { kind: part.0.clone() }) }
+        for r in found { if r.kind == part.1 { d.rows.push(Stored { name: cut(r.name, MAX_TEXT), ..r.clone() }) } }
+    }
+}
+
+pub fn Disk.place(d: Disk, key: str) -> Option<u64> {
+    for i in 0..d.rows.len() { if d.rows[i].key() == key { return .Some(i) } }
+    .None
+}
+
+/// How many images or volumes there are, how many of them no container uses, and what those free one by one.
+fn Disk.tally(d: Disk, kind: str) -> (u64, u64, u64) {
+    let all: u64 = 0
+    let unused: u64 = 0
+    let frees: u64 = 0
+    for r in d.rows {
+        if r.kind != kind { continue }
+        all += 1
+        if r.users.is_empty() {
+            unused += 1
+            frees = std.u64.saturating_add(frees, r.frees)
+        }
+    }
+    (all, unused, frees)
+}
+
+/// Whether a row has a bin. Data in a volume cannot be had again, so there is none for all volumes at once.
+pub fn Disk.can_go(d: Disk, i: u64) -> bool {
+    match d.rows[i].kind {
+        "image" | "volume" => d.rows[i].users.is_empty(),
+        "images" => d.tally("image").1 > 1,
+        "cache" => d.rows[i].frees > 0,
+        _ => false,
+    }
+}
+
+/// What a row is about, and what stands at its end.
+pub fn Disk.words(d: Disk, i: u64) -> (str, str) {
+    let r = d.rows[i].clone()
+    let of: (u64, u64, u64) = match r.kind { "images" => d.tally("image"), "volumes" => d.tally("volume"), _ => (0, 0, 0) }
+    let unused = if of.1 > 0 { "${of.1} unused" } else { "" }
+    match r.kind {
+        "images" => ("Images (${of.0})", unused),
+        "volumes" => ("Volumes (${of.0})", unused),
+        "cache" => ("Build cache", amount(r.frees)),
+        _ => (r.name, amount(r.frees)),
+    }
+}
+
+/// What it means when a row goes.
+pub fn Disk.price(d: Disk, i: u64) -> str {
+    match d.rows[i].kind {
+        "volume" => "Deletes its data for good.",
+        "images" => "Frees about ${amount(d.tally("image").2)}.",
+        "cache" => "The next builds take longer.",
+        _ => if d.rows[d.rows.len() - 1].shares > 1 << 20 { "The build cache may keep a part." } else { "You can pull or build it again." },
+    }
+}
+
+/// Who uses it.
+pub fn Stored.usage(s: Stored) -> str { if s.users.is_empty() { "No container uses it." } else { cut("Used by ${std.text.join(s.users, ", ")}.", MAX_TEXT) } }
+
+/// Bytes the way the panel writes sizes.
+pub fn amount(bytes: u64) -> str {
+    if bytes < 1 << 20 { return "${(bytes + 1023) / 1024} KiB" }
+    let mib = std.f64.round(bytes.to_f64() / 1048576.0).to_u64()
+    if mib < 1024 { "$mib MiB" } else { "${gib(mib)} GiB" }
+}
