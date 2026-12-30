@@ -30,7 +30,7 @@ fn native_starts_at_login(name: str) -> bool needs { std.sys.Env, std.sys.Fs } {
 
 /// An update can put `vial` in another folder. Without this, the login service would still run it from the old one.
 fn renew_login_job(name: str) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let program = std.sys.Process.self_path() ?? "vial"
+    let program = this_program()
     let root = native_root()
     let text = if std.os.target() is .MacOs { job_text(name, program, root, true) } else { native_unit_text(name, program, root) }
     if (std.sys.Fs.read_text(login_file(name)) ?? "") == text { return Reply { code: 0 } }
@@ -68,10 +68,9 @@ fn native_autostart(name: str, on: bool) -> Reply needs { std.sys.Process, std.s
         return run(["systemctl", "--user", "daemon-reload"], false)
     }
     let dir = std.path.parent(path) ?? "/"
-    let self_bin = std.sys.Process.self_path() ?? "vial"
     try {
         std.sys.Fs.make_dir_all(dir)?
-        std.sys.Fs.write_atomic(path, std.bytes.of_str(native_unit_text(name, self_bin, root)).view_of())?
+        std.sys.Fs.write_atomic(path, std.bytes.of_str(native_unit_text(name, this_program(), root)).view_of())?
     } catch {
         std.sys.IoError { path: p, .. } => return Reply { code: 1, err: "Could not write $p" },
     }

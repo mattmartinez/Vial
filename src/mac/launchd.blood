@@ -54,7 +54,7 @@ fn lock_job(dir: str) -> Option<std.os.Fd> needs { std.sys.Fs } {
 }
 
 fn write_job(name: str, file: str, at_login: bool) -> Reply needs { std.sys.Process, std.sys.Env, std.sys.Fs } {
-    let text = job_text(name, std.sys.Process.self_path() ?? "vial", native_root(), at_login)
+    let text = job_text(name, this_program(), native_root(), at_login)
     try {
         std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/")?
         std.sys.Fs.write_atomic(file, std.bytes.of_str(text).view_of())?

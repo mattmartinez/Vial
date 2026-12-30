@@ -1,6 +1,7 @@
 #!/bin/bash
-# Builds the release archive for this system. Run it on both Macs first and put their archives in dist.
-# On Arch Linux, it then writes the checksums, pins the recipe to those exact bytes, and builds the package.
+# Builds the release archive for this system. Run it on both Macs and on ARM Linux first, and put their archives in dist.
+# On Arch Linux, it then writes the checksums, pins the recipes to those exact bytes, and builds the package. Copy PKGBUILD and
+# .SRCINFO from dist/arch into the AUR repository, and dist/vial-vm.rb into the Homebrew tap.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 umask 022
@@ -13,12 +14,14 @@ system=linux
 if [ "$(uname -s)" = Darwin ]; then system=macos; fi
 name=vial-v$version-$system-$(uname -m)
 
-if [ "$system-$(uname -m)" = linux-x86_64 ]; then
-	# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
-	# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
-	# has the fix: https://github.com/anomalyco/blood/issues/7041
-	export BLOOD_CPU=haswell
-fi
+case $system-$(uname -m) in
+# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
+# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
+# has the fix: https://github.com/anomalyco/blood/issues/7041
+linux-x86_64) export BLOOD_CPU=haswell ;;
+# By default, Blood builds for Armv8.2. A Raspberry Pi 4 has an older processor.
+linux-aarch64) export BLOOD_CPU=generic ;;
+esac
 tools/build.sh
 mkdir -p dist
 stage=$(mktemp -d)
@@ -45,13 +48,23 @@ tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric
 	-C "$stage" -czf "dist/$name.tar.gz" "$name"
 cd dist
 sha256sum "vial-v$version"-*.tar.gz > SHA256SUMS.txt
-for mac in macos-arm64 macos-x86_64; do
-	[ -e "vial-v$version-$mac.tar.gz" ] || echo "SHA256SUMS.txt lacks $mac. Build that archive on a Mac, put it in dist, and run this again." >&2
+# Puts the version and the checksum of each archive into a recipe.
+fill() {
+	local edits=(-e "s/@VERSION@/$version/g") sum file
+	while read -r sum file; do
+		file=${file#"vial-v$version-"}
+		edits+=(-e "s/@${file%.tar.gz}@/$sum/")
+	done < SHA256SUMS.txt
+	sed "${edits[@]}" "$1"
+}
+fill ../packaging/homebrew/vial-vm.rb.in > vial-vm.rb
+for other in macos-arm64 macos-x86_64 linux-aarch64 linux-x86_64; do
+	[ -e "vial-v$version-$other.tar.gz" ] || echo "SHA256SUMS.txt and the recipes lack $other. Build that archive on its own system, put it in dist, and run this again." >&2
 done
 command -v makepkg >/dev/null || { echo "No makepkg here, so there is no Arch package."; exit; }
 mkdir -p arch
-sed -e "s/@VERSION@/$version/" -e "s/@SHA256@/$(sha256sum "$name.tar.gz" | cut -d' ' -f1)/" \
-	../packaging/arch/PKGBUILD.in > arch/PKGBUILD
+fill ../packaging/arch/PKGBUILD.in > arch/PKGBUILD
 export SRCDEST="$PWD"
 cd arch
 makepkg --cleanbuild --force --clean
+makepkg --printsrcinfo > .SRCINFO

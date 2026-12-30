@@ -1,0 +1,41 @@
+class VialVm < Formula
+  desc "Run Docker in local Linux virtual machines"
+  homepage "https://github.com/mattmartinez/Vial"
+  url "https://github.com/mattmartinez/Vial/releases/download/v@VERSION@/vial-v@VERSION@-linux-x86_64.tar.gz"
+  sha256 "@linux-x86_64@"
+  license all_of: ["MIT", "OFL-1.1"]
+
+  depends_on "docker"
+
+  on_macos do
+    depends_on macos: :sequoia
+
+    on_arm do
+      url "https://github.com/mattmartinez/Vial/releases/download/v@VERSION@/vial-v@VERSION@-macos-arm64.tar.gz"
+      sha256 "@macos-arm64@"
+    end
+
+    on_intel do
+      url "https://github.com/mattmartinez/Vial/releases/download/v@VERSION@/vial-v@VERSION@-macos-x86_64.tar.gz"
+      sha256 "@macos-x86_64@"
+    end
+  end
+
+  on_linux do
+    depends_on "qemu"
+
+    on_arm do
+      url "https://github.com/mattmartinez/Vial/releases/download/v@VERSION@/vial-v@VERSION@-linux-aarch64.tar.gz"
+      sha256 "@linux-aarch64@"
+    end
+  end
+
+  def install
+    libexec.install Dir["*"]
+    bin.install_symlink libexec/"vial"
+  end
+
+  test do
+    assert_match "Local Linux VMs for Docker", shell_output("#{bin}/vial --help")
+  end
+end
