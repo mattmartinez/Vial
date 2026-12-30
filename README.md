@@ -11,7 +11,7 @@ Run Docker in local Linux virtual machines on macOS and Linux. Vial manages prof
 ## Serum
 
 <p align="center">
-  <img width="330" src="docs/serum.png" alt="Serum on Linux showing blood at different levels in two running profiles, a stopped profile, and an nginx container on port 18082">
+  <img width="330" src="docs/serum.png" alt="Serum on Linux showing blood at different levels in two running profiles, a third profile asleep, and the three containers of a Compose project">
   <img width="330" src="docs/serum-macos.webp" alt="Serum on macOS as a menu bar popover with two running profiles, a stopped profile, and a Postgres container on port 5432">
 </p>
 
@@ -24,6 +24,11 @@ More than three profiles shrink into rows with running machines first. Hover ove
 Select the name of a container to read the last 300 lines of its log. While the container runs, new lines appear every two seconds. Scroll with the wheel, the arrow keys, `Page Up`, `Page Down`, `Home`, or `End`. Press `Escape` or select **Back** to return to your machines.
 
 Select the underlined disk usage to see the images, volumes, and build cache of a machine, with the space that each one frees. A red light marks what a container uses. Everything else has a trash icon, which asks before it removes anything. A removed volume takes its data with it. An image that you built shares layers with the build cache, and that part comes back once both are gone.
+
+<p align="center">
+  <img width="330" src="docs/serum-log.webp" alt="The log of a web container in Serum, with a warning and an error between the requests">
+  <img width="330" src="docs/serum-disk.webp" alt="The disk page in Serum with five images, two volumes, and the build cache of a profile, and a trash icon beside everything unused">
+</p>
 
 Press `Tab` to move through the panel in reading order. Press `Space` or `Enter` to use the highlighted item. Orca on Linux and VoiceOver on macOS can read every machine, number, container, button, and text field. They also speak the result of each command.
 
