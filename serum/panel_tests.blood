@@ -409,9 +409,9 @@ test "tooltips wait for the pointer to rest and leave with a click" {
         let p = opened([WEB])
         p.point(mut s, Target.Container { index: 0 })
         assert p.tip_text() == "stop api"
-        p.tick(599.0)
+        p.tick(399.0)
         assert p.tip.is_none()
-        p.tick(600.0)
+        p.tick(400.0)
         assert p.tip.is_some()
         let _ = p.press(0.0, 700.0)
         let _ = p.release(700.0)
@@ -425,6 +425,73 @@ test "tooltips wait for the pointer to rest and leave with a click" {
         p.point(mut s, Target.Container { index: 0 })
         p.tick(2600.0)
         assert p.tip.is_some()
+    }
+}
+
+/// Moves the pointer onto whatever has a tooltip that starts with `tip`, and returns its place.
+priv fn Panel.point_at(mut p: Panel, mut s: Stage, tip: str) -> Rect {
+    s.draw(mut p)
+    for spot in p.spots.clone() {
+        if spot.tip.starts_with(tip) {
+            p.motion(spot.at.cx(), spot.at.cy(), p.clock())
+            return spot.at
+        }
+    }
+    p.leave()
+    p.spot(.Nothing)
+}
+
+test "a cut name shows in full under an unsteady hand, after a click and while numbers change" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let api = "acme-production-postgres-database-primary-replica-1"
+        let machine = "a-machine-with-a-very-long-name"
+        let web = WEB.replace("\"api\"", "\"$api\"").replace("\"web\"", "\"$machine\"")
+        let p = opened([web.clone(), LAB])
+        let at = p.point_at(mut s, api)
+        for i: u64 in 1..9 {
+            p.tick(i.to_f64() * 49.0)
+            p.motion(at.cx() + (i % 2).to_f64() * 3.0, at.cy(), i.to_f64() * 49.0)
+        }
+        assert p.tip.is_none()
+        p.tick(400.0)
+        assert p.tip.is_some() && p.tip_text() == "$api · running"
+        let _ = p.press(at.cx(), 500.0)
+        let _ = p.release(500.0)
+        s.draw(mut p)
+        assert p.tip.is_some()
+
+        // A pointer on its way somewhere opens nothing.
+        let at = p.point_at(mut s, "7% CPU")
+        assert p.tip.is_none()
+        for i: u64 in 1..9 { p.motion(at.x + i.to_f64() * 5.0, at.cy(), 500.0 + i.to_f64() * 100.0) }
+        p.tick(1600.0)
+        assert p.tip.is_none()
+        p.tick(1700.0)
+        assert p.tip.is_some()
+        p.receive("", "", 1700.0)
+        p.tick(9000.0)
+        p.receive(list([web.replace(":7,", ":93,"), LAB]), "", 9000.0)
+        s.draw(mut p)
+        assert p.tip.is_some() && p.tip_text() == "93% CPU · 64 MiB"
+
+        // The machine's name, also while a command runs.
+        p.act(["restart", machine.clone()])
+        s.draw(mut p)
+        let named: Vec<Spot> = []
+        for spot in p.spots { if spot.tip == machine { named.push(spot.clone()) } }
+        assert named.len() == 1
+        p.motion(named[0].at.cx(), named[0].at.cy(), 9100.0)
+        p.tick(9500.0)
+        assert p.tip.is_some() && p.tip_text() == machine
+        p.leave()
+        assert p.tip.is_none()
+
+        assert s.e.wrap(SMALL, "$api · running", 320.0) == ["acme-production-postgres-database-primary-", "replica-1 · running"]
+        for name in ["x".repeat(120), "-${"x".repeat(120)}", "-".repeat(120)] {
+            let lines = s.e.wrap(SMALL, name, 320.0)
+            assert std.text.join(lines, "") == name && lines.len() == 3
+        }
     }
 }
 

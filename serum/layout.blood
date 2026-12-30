@@ -312,7 +312,10 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     let wide = RIGHT - LEFT
     let about = "${q.cores} CPUs · ${gib(q.memory)} GiB · ${q.arch}"
     let used = e.put_right(SMALL, about, RIGHT, top + 17.3, MUTED)
-    e.put(BODY, e.fit(BODY, q.name, wide - used - 10.0), LEFT, top + 17.3, TEXT)
+    let room = wide - used - 10.0
+    let name = e.fit(BODY, q.name, room)
+    e.put(BODY, name, LEFT, top + 17.3, TEXT)
+    if name != q.name { p.spots.push(Spot { at: Rect { x: LEFT, y: top, w: room, h: 35.0 }, clip: p.main(), target: .Nothing, tip: q.name.clone() }) }
     e.rule(Rect { x: LEFT, y: top, w: wide, h: 35.0 }, ROW_LINE)
     p.tell("about", "${q.name}, ${about.replace(" ·", ",")}", Rect { x: LEFT, y: top, w: wide, h: 35.0 })
     let y = top + 35.0
@@ -385,7 +388,7 @@ priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: 
         (vein.grow(6.0), c.usage()),
         (Rect { x: RIGHT - 34.0 - ports_w, y, w: ports_w, h: 30.0 }, c.ports.clone()),
     ]
-    for s in tips { p.spots.push(Spot { at: s.0, clip: p.main(), target: .Nothing, tip: s.1.clone(), enabled: !p.busy }) }
+    for s in tips { p.spots.push(Spot { at: s.0, clip: p.main(), target: .Nothing, tip: s.1.clone() }) }
     p.tell("row ${c.id}", c.spoken(), Rect { x: LEFT, y, w: RIGHT - LEFT - 30.0, h: 30.0 })
     let (tip, name) = if on { ("stop ${c.name}", "Stop ${c.name}") } else { ("start ${c.name}", "Start ${c.name}") }
     p.offer(Spot { at, clip: p.main(), target: me, tip, enabled: !p.busy }, name)

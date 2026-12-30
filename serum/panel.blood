@@ -8,7 +8,9 @@ pub const PANEL_H: f64 = 648.0
 priv const LIMITS: [(str, u64, u64); 3] = [("CPUs", 1, 128), ("Memory", 2, 1024), ("Disk", 10, 65536)]
 
 priv const REFRESH_MS: f64 = 4000.0
-priv const TIP_MS: f64 = 600.0
+/// How long the pointer rests before a tooltip opens, and how far a resting hand may still move it.
+priv const TIP_MS: f64 = 400.0
+priv const TIP_SLACK: f64 = 4.0
 priv const BLINK_MS: f64 = 530.0
 
 const KEY_BACKSPACE: u32 = 0xff08
@@ -93,10 +95,14 @@ pub struct Panel {
     pub hover: Target = .Nothing
     pub over: Area = .None
     pressed: Target = .Nothing
-    /// A click hides the tooltip until the pointer reaches something else.
+    /// A click on something that answers hides the tooltip until the pointer reaches something else.
     clicked: bool = false
     pointer: Option<(f64, f64)> = .None
+    /// Where the thing under the pointer lies, and what its tooltip says.
+    hover_at: Option<Rect> = .None
     hover_tip: str = ""
+    /// Where the pointer came to rest.
+    rest: Option<(f64, f64)> = .None
     tip_at: Option<f64> = .None
     pub tip: Option<(f64, f64)> = .None
     pub caret_on: bool = true
@@ -392,9 +398,11 @@ priv fn Panel.spot_at(p: Panel, x: f64, y: f64) -> Option<u64> {
 pub fn Panel.settle_hover(mut p: Panel) {
     let under: Target = .Nothing
     let tip = ""
+    let place: Option<Rect> = .None
     if p.pointer is .Some(at) && p.spot_at(at.0, at.1) is .Some(i) && p.spots[i].enabled {
         under = p.spots[i].target
         tip = p.spots[i].tip.clone()
+        place = .Some(p.spots[i].at)
     }
     let over: Area = .None
     if p.pointer is .Some(at) && at.1 >= p.main().y && at.1 < p.main().bottom() && !p.form.open { over = if p.rack.has(at.0, at.1) { .Rack } else { .Main } }
@@ -403,19 +411,22 @@ pub fn Panel.settle_hover(mut p: Panel) {
         p.over = over
         p.dirty = true
     }
-    if tip != p.hover_tip {
-        p.drop_tip()
-        p.hover_tip = tip.clone()
-    }
+    // An open tooltip follows the numbers it shows.
+    if place != p.hover_at || tip.is_empty() { p.drop_tip() }
+    p.hover_at = place
+    p.hover_tip = tip
 }
 
 pub fn Panel.motion(mut p: Panel, x: f64, y: f64, now: f64) {
     p.now = now
     p.pointer = .Some((x, y))
-    let before = p.hover_tip.clone()
+    let before = p.hover_at
     p.settle_hover()
-    if p.hover_tip != before { p.clicked = false }
-    if !p.hover_tip.is_empty() && !p.clicked && p.tip.is_none() { p.tip_at = .Some(now + TIP_MS) }
+    if p.hover_at != before { p.clicked = false }
+    if p.hover_tip.is_empty() || p.clicked || p.tip.is_some() { return }
+    if p.tip_at.is_some() && p.rest is .Some(r) && std.f64.hypot(x - r.0, y - r.1) <= TIP_SLACK { return }
+    p.rest = p.pointer
+    p.tip_at = .Some(now + TIP_MS)
 }
 
 pub fn Panel.leave(mut p: Panel) {
@@ -429,10 +440,10 @@ pub fn Panel.cursor(p: Panel) -> Cursor { if p.hover is .Input { .. } { .Caret }
 
 pub fn Panel.press(mut p: Panel, x: f64, now: f64) -> Effect {
     p.now = now
-    p.drop_tip()
     if p.hover == .Header { return .Move }
+    p.clicked = p.hover != .Nothing
+    if p.clicked { p.drop_tip() }
     p.pressed = p.hover
-    p.clicked = true
     p.ring = false
     let was = std.mem.replace(mut p.focus, p.hover)
     p.dirty = true

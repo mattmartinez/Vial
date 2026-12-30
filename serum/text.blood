@@ -95,7 +95,16 @@ pub fn Fonts.fit(f: Fonts, t: Type, text: str, max: f64) -> str {
     "${text[..end]}…"
 }
 
-/// Breaks text into lines no wider than `max`, at spaces when it can.
+/// How many bytes of a long word fit into `max`. It stops at a hyphen if that fills more than half of the line.
+priv fn Fonts.fitting(f: Fonts, t: Type, word: str, max: f64) -> u64 {
+    let end: u64 = 0
+    while f.width(t, word[..end + std.text.decode_char(word, end).len]) <= max { end += std.text.decode_char(word, end).len }
+    let seam = end
+    while seam > 0 && word.byte(seam - 1) != '-' { seam -= 1 }
+    if seam > end / 2 { seam } else { end }
+}
+
+/// Breaks text into lines no wider than `max`, at spaces or hyphens when it can.
 pub fn Fonts.wrap(f: Fonts, t: Type, text: str, max: f64) -> Vec<str> {
     let lines: Vec<str> = []
     for paragraph in text.lines() {
@@ -109,8 +118,7 @@ pub fn Fonts.wrap(f: Fonts, t: Type, text: str, max: f64) -> Vec<str> {
             if !line.is_empty() { lines.push(line) }
             line = word.clone()
             while f.width(t, line) > max {
-                let end: u64 = 0
-                while f.width(t, line[..end + std.text.decode_char(line, end).len]) <= max { end += std.text.decode_char(line, end).len }
+                let end = f.fitting(t, line, max)
                 if end == 0 { break }
                 lines.push(line[..end].clone())
                 line = line[end..].clone()
