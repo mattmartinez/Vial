@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 unset $(git rev-parse --local-env-vars)
 export PATH="$HOME/.blood/bin:$PATH"
 
-bandage_rev=5b39fad9763e81e5dd3c7df2da5a8c84b347aed5
+bandage_rev=547d8f9ad8336c69bc5f190b3ff0c09a27b27b17
 bandage=${XDG_CACHE_HOME:-$HOME/.cache}/vial-tools/bandage-$bandage_rev
 
 if [ ! -x "$bandage" ]; then
