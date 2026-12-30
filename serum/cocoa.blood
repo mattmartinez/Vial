@@ -37,6 +37,7 @@ pub shareable extern service Cocoa {
     @objc_class("NSMenu") fn menu_class() -> NsObj;
     @objc_class("NSCursor") fn cursor_class() -> NsObj;
     @objc_class("NSWorkspace") fn workspace_class() -> NsObj;
+    @objc_class("NSPasteboard") fn pasteboard_class() -> NsObj;
 
     @objc("new") fn new_obj(cls: NsObj) -> NsObj;
     @objc("alloc") fn alloc(cls: NsObj) -> NsObj;
@@ -65,6 +66,7 @@ pub shareable extern service Cocoa {
 
     @objc("type") fn kind(event: NsObj) -> u64;
     @objc("subtype") fn subtype(event: NsObj) -> i16;
+    @objc("data1") fn about(event: NsObj) -> i64;
     @objc("window") fn event_window(event: NsObj) -> Option<NsObj>;
     @objc("locationInWindow") fn location(event: NsObj) -> CgPoint;
     @objc("modifierFlags") fn flags(event: NsObj) -> u64;
@@ -123,6 +125,7 @@ pub shareable extern service Cocoa {
     @objc("backingScaleFactor") fn scale(window: NsObj) -> f64;
     @objc("occlusionState") fn occlusion(window: NsObj) -> u64;
     @objc("makeKeyWindow") fn make_key(window: NsObj);
+    @objc("makeFirstResponder:") fn make_first(window: NsObj, view: NsObj) -> bool;
 
     @objc("addItemWithTitle:action:keyEquivalent:") fn add_item(menu: NsObj, title: NsObj, action: Selector, key: NsObj) -> NsObj;
     @objc("popUpMenuPositioningItem:atLocation:inView:") fn pop_up(menu: NsObj, item: Option<NsObj>, move at: CgPoint, view: NsObj) -> bool;
@@ -133,6 +136,8 @@ pub shareable extern service Cocoa {
     @objc("set") fn use_cursor(cursor: NsObj);
     @objc("sharedWorkspace") fn workspace(cls: NsObj) -> NsObj;
     @objc("accessibilityDisplayShouldReduceMotion") fn wants_stillness(workspace: NsObj) -> bool;
+    @objc("generalPasteboard") fn clipboard(cls: NsObj) -> NsObj;
+    @objc("stringForType:") fn copied(clipboard: NsObj, kind: NsObj) -> Option<NsObj>;
 
     @c_symbol("vial_icon_pressed") fn pressed_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
     @c_symbol("vial_quit_chosen") fn quit_cb() -> std.ffi.CFn<fn(std.ffi.Ptr<u8>, Selector, u64) -> ()>;
@@ -177,12 +182,19 @@ pub const SAY_QUIT: i16 = 3
 pub const SAY_CLOSED: i16 = 4
 pub const SAY_REOPEN: i16 = 5
 pub const SAY_ANSWER: i16 = 6
+pub const SAY_REACH: i16 = 7
+pub const SAY_PRESS: i16 = 8
 
 /// Leaves a message in the event queue. Callbacks have no state of their own, and any thread may do this.
-pub fn say(what: i16) needs { Cocoa, Runtime } {
+pub fn say(what: i16) needs { Cocoa, Runtime } { post_message(what, 0) }
+
+/// Leaves a message about an object. The loop only compares its address, because the object may be gone by then.
+pub fn say_about(what: i16, o: NsObj) needs { Cocoa, Runtime } { post_message(what, o.raw.to_i64()) }
+
+priv fn post_message(what: i16, about: i64) needs { Cocoa, Runtime } {
     let pool = Runtime.push_pool()
     let app = Cocoa.shared_app(Cocoa.application_class())
-    Cocoa.post(app, Cocoa.other_event(Cocoa.event_class(), TYPE_APP_DEFINED, CgPoint { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, what, 0, 0), false)
+    Cocoa.post(app, Cocoa.other_event(Cocoa.event_class(), TYPE_APP_DEFINED, CgPoint { x: 0.0, y: 0.0 }, 0, 0.0, 0, 0, what, about, 0), false)
     Runtime.pop_pool(pool)
 }
 

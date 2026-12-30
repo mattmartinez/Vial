@@ -2,8 +2,6 @@
 
 ## Any time
 
-- [ ] Make the panel work with screen readers, starting with VoiceOver on macOS.
-- [ ] Support paste in the panel's text fields.
 - [ ] Test a second display on macOS. The automatic tests do not cover it.
 - [ ] Notarize the macOS app, so that a copy from a browser opens.
 - [ ] Submit `vial-vm-bin` to the Arch User Repository.

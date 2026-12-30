@@ -1,4 +1,4 @@
-/// The running panel: one loop for the window, the tray, the control socket and the vial command.
+/// The running panel: one loop for the window, the tray, the screen reader, the control socket and the vial command.
 namespace serum
 
 pub bundle Desktop = {
@@ -11,6 +11,7 @@ priv const T_TRAY: u64 = 2
 priv const T_CONTROL: u64 = 3
 priv const T_SIGNAL: u64 = 4
 priv const T_WORKER: u64 = 5
+priv const T_ORCA: u64 = 6
 
 /// A frame that takes longer than this to appear means that the window is out of sight.
 priv const OUT_OF_SIGHT_MS: f64 = 1000.0
@@ -20,19 +21,22 @@ pub linear struct App {
     stage: Stage
     way: Wayland
     tray: Option<Tray>
+    /// The screen reader, once one runs.
+    orca: Option<Orca>
     /// When the last frame went to the compositor.
     sent_at: f64
     pub quit: bool
 }
 
 pub fn App.of(move stage: Stage, move way: Wayland, move tray: Option<Tray>) -> App {
-    App { panel: Panel {}, stage: move stage, way: move way, tray: move tray, sent_at: 0.0, quit: false }
+    App { panel: Panel {}, stage: move stage, way: move way, tray: move tray, orca: .None, sent_at: 0.0, quit: false }
 }
 
 pub fn App.close(move a: App) needs { Desktop } {
-    let App { way, tray, .. } = move a
+    let App { way, tray, orca, .. } = move a
     way.close()
     if move tray is .Some(t) { t.close() }
+    if move orca is .Some(o) { o.close() }
 }
 
 pub fn App.show(mut a: App) needs { Desktop } {
@@ -61,6 +65,7 @@ priv fn App.obey(mut a: App, e: Effect) needs { Desktop } {
         .Nothing => (),
         .Move => a.way.win_move(),
         .Close => a.close_window(),
+        .Paste => a.way.paste(),
     }
 }
 
@@ -72,6 +77,7 @@ pub fn App.pump_window(mut a: App) needs { Desktop } {
             .Closed => a.close_window(),
             .Ready => a.panel.dirty = true,
             .Shown => (),
+            .Pasted => a.panel.paste(std.mem.take(mut a.way.pasted), now),
             .Scaled { scale } => {
                 a.stage.e.scale = scale
                 a.panel.dirty = true
@@ -91,6 +97,7 @@ priv fn App.pump_tray(mut a: App) -> bool needs { Desktop } {
     let .Some(t) = move taken else { return false }
     let events = t.pump()
     let open = t.is_open()
+    let reader_bus = t.reader_bus.clone()
     if open { set_tray(mut a.tray, .Some(move t)) } else { t.close() }
     for e in events {
         match e {
@@ -98,6 +105,10 @@ priv fn App.pump_tray(mut a: App) -> bool needs { Desktop } {
             .Open => a.show(),
             .Quit => a.quit = true,
             .Still => a.panel.still = true,
+            .Reader => {
+                if a.orca.is_none() { set_orca(mut a.orca, Orca.start(reader_bus)) }
+                a.panel.retold = true
+            },
         }
     }
     open
@@ -106,6 +117,44 @@ priv fn App.pump_tray(mut a: App) -> bool needs { Desktop } {
 priv fn set_tray(mut slot: Option<Tray>, move t: Option<Tray>) needs { Desktop } {
     let old = std.mem.replace(mut slot, move t)
     if move old is .Some(o) { o.close() }
+}
+
+priv fn set_orca(mut slot: Option<Orca>, move o: Option<Orca>) needs { Desktop } {
+    let old = std.mem.replace(mut slot, move o)
+    if move old is .Some(q) { q.close() }
+}
+
+/// Does what the screen reader asks for. Returns false once it is gone.
+priv fn App.pump_orca(mut a: App) -> bool needs { Desktop } {
+    let taken = std.mem.replace(mut a.orca, .None)
+    let .Some(o) = move taken else { return false }
+    let wishes = o.pump()
+    let open = o.is_open()
+    if open { set_orca(mut a.orca, .Some(move o)) } else { o.close() }
+    for w in wishes {
+        a.panel.reach(w.target)
+        if w.press {
+            let effect = a.panel.use_focus()
+            a.obey(effect)
+        }
+    }
+    open
+}
+
+/// Tells the screen reader what changed on the window.
+priv fn App.tell_orca(mut a: App) needs { Desktop } {
+    let news = std.mem.take(mut a.panel.news)
+    let taken = std.mem.replace(mut a.orca, .None)
+    let .Some(o) = move taken else { return }
+    o.show(a.way.has_window())
+    if a.panel.retold {
+        a.panel.retold = false
+        o.update(a.panel)
+    }
+    o.activate(a.way.is_focused())
+    if !news.is_empty() { o.announce(news) }
+    o.flush()
+    set_orca(mut a.orca, .Some(move o))
 }
 
 priv fn App.is_out_of_sight(a: App, now: f64) -> bool { a.way.is_waiting() && now - a.sent_at > OUT_OF_SIGHT_MS }
@@ -124,7 +173,7 @@ pub fn App.paint(mut a: App) needs { Desktop } {
 /// Milliseconds the loop may sleep, or `None` to wait for an event.
 priv fn App.patience(a: App) -> Option<f64> {
     let now = a.panel.clock()
-    let soonest = a.way.next_repeat_ms(now) ?? 1.0e12
+    let soonest = a.way.next_due_ms(now) ?? 1.0e12
     if !a.is_out_of_sight(now) { soonest = std.f64.min(soonest, a.panel.patience(now) ?? 1.0e12) }
     if a.way.has_window() && !a.way.is_waiting() && a.panel.is_flowing() { soonest = std.f64.min(soonest, a.stage.due_in(now)) }
     if soonest < 1.0e12 { .Some(soonest) } else { .None }
@@ -175,6 +224,7 @@ priv fn interest(writes: bool) -> std.sys.Interest {
 priv fn App.sleep(a: App, mut p: std.sys.Poller, mut ready: Vec<std.sys.PollEvent>) needs { std.sys.Poll } fails { std.sys.IoError } {
     std.sys.Poll.modify(mut p, a.way.fd(), std.sys.Token { raw: T_WAYLAND }, interest(a.way.has_pending_writes()))?
     if a.tray is .Some(t) { std.sys.Poll.modify(mut p, t.fd(), std.sys.Token { raw: T_TRAY }, interest(t.has_pending_writes()))? }
+    if a.orca is .Some(o) { std.sys.Poll.modify(mut p, o.fd(), std.sys.Token { raw: T_ORCA }, interest(o.has_pending_writes()))? }
     let ns: Option<u64> = if a.patience() is .Some(ms) { .Some((ms * 1000000.0).to_u64()) } else { .None }
     let _ = std.sys.Poll.wait(mut p, mut ready, ns)?
 }
@@ -187,12 +237,25 @@ fn trade(mut p: Panel, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Chann
     for args in std.mem.take(mut p.outbox) { let _ = jobs.send(args.clone()) }
 }
 
+/// Serves the screen reader from the moment it answers until it goes. Takes and returns the descriptor that `p` watches, or -1.
+priv fn App.follow_orca(mut a: App, mut p: std.sys.Poller, watched: i32) -> i32 needs { Desktop } fails { std.sys.IoError } {
+    let fd = watched
+    if fd < 0 && a.orca is .Some(o) {
+        fd = o.fd()
+        std.sys.Poll.register(mut p, fd, std.sys.Token { raw: T_ORCA }, interest(false))?
+    }
+    if fd < 0 || a.pump_orca() { return fd }
+    std.sys.Poll.deregister(mut p, fd) ?? ()
+    -1
+}
+
 priv fn App.run_loop(mut a: App, mut p: std.sys.Poller, watcher: std.sys.SignalWatcher, control: std.os.Fd, jobs: std.sync.Channel<Vec<str>>, answers: std.sync.Channel<Answer>) needs { Desktop } fails { std.sys.IoError } {
     let signal_fd = if std.sys.Signals.poll_fd(watcher) is .Some(fd) { fd.raw_fd() } else { -1 }
     let tray_fd = if a.tray is .Some(t) { t.fd() } else { -1 }
     for s in [(a.way.fd(), T_WAYLAND), (control.borrow().raw_fd(), T_CONTROL), (signal_fd, T_SIGNAL), (tray_fd, T_TRAY)] {
         if s.0 >= 0 { std.sys.Poll.register(mut p, s.0, std.sys.Token { raw: s.1 }, interest(false))? }
     }
+    let orca_fd: i32 = -1
     let ready: Vec<std.sys.PollEvent> = []
     while !a.quit {
         a.pump_window()
@@ -200,8 +263,10 @@ priv fn App.run_loop(mut a: App, mut p: std.sys.Poller, watcher: std.sys.SignalW
             std.sys.Poll.deregister(mut p, tray_fd) ?? ()
             tray_fd = -1
         }
+        orca_fd = a.follow_orca(mut p, orca_fd)?
         trade(mut a.panel, jobs, answers, !a.is_out_of_sight(now_ms()))
         a.paint()
+        a.tell_orca()
         if a.quit || !a.way.is_open() { break }
         ready.clear()
         a.sleep(mut p, mut ready)?

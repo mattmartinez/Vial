@@ -1,0 +1,240 @@
+/// Hands the panel's parts to VoiceOver, and to every other program that reads windows through macOS.
+namespace serum
+
+@derive(Copy)
+@repr(C) pub struct NsRange { pub at: u64, pub len: u64 }
+
+pub shareable extern service Access {
+    @objc_class("NSAccessibilityElement") fn part_class() -> NsObj;
+    @objc_class("NSMutableArray") fn array_class() -> NsObj;
+    @objc("array") fn array(cls: NsObj) -> NsObj;
+    @objc("addObject:") fn append(array: NsObj, o: NsObj);
+    @objc("release") fn release(o: NsObj);
+
+    @objc("setAccessibilityElement:") fn set_element(o: NsObj, on: bool);
+    @objc("setAccessibilityRole:") fn set_role(o: NsObj, role: NsObj);
+    @objc("setAccessibilityParent:") fn set_parent(o: NsObj, parent: NsObj);
+    @objc("accessibilityParent") fn parent(o: NsObj) -> Option<NsObj>;
+    @objc("accessibilityValue") fn value(o: NsObj) -> Option<NsObj>;
+    @objc("accessibilityFrame") fn place(o: NsObj) -> CgRect;
+    @objc("length") fn length(text: NsObj) -> u64;
+    @objc("substringWithRange:") fn cut(text: NsObj, move at: NsRange) -> NsObj;
+    @objc("setAccessibilityChildren:") fn set_children(o: NsObj, children: NsObj);
+    @objc("setAccessibilityFrameInParentSpace:") fn set_place(o: NsObj, move at: CgRect);
+    @objc("setAccessibilityEnabled:") fn set_enabled(o: NsObj, on: bool);
+    @objc("setAccessibilityValue:") fn set_value(o: NsObj, value: NsObj);
+    @objc("setAccessibilityHelp:") fn set_help(o: NsObj, text: NsObj);
+    @objc("setAccessibilityNumberOfCharacters:") fn set_length(o: NsObj, chars: i64);
+    @objc("setAccessibilitySelectedTextRange:") fn set_selection(o: NsObj, move at: NsRange);
+    @objc("setAccessibilitySelectedText:") fn set_selected(o: NsObj, text: NsObj);
+
+    fn post(o: NsObj, what: NsObj) = "NSAccessibilityPostNotification";
+    fn post_about(o: NsObj, what: NsObj, about: NsObj) = "NSAccessibilityPostNotificationWithUserInfo";
+    fn stand_in(o: NsObj) -> Option<NsObj> = "NSAccessibilityUnignoredAncestor";
+    fn attach(o: NsObj, key: Selector, value: Option<NsObj>, policy: u64) = "objc_setAssociatedObject";
+    fn attached(o: NsObj, key: Selector) -> Option<NsObj> = "objc_getAssociatedObject";
+    fn add_finder(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_check(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector) -> u8>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_switch(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector, u8) -> ()>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_letters(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector, move NsRange) -> u64>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_line(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector, i64) -> i64>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_span(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector, i64) -> NsRange>, types: std.ffi.CStr) -> bool = "class_addMethod";
+    fn add_place(cls: NsObj, sel: Selector, f: std.ffi.CFn<fn(NsObj, Selector, move NsRange) -> CgRect>, types: std.ffi.CStr) -> bool = "class_addMethod";
+
+    @c_symbol("vial_view_takes_keys") fn takes_keys_cb() -> std.ffi.CFn<fn(NsObj, Selector) -> u8>;
+    @c_symbol("vial_view_focus") fn focus_cb() -> std.ffi.CFn<fn(NsObj, Selector) -> u64>;
+    @c_symbol("vial_part_has_focus") fn has_focus_cb() -> std.ffi.CFn<fn(NsObj, Selector) -> u8>;
+    @c_symbol("vial_part_reached") fn reached_cb() -> std.ffi.CFn<fn(NsObj, Selector, u8) -> ()>;
+    @c_symbol("vial_part_pressed") fn pressed_part_cb() -> std.ffi.CFn<fn(NsObj, Selector) -> u8>;
+    @c_symbol("vial_field_letters") fn letters_cb() -> std.ffi.CFn<fn(NsObj, Selector, move NsRange) -> u64>;
+    @c_symbol("vial_field_line") fn line_cb() -> std.ffi.CFn<fn(NsObj, Selector, i64) -> i64>;
+    @c_symbol("vial_field_span") fn span_cb() -> std.ffi.CFn<fn(NsObj, Selector, i64) -> NsRange>;
+    @c_symbol("vial_field_place") fn place_cb() -> std.ffi.CFn<fn(NsObj, Selector, move NsRange) -> CgRect>;
+}
+
+priv const ATTACH_RETAINED: u64 = 1
+priv const SPEAK_NOW: i64 = 90
+
+/// The view keeps the part with the keyboard focus under this key, because callbacks have no state of their own.
+priv fn focus_key() -> Selector needs { Runtime } { Runtime.selector(c"vialFocus") }
+
+/// Keys reach the panel through its own loop. The view takes them only so that macOS asks it for the focus.
+@c_fn("vial_view_takes_keys")
+pub fn on_takes_keys(this: NsObj, cmd: Selector) -> u8 { 1 }
+
+@c_fn("vial_view_focus")
+pub fn on_view_focus(this: NsObj, cmd: Selector) -> u64 {
+    provide { Access, Runtime } { (Access.attached(this, focus_key()) ?? Access.stand_in(this) ?? this).raw }
+}
+
+@c_fn("vial_part_has_focus")
+pub fn on_part_has_focus(this: NsObj, cmd: Selector) -> u8 {
+    provide { Access, Runtime } {
+        let .Some(view) = Access.parent(this) else { return 0 }
+        if Access.attached(view, focus_key()) == .Some(this) { 1 } else { 0 }
+    }
+}
+
+@c_fn("vial_part_reached")
+pub fn on_part_reached(this: NsObj, cmd: Selector, on: u8) {
+    if on != 0 { provide { Cocoa, Runtime } { say_about(SAY_REACH, this) } }
+}
+
+@c_fn("vial_part_pressed")
+pub fn on_part_pressed(this: NsObj, cmd: Selector) -> u8 {
+    provide { Cocoa, Runtime } { say_about(SAY_PRESS, this) }
+    1
+}
+
+priv fn field_length(field: NsObj) -> u64 needs { Access } { if Access.value(field) is .Some(text) { Access.length(text) } else { 0 } }
+
+/// The letters that a screen reader asks for while the caret moves.
+@c_fn("vial_field_letters")
+pub fn on_field_letters(this: NsObj, cmd: Selector, move at: NsRange) -> u64 {
+    provide { Access } {
+        let .Some(text) = Access.value(this) else { return 0 }
+        let all = Access.length(text)
+        if at.at > all || at.len > all - at.at { return 0 }
+        Access.cut(text, at).raw
+    }
+}
+
+@c_fn("vial_field_line")
+pub fn on_field_line(this: NsObj, cmd: Selector, at: i64) -> i64 { 0 }
+
+@c_fn("vial_field_span")
+pub fn on_field_span(this: NsObj, cmd: Selector, line: i64) -> NsRange { provide { Access } { NsRange { at: 0, len: if line == 0 { field_length(this) } else { 0 } } } }
+
+@c_fn("vial_field_place")
+pub fn on_field_place(this: NsObj, cmd: Selector, move at: NsRange) -> CgRect { provide { Access } { Access.place(this) } }
+
+/// A part, and the object that stands for it.
+priv struct Voiced { part: Part, obj: NsObj }
+
+pub struct Voice {
+    pub view: NsObj
+    /// The class of the parts that take the focus or a press, and the one of the text fields.
+    control: NsObj
+    field: NsObj
+    voiced: Vec<Voiced> = []
+    focus: Option<NsObj> = .None
+}
+
+/// Makes the view that shows the panel, and the classes of its parts.
+pub fn Voice.open(move frame: CgRect) -> Option<Voice> needs { Access, Cocoa, Runtime } {
+    let view = Runtime.allocate_class(Cocoa.view_class(), c"VialView", 0)?
+    let control = Runtime.allocate_class(Access.part_class(), c"VialControl", 0)?
+    // A BOOL is a bool on Apple silicon and a signed char on Intel.
+    let (check, switch) = if std.os.host_cpu() is .Aarch64 { (c"B@:", c"v@:B") } else { (c"c@:", c"v@:c") }
+    let made = Access.add_check(view, Runtime.selector(c"acceptsFirstResponder"), Access.takes_keys_cb(), check)
+        && Access.add_finder(view, Runtime.selector(c"accessibilityFocusedUIElement"), Access.focus_cb(), c"@@:")
+        && Access.add_check(control, Runtime.selector(c"isAccessibilityFocused"), Access.has_focus_cb(), check)
+        && Access.add_switch(control, Runtime.selector(c"setAccessibilityFocused:"), Access.reached_cb(), switch)
+        && Access.add_check(control, Runtime.selector(c"accessibilityPerformPress"), Access.pressed_part_cb(), check)
+    if !made { return .None }
+    Runtime.register_class(view)
+    Runtime.register_class(control)
+    let field = Runtime.allocate_class(control, c"VialField", 0)?
+    let reads = Access.add_letters(field, Runtime.selector(c"accessibilityStringForRange:"), Access.letters_cb(), c"@@:{_NSRange=QQ}")
+        && Access.add_line(field, Runtime.selector(c"accessibilityLineForIndex:"), Access.line_cb(), c"q@:q")
+        && Access.add_span(field, Runtime.selector(c"accessibilityRangeForLine:"), Access.span_cb(), c"{_NSRange=QQ}@:q")
+        && Access.add_place(field, Runtime.selector(c"accessibilityFrameForRange:"), Access.place_cb(), c"{CGRect={CGPoint=dd}{CGSize=dd}}@:{_NSRange=QQ}")
+    if !reads { return .None }
+    Runtime.register_class(field)
+    .Some(Voice { view: Cocoa.init_frame(Cocoa.alloc(view), move frame), control, field })
+}
+
+priv fn Voice.make(v: Voice, role: Role) -> NsObj needs { Access, Cocoa } {
+    let obj = Cocoa.new_obj(match role {
+        .Text => Access.part_class(),
+        .Input => v.field,
+        _ => v.control,
+    })
+    Access.set_role(obj, ns_string(match role {
+        .Text => "AXStaticText",
+        .Button => "AXButton",
+        .Choice => "AXRadioButton",
+        .Input => "AXTextField",
+    }))
+    Access.set_parent(obj, v.view)
+    obj
+}
+
+/// Tells macOS about one part. AppKit counts from the bottom, the panel from the top.
+priv fn describe(obj: NsObj, part: Part, height: f64) needs { Access, Cocoa } {
+    let at = CgRect { origin: CgPoint { x: part.at.x, y: height - part.at.bottom() }, size: CgSize { width: part.at.w, height: part.at.h } }
+    Access.set_place(obj, at)
+    Access.set_enabled(obj, part.enabled)
+    if part.role == .Text {
+        Access.set_value(obj, ns_string(part.name))
+        return
+    }
+    Cocoa.set_label(obj, ns_string(part.name))
+    if part.role == .Choice { Access.set_value(obj, Cocoa.number(Cocoa.number_class(), if part.chosen { 1 } else { 0 })) }
+    if part.role == .Input {
+        Access.set_value(obj, ns_string(part.text))
+        Access.set_help(obj, ns_string(part.hint))
+        Access.set_length(obj, part.text.len().to_i64())
+        Access.set_selection(obj, NsRange { at: part.from, len: part.to - part.from })
+        Access.set_selected(obj, ns_string(part.text[part.from..part.to]))
+    }
+}
+
+/// Brings macOS up to date with what the panel shows. A part that stays keeps its object, so VoiceOver keeps its place.
+pub fn Voice.update(mut v: Voice, p: Panel) needs { Access, Cocoa, Runtime } {
+    let old = std.mem.take(mut v.voiced)
+    let from = earlier([o.part.key.clone() for o in old], p.parts)
+    let gone: Vec<bool> = [true for _ in old]
+    let moved = old.len() != from.len()
+    for i in 0..from.len() {
+        if from[i] is .Some(k) { gone[k] = false }
+        if from[i] != .Some(i) { moved = true }
+        let obj = if from[i] is .Some(k) { old[k].obj } else { v.make(p.parts[i].role) }
+        v.voiced.push(Voiced { part: p.parts[i].clone(), obj })
+        let same = if from[i] is .Some(k) { old[k].part == p.parts[i] } else { false }
+        if !same { describe(obj, p.parts[i], p.height) }
+    }
+    if moved { v.hand_over() }
+    for i in 0..from.len() { if from[i] is .Some(k) { post_change(old[k].obj, old[k].part, p.parts[i]) } }
+    v.move_focus(p.standing())
+    for k in 0..old.len() { if gone[k] { Access.release(old[k].obj) } }
+}
+
+/// Gives macOS the parts in reading order.
+priv fn Voice.hand_over(v: Voice) needs { Access, Cocoa } {
+    let all = Access.array(Access.array_class())
+    for o in v.voiced { Access.append(all, o.obj) }
+    Access.set_children(v.view, all)
+    Access.post(v.view, ns_string("AXLayoutChanged"))
+}
+
+/// Tells VoiceOver what is different about a part that stays.
+priv fn post_change(obj: NsObj, was: Part, is: Part) needs { Access, Cocoa } {
+    if is.role == .Text { return }
+    if was.chosen != is.chosen || was.text != is.text { Access.post(obj, ns_string("AXValueChanged")) }
+    if was.text != is.text || was.from != is.from || was.to != is.to { Access.post(obj, ns_string("AXSelectedTextChanged")) }
+}
+
+priv fn Voice.move_focus(mut v: Voice, key: str) needs { Access, Cocoa, Runtime } {
+    let focus: Option<NsObj> = .None
+    for o in v.voiced { if o.part.key == key { focus = .Some(o.obj) } }
+    if focus == v.focus { return }
+    v.focus = focus
+    Access.attach(v.view, focus_key(), focus, ATTACH_RETAINED)
+    if focus is .Some(o) { Access.post(o, ns_string("AXFocusedUIElementChanged")) }
+}
+
+/// Speaks `text` at once.
+pub fn Voice.announce(v: Voice, text: str) needs { Access, Cocoa } {
+    let .Some(window) = Cocoa.window(v.view) else { return }
+    let about = Cocoa.dictionary(Cocoa.dictionary_class())
+    Cocoa.put(about, ns_string(text), ns_string("AXAnnouncementKey"))
+    Cocoa.put(about, Cocoa.number(Cocoa.number_class(), SPEAK_NOW), ns_string("AXPriorityKey"))
+    Access.post_about(window, ns_string("AXAnnouncementRequested"), about)
+}
+
+/// What the part behind `raw` stands for, unless it left the panel in the meantime.
+pub fn Voice.target_of(v: Voice, raw: i64) -> Option<Target> {
+    for o in v.voiced { if o.obj.raw.to_i64() == raw { return .Some(o.part.target) } }
+    .None
+}

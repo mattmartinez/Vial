@@ -151,23 +151,29 @@ priv fn Panel.draw_vial(p: Panel, mut e: Easel, v: VialView) {
 
 priv fn Panel.draw_base(mut p: Panel, mut s: Stage) {
     p.dirty = false
+    p.retold = true
     p.spots = []
+    p.parts = []
     p.vials = []
     p.bars = []
     s.e.c = s.backdrop.clone()
     p.draw_main(mut s.e)
     for v in p.vials { if !p.is_moving(v) { p.draw_vial(mut s.e, v) } }
     s.e.c.unclip()
+    let main = std.mem.take(mut p.parts)
     p.draw_header(mut s.e)
+    for part in move main { p.parts.push(move part) }
     p.draw_footer(mut s.e)
     if p.form.open {
         p.draw_moving(mut s.e)
         p.spots = []
+        p.parts = []
         p.draw_dialog(mut s.e)
     } else if !p.error.is_empty() {
         let n = p.notice_box(s.e)
         p.spots.push(Spot { at: n.at, clip: p.window(), target: .Nothing })
-        p.spots.push(Spot { at: n.dismiss, clip: p.window(), target: .Dismiss })
+        p.tell("error", p.error.clone(), n.at)
+        p.offer(Spot { at: n.dismiss, clip: p.window(), target: .Dismiss }, "Dismiss")
     }
 }
 
@@ -182,17 +188,17 @@ priv fn Panel.draw_header(mut p: Panel, mut e: Easel) {
     p.spots.push(Spot { at: Rect { x: 0.0, y: 0.0, w: PANEL_W, h: 113.0 }, clip: p.window(), target: .Header })
     e.icon(.Logo, LEFT + 17.5, 46.0, 35.0, RED)
     e.put(TITLE, "VIAL", LEFT + 45.0, 46.0, RED)
+    p.tell("status", p.status(), Rect { x: LEFT, y: 82.0, w: RIGHT - LEFT, h: 22.0 })
     if !p.notice.is_empty() {
         let line = e.fit(ROW, p.notice, RIGHT - LEFT)
         e.put(ROW, line, LEFT, 93.0, 0xbf9da4ff)
     } else {
-        let on: u64 = 0
-        for q in p.profiles { if q.is_on() { on += 1 } }
+        let (on, all) = p.count()
         e.signal(LEFT, 93.0, on > 0)
         let x = LEFT + 17.0
         x += e.put(ROW, "$on running", x, 93.0, SOFT) + 9.0
         x += e.put(ROW, "/", x, 93.0, 0x856568ff) + 9.0
-        e.put(ROW, "${p.profiles.len()} ${if p.profiles.len() == 1 { "profile" } else { "profiles" }}", x, 93.0, 0xbf9da4ff)
+        e.put(ROW, all, x, 93.0, 0xbf9da4ff)
     }
     let buttons: [(f64, Icon, Target, str); 2] = [(321.0, .Plus, .New, "New profile"), (355.0, .Cross, .Close, "Close")]
     for b in buttons {
@@ -203,7 +209,7 @@ priv fn Panel.draw_header(mut p: Panel, mut e: Easel) {
         e.fill(at, 4.0, if hot { 0x4a1a25ff } else { 0x170c0fb3 })
         e.icon(b.1, at.cx(), at.cy(), 18.0, if hot { 0xffffffff } else { 0xd6bfc100 | fade })
         p.ring_around(mut e, at, 4.0, b.2)
-        p.spots.push(Spot { at, clip: p.window(), target: b.2, tip: b.3.clone(), enabled: b.2 == .Close || !p.busy })
+        p.offer(Spot { at, clip: p.window(), target: b.2, tip: b.3.clone(), enabled: b.2 == .Close || !p.busy }, b.3)
     }
 }
 
@@ -238,8 +244,10 @@ priv fn Panel.draw_empty(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     let h = 170.0
     p.vials.push(VialView { at: Rect { x: mid - h * GLASS_RATIO * 0.5, y: top + 27.0, w: h * GLASS_RATIO, h }, clip: p.main(), vat: .None, lit: false })
     e.rule(Rect { x: LEFT, y: top, w: RIGHT - LEFT, h: 1.0 }, RULE_LINE)
-    e.put_center(HEADING, "No profiles yet", mid, top + 225.0, RED)
-    e.put_center(SMALL, "Create a Linux VM to run Docker locally.", mid, top + 254.0, MUTED)
+    let (what, how) = ("No profiles yet", "Create a Linux VM to run Docker locally.")
+    e.put_center(HEADING, what, mid, top + 225.0, RED)
+    e.put_center(SMALL, how, mid, top + 254.0, MUTED)
+    p.tell("empty", "$what. $how", Rect { x: LEFT, y: top + 207.0, w: RIGHT - LEFT, h: 58.0 })
     top + 289.0
 }
 
@@ -295,7 +303,7 @@ priv fn Panel.draw_bottle(mut p: Panel, mut e: Easel, i: u64, cell: Rect, clip: 
         e.fill(line, 0.0, RING)
     }
     if p.ring && p.focus == me { e.outline(cell.grow(-1.0), 0.0, RING) }
-    p.spots.push(Spot { at: cell, clip, target: me, tip: "${q.name} · ${q.label()}", enabled: !p.busy })
+    p.offer(Spot { at: cell, clip, target: me, tip: "${q.name} · ${q.label()}", enabled: !p.busy }, q.spoken())
 }
 
 priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
@@ -306,6 +314,7 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     let used = e.put_right(SMALL, about, RIGHT, top + 17.3, MUTED)
     e.put(BODY, e.fit(BODY, q.name, wide - used - 10.0), LEFT, top + 17.3, TEXT)
     e.rule(Rect { x: LEFT, y: top, w: wide, h: 35.0 }, ROW_LINE)
+    p.tell("about", "${q.name}, ${about.replace(" ·", ",")}", Rect { x: LEFT, y: top, w: wide, h: 35.0 })
     let y = top + 35.0
     let stats: [(str, u64, u64, str); 3] = [
         ("CPU", q.cpu, 100, "${q.cpu}%"),
@@ -315,6 +324,7 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
     for t in stats {
         e.put(ROW, t.0, LEFT, y + 14.5, SOFT)
         let value = e.put_right(ROW, if q.sampled { t.3.clone() } else { "—" }, RIGHT, y + 14.5, TEXT)
+        p.tell(t.0, "${t.0} ${if q.sampled { t.3.replace("/", "of") } else { "unknown" }}", Rect { x: LEFT, y, w: wide, h: 30.0 })
         let bar = Rect { x: LEFT + 68.0, y: y + 10.5, w: wide - 78.0 - std.f64.max(value, 108.0), h: 8.0 }
         p.draw_bar(mut e, bar, if q.sampled { percent(t.1, t.2) } else { 0 }, t.0, q.cpu)
         e.rule(Rect { x: LEFT, y, w: wide, h: 30.0 }, ROW_LINE)
@@ -326,13 +336,18 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
         e.fill(box, 6.0, CHIP)
         e.outline(box, 6.0, FIELD_LINE)
         for i in 0..lines.len() { e.put(SMALL, lines[i], LEFT + 12.0, box.y + 18.5 + i.to_f64() * 17.0, ALERT) }
+        p.tell("warning", q.warning, box)
         y += box.h + 20.0
     }
-    e.put(SMALL, "Containers (${q.containers.len()})", LEFT, y + 15.3, DIM)
+    let title = "Containers (${q.containers.len()})"
+    e.put(SMALL, title, LEFT, y + 15.3, DIM)
+    p.tell("containers", title, Rect { x: LEFT, y, w: wide, h: 30.0 })
     e.put_right(SMALL, "Port", RIGHT - 34.0, y + 15.3, DIM)
     y += 30.0
     if q.containers.is_empty() {
-        e.put(SMALL, q.empty_hint(), LEFT, y + 9.0, MUTED)
+        let hint = q.empty_hint()
+        e.put(SMALL, hint, LEFT, y + 9.0, MUTED)
+        p.tell("hint", hint, Rect { x: LEFT, y: y - 2.0, w: wide, h: 22.0 })
         return y + 22.0
     }
     for i in 0..q.containers.len() { p.draw_service(mut e, q.containers[i], i, y + 30.0 * i.to_f64()) }
@@ -365,13 +380,15 @@ priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: 
     e.icon(if on { .Stop } else { .Start }, at.cx(), at.cy(), 15.6, if p.is_hot(me) { RING } else { 0x9e878dff })
     p.ring_around(mut e, at.grow(-3.0), 3.0, me)
     let row = Rect { x: LEFT, y, w: vein.x - LEFT - 6.0, h: 30.0 }
-    let parts: [(Rect, Target, str); 4] = [
-        (row, .Nothing, "${c.name} · ${c.state}"),
-        (vein.grow(6.0), .Nothing, c.usage()),
-        (Rect { x: RIGHT - 34.0 - ports_w, y, w: ports_w, h: 30.0 }, .Nothing, c.ports.clone()),
-        (at, me, "${if on { "stop" } else { "start" }} ${c.name}"),
+    let tips: [(Rect, str); 3] = [
+        (row, "${c.name} · ${c.state}"),
+        (vein.grow(6.0), c.usage()),
+        (Rect { x: RIGHT - 34.0 - ports_w, y, w: ports_w, h: 30.0 }, c.ports.clone()),
     ]
-    for s in parts { p.spots.push(Spot { at: s.0, clip: p.main(), target: s.1, tip: s.2.clone(), enabled: !p.busy }) }
+    for s in tips { p.spots.push(Spot { at: s.0, clip: p.main(), target: .Nothing, tip: s.1.clone(), enabled: !p.busy }) }
+    p.tell("row ${c.id}", c.spoken(), Rect { x: LEFT, y, w: RIGHT - LEFT - 30.0, h: 30.0 })
+    let (tip, name) = if on { ("stop ${c.name}", "Stop ${c.name}") } else { ("start ${c.name}", "Start ${c.name}") }
+    p.offer(Spot { at, clip: p.main(), target: me, tip, enabled: !p.busy }, name)
 }
 
 /// A button with an icon, a label or both. Returns its width.
@@ -395,7 +412,14 @@ priv fn Panel.draw_button(mut p: Panel, mut e: Easel, x: f64, y: f64, icon: Opti
     }
     e.put(BODY, label, pen, at.cy(), ink | fade)
     p.ring_around(mut e, at, radius, target)
-    p.spots.push(Spot { at, clip: p.window(), target, tip: if label.is_empty() { "Restart" } else { "" }, enabled: enabled && !p.busy })
+    let machine = if p.current() is .Some(q) { q.name } else { "" }
+    let name = match target {
+        .Ssh => "SSH to $machine",
+        .Restart => "Restart $machine",
+        .Power => "$label $machine",
+        _ => label.clone(),
+    }
+    p.offer(Spot { at, clip: p.window(), target, tip: if label.is_empty() { "Restart" } else { "" }, enabled: enabled && !p.busy }, name)
     w
 }
 
@@ -478,25 +502,30 @@ priv fn dialog_input(i: u64) -> Rect {
     Rect { x: DIALOG.right() - 23.0 - 157.0, y: tops[i], w: 157.0, h: 33.0 }
 }
 
+/// A hint, or in its place what is wrong with the fields above it.
+priv fn Panel.draw_note(mut p: Panel, mut e: Easel, key: str, y: f64, hint: str, wrong: bool) {
+    let at = Rect { x: DIALOG.x + 23.0, y, w: DIALOG.w - 46.0, h: 33.6 }
+    let text = if wrong { p.form.problem.clone() } else { hint.clone() }
+    let lines = e.wrap(SMALL, text, at.w)
+    for i in 0..lines.len() { e.put(SMALL, lines[i], at.x, y + i.to_f64() * 16.8, if wrong { HOT } else { MUTED }) }
+    p.tell(key, text, Rect { x: at.x, y: y - 8.4, w: at.w, h: at.h })
+}
+
 priv fn Panel.draw_dialog(mut p: Panel, mut e: Easel) {
-    let f = p.form.clone()
     e.fill(p.window(), 0.0, 0x080507c9)
     e.shadow(DIALOG, 12.0, 18.0, 50.0, 0x000000cc)
     e.slope(DIALOG, 12.0, 125.0, 0x1e0e13ff, 0x120b0eff, 1.0)
     e.outline(DIALOG, 12.0, FRAME)
     let left = DIALOG.x + 23.0
     e.put(HEADING, "New profile", left, DIALOG.y + 37.0, RED)
+    p.tell("dialog", "New profile", Rect { x: left, y: DIALOG.y + 19.0, w: DIALOG.w - 46.0, h: 36.0 })
+    let bad = !p.form.problem.is_empty()
     let labels: [str; 4] = ["Profile name", "CPUs", "Memory (GiB)", "Disk (GiB)"]
-    for i in 0..4 { p.draw_input(mut e, f.fields[i], labels[i], i, left) }
-    let hints: [(f64, str, bool); 2] = [
-        (236.4, "Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit.", f.wrong == 0),
-        (425.5, "First boot downloads Linux and Docker. No host directories will be shared.", f.wrong > 0),
-    ]
-    for h in hints {
-        let wrong = h.2 && !f.problem.is_empty()
-        let lines = if wrong { e.wrap(SMALL, f.problem, DIALOG.w - 46.0) } else { e.wrap(SMALL, h.1, DIALOG.w - 46.0) }
-        for i in 0..lines.len() { e.put(SMALL, lines[i], left, h.0 + i.to_f64() * 16.8, if wrong { HOT } else { MUTED }) }
+    for i in 0..4 {
+        p.draw_input(mut e, p.form.fields[i].clone(), labels[i], i, left)
+        if i == 0 { p.draw_note(mut e, "name note", 236.4, "Use lowercase letters, digits, underscores or hyphens. Start with a letter or digit.", bad && p.form.wrong == 0) }
     }
+    p.draw_note(mut e, "boot note", 425.5, "First boot downloads Linux and Docker. No host directories will be shared.", bad && p.form.wrong > 0)
     p.draw_button(mut e, left, 466.0, .None, "Cancel", .Cancel, false, true)
     let w = p.button_width(e, false, "Create & start", true)
     let _ = p.draw_button(mut e, DIALOG.right() - 23.0 - w, 466.0, .None, "Create & start", .Create, true, true)
@@ -505,7 +534,7 @@ priv fn Panel.draw_dialog(mut p: Panel, mut e: Easel) {
 priv fn Panel.draw_input(mut p: Panel, mut e: Easel, f: Field, label: str, i: u64, left: f64) {
     let at = dialog_input(i)
     let here = p.focus == (Target.Input { index: i })
-    p.spots.push(Spot { at, clip: p.window(), target: Target.Input { index: i } })
+    p.offer(Spot { at, clip: p.window(), target: Target.Input { index: i } }, label)
     e.put(ROW, label, left, at.cy(), TEXT)
     e.fill(at, 6.0, CHIP)
     e.outline(at, 6.0, if here { RING } else { FIELD_LINE })

@@ -1,39 +1,15 @@
-/// The tray icon: a StatusNotifierItem with a two-line menu, the pair every Linux tray host reads. It speaks the D-Bus
-/// wire protocol itself.
+/// The tray icon: a StatusNotifierItem with a two-line menu, the pair every Linux tray host reads.
 namespace serum
 
-priv const DBUS_CALL: u8 = 1
-priv const DBUS_RETURN: u8 = 2
-priv const DBUS_ERROR: u8 = 3
-priv const DBUS_SIGNAL: u8 = 4
-priv const DBUS_NO_REPLY: u8 = 1
-
-priv const DBUS_MAX_FIELDS: u64 = 67108864
-priv const DBUS_MAX_MESSAGE: u64 = 134217728
-priv const DBUS_MAX_DEPTH: u64 = 64
-priv const SASL_MAX_LINE: u64 = 16384
-priv const TRAY_READ_CHUNK: u64 = 65536
-priv const TRAY_READS_PER_PUMP: u64 = 32
-priv const TRAY_MAX_BACKLOG: u64 = 8388608
-priv const TRAY_CONNECT_NS: u64 = 2000000000
-
-priv const DBUS_NAME: str = "org.freedesktop.DBus"
-priv const DBUS_PATH: str = "/org/freedesktop/DBus"
-priv const PROPS_IFACE: str = "org.freedesktop.DBus.Properties"
-priv const INTROSPECT_IFACE: str = "org.freedesktop.DBus.Introspectable"
-priv const PEER_IFACE: str = "org.freedesktop.DBus.Peer"
 priv const ITEM_PATH: str = "/StatusNotifierItem"
 priv const ITEM_IFACE: str = "org.kde.StatusNotifierItem"
 priv const MENU_PATH: str = "/StatusNotifierItem/Menu"
 priv const MENU_IFACE: str = "com.canonical.dbusmenu"
 priv const WATCHER: str = "org.kde.StatusNotifierWatcher"
 
-priv const ERR_ARGS: str = "org.freedesktop.DBus.Error.InvalidArgs"
-priv const ERR_OBJECT: str = "org.freedesktop.DBus.Error.UnknownObject"
-priv const ERR_INTERFACE: str = "org.freedesktop.DBus.Error.UnknownInterface"
-priv const ERR_METHOD: str = "org.freedesktop.DBus.Error.UnknownMethod"
-priv const ERR_PROPERTY: str = "org.freedesktop.DBus.Error.UnknownProperty"
-priv const ERR_READ_ONLY: str = "org.freedesktop.DBus.Error.PropertyReadOnly"
+priv const READING_NAME: str = "org.a11y.Bus"
+priv const READING_PATH: str = "/org/a11y/bus"
+priv const READING_STATUS: str = "org.a11y.Status"
 
 @derive(Copy, Eq)
 pub enum TrayEvent {
@@ -42,279 +18,8 @@ pub enum TrayEvent {
     Quit
     /// The desktop asks programs to keep animations to a minimum.
     Still
-}
-
-/// Encodes D-Bus values, aligned from the start of the buffer.
-pub struct BusWriter {
-    pub bytes: std.bytes.Bytes
-}
-
-@derive(Copy)
-pub struct BusArray {
-    len_at: u64
-    start: u64
-}
-
-pub fn BusWriter.new() -> BusWriter { BusWriter { bytes: std.bytes.Bytes.new() } }
-pub fn BusWriter.finish(move w: BusWriter) -> Vec<u8> { std.bytes.Bytes.into_vec(move w.bytes) }
-
-pub fn BusWriter.align(mut w: BusWriter, to: u64) {
-    while w.bytes.len() % to != 0 { w.bytes.push_byte(0u8) }
-}
-
-pub fn BusWriter.put_byte(mut w: BusWriter, v: u8) { w.bytes.push_byte(v) }
-
-pub fn BusWriter.put_u32(mut w: BusWriter, v: u32) {
-    w.align(4)
-    w.bytes.push_u32_le(v)
-}
-
-pub fn BusWriter.put_i32(mut w: BusWriter, v: i32) { w.put_u32((v.to_i64() & 0xffffffff).to_u32()) }
-pub fn BusWriter.put_bool(mut w: BusWriter, v: bool) { w.put_u32(if v { 1 } else { 0 }) }
-
-/// Encodes a string or an object path.
-pub fn BusWriter.put_str(mut w: BusWriter, s: str) {
-    w.put_u32(s.len().to_u32())
-    w.bytes.push_str(s)
-    w.bytes.push_byte(0u8)
-}
-
-pub fn BusWriter.put_sig(mut w: BusWriter, s: str) {
-    w.bytes.push_byte(s.len().to_u8())
-    w.bytes.push_str(s)
-    w.bytes.push_byte(0u8)
-}
-
-pub fn BusWriter.open_array(mut w: BusWriter, elem_align: u64) -> BusArray {
-    w.put_u32(0)
-    let len_at = w.bytes.len() - 4
-    w.align(elem_align)
-    BusArray { len_at, start: w.bytes.len() }
-}
-
-pub fn BusWriter.close_array(mut w: BusWriter, a: BusArray) {
-    w.bytes.put_u32_le(a.len_at, (w.bytes.len() - a.start).to_u32())
-}
-
-pub fn BusWriter.put_str_variant(mut w: BusWriter, sig: str, s: str) {
-    w.put_sig(sig)
-    w.put_str(s)
-}
-
-pub fn bus_align(mut r: std.bytes.Reader, to: u64) -> Option<()> { r.skip((to - r.pos() % to) % to) }
-
-pub fn bus_u32(mut r: std.bytes.Reader) -> Option<u32> {
-    bus_align(mut r, 4)?
-    r.u32_le()
-}
-
-pub fn bus_i32(mut r: std.bytes.Reader) -> Option<i32> {
-    bus_align(mut r, 4)?
-    r.i32_le()
-}
-
-priv fn bus_text(mut r: std.bytes.Reader, len: u64) -> Option<str> {
-    let text = (try std.text.from_utf8_slice(r.take(len)?)).ok()?
-    if r.u8()? == 0u8 { .Some(move text) } else { .None }
-}
-
-/// Decodes a string or an object path.
-pub fn bus_str(mut r: std.bytes.Reader) -> Option<str> {
-    let len = bus_u32(mut r)?.to_u64()
-    bus_text(mut r, len)
-}
-
-pub fn bus_sig(mut r: std.bytes.Reader) -> Option<str> {
-    let len = r.u8()?.to_u64()
-    bus_text(mut r, len)
-}
-
-priv fn bus_type_align(code: u8) -> Option<u64> {
-    match code {
-        'y' | 'g' | 'v' => .Some(1),
-        'n' | 'q' => .Some(2),
-        'b' | 'i' | 'u' | 'h' | 's' | 'o' | 'a' => .Some(4),
-        'x' | 't' | 'd' | '(' | '{' => .Some(8),
-        _ => .None,
-    }
-}
-
-/// Returns the index after the complete type that starts at `at`.
-pub fn bus_type_end(sig: [u8], at: u64, depth: u64) -> Option<u64> {
-    if at >= sig.len() || depth > DBUS_MAX_DEPTH { return .None }
-    bus_type_align(sig[at])?
-    if sig[at] == 'a' { return bus_type_end(sig, at + 1, depth + 1) }
-    if sig[at] != '(' && sig[at] != '{' { return .Some(at + 1) }
-    let close: u8 = if sig[at] == '(' { ')' } else { '}' }
-    let next = bus_type_end(sig, at + 1, depth + 1)?
-    while next < sig.len() && sig[next] != close { next = bus_type_end(sig, next, depth + 1)? }
-    if next < sig.len() { .Some(next + 1) } else { .None }
-}
-
-/// Skips the value whose type starts at `at` and returns the index of the next type.
-pub fn bus_skip(mut r: std.bytes.Reader, sig: [u8], at: u64, depth: u64) -> Option<u64> {
-    let end = bus_type_end(sig, at, depth)?
-    let code = sig[at]
-    let width = bus_type_align(code)?
-    bus_align(mut r, width)?
-    match code {
-        's' | 'o' => { bus_str(mut r)? },
-        'g' => { bus_sig(mut r)? },
-        'v' => {
-            let inner = std.bytes.of_str(bus_sig(mut r)?)
-            if bus_skip(mut r, inner, 0, depth + 1)? != inner.len() { return .None }
-        },
-        'a' => {
-            let len = bus_u32(mut r)?.to_u64()
-            bus_align(mut r, bus_type_align(sig[at + 1])?)?
-            if len > r.remaining() { return .None }
-            let stop = r.pos() + len
-            while r.pos() < stop { bus_skip(mut r, sig, at + 1, depth + 1)? }
-            if r.pos() != stop { return .None }
-        },
-        '(' | '{' => {
-            let next = at + 1
-            while next + 1 < end { next = bus_skip(mut r, sig, next, depth + 1)? }
-        },
-        _ => r.skip(width)?,
-    }
-    .Some(end)
-}
-
-/// One D-Bus message. Empty header fields stay off the wire.
-pub struct BusMsg {
-    pub kind: u8
-    pub flags: u8 = 0
-    pub serial: u32 = 0
-    pub reply_to: u32 = 0
-    pub path: str = ""
-    pub iface: str = ""
-    pub member: str = ""
-    pub error: str = ""
-    pub dest: str = ""
-    pub sender: str = ""
-    pub sig: str = ""
-    pub body: Vec<u8> = []
-}
-
-pub enum BusFrame {
-    Partial
-    Malformed
-    Whole { msg: BusMsg, used: u64 }
-}
-
-priv fn put_field(mut w: BusWriter, code: u8, sig: str, value: str) {
-    if value.is_empty() { return }
-    w.align(8)
-    w.put_byte(code)
-    w.put_str_variant(sig, value)
-}
-
-pub fn BusMsg.encode(m: BusMsg) -> Vec<u8> {
-    let w = BusWriter.new()
-    w.put_byte('l')
-    w.put_byte(m.kind)
-    w.put_byte(m.flags)
-    w.put_byte(1u8)
-    w.put_u32(m.body.len().to_u32())
-    w.put_u32(m.serial)
-    let fields = w.open_array(8)
-    put_field(mut w, 1u8, "o", m.path)
-    put_field(mut w, 2u8, "s", m.iface)
-    put_field(mut w, 3u8, "s", m.member)
-    put_field(mut w, 4u8, "s", m.error)
-    if m.reply_to != 0 {
-        w.align(8)
-        w.put_byte(5u8)
-        w.put_sig("u")
-        w.put_u32(m.reply_to)
-    }
-    put_field(mut w, 6u8, "s", m.dest)
-    put_field(mut w, 7u8, "s", m.sender)
-    if !m.sig.is_empty() {
-        w.align(8)
-        w.put_byte(8u8)
-        w.put_sig("g")
-        w.put_sig(m.sig)
-    }
-    w.close_array(fields)
-    w.align(8)
-    w.bytes.push_bytes(m.body)
-    w.finish()
-}
-
-priv fn BusMsg.read_fields(mut m: BusMsg, mut r: std.bytes.Reader) -> Option<()> {
-    while r.remaining() > 0 {
-        bus_align(mut r, 8)?
-        let code = r.u8()?
-        let sig = bus_sig(mut r)?
-        let want = match code {
-            1 => "o",
-            2 | 3 | 4 | 6 | 7 => "s",
-            5 => "u",
-            8 => "g",
-            _ => sig.clone(),
-        }
-        if sig != want { return .None }
-        match code {
-            1 => m.path = bus_str(mut r)?,
-            2 => m.iface = bus_str(mut r)?,
-            3 => m.member = bus_str(mut r)?,
-            4 => m.error = bus_str(mut r)?,
-            5 => m.reply_to = bus_u32(mut r)?,
-            6 => m.dest = bus_str(mut r)?,
-            7 => m.sender = bus_str(mut r)?,
-            8 => m.sig = bus_sig(mut r)?,
-            _ => {
-                let types = std.bytes.of_str(sig)
-                if bus_skip(mut r, types, 0, 0)? != types.len() { return .None }
-            },
-        }
-    }
-    .Some(())
-}
-
-/// Decodes the message at the front of `data`.
-pub fn BusMsg.decode(data: [u8]) -> BusFrame {
-    if data.len() < 16 { return .Partial }
-    let body_len = std.bytes.load_u32_le(data, 4).to_u64()
-    let fields_len = std.bytes.load_u32_le(data, 12).to_u64()
-    let head = (16 + fields_len + 7) / 8 * 8
-    if data[0] != 'l' || data[3] != 1 || fields_len > DBUS_MAX_FIELDS || head + body_len > DBUS_MAX_MESSAGE { return .Malformed }
-    if data.len() < head + body_len { return .Partial }
-    let msg = BusMsg { kind: data[1], flags: data[2], serial: std.bytes.load_u32_le(data, 8), body: data[head..head + body_len].to_vec() }
-    let r = std.bytes.Reader.new(data[..16 + fields_len])
-    if r.skip(16).is_none() || msg.read_fields(mut r).is_none() { return .Malformed }
-    .Whole { msg: move msg, used: head + body_len }
-}
-
-@derive(Copy, Eq)
-pub enum SaslReply {
-    Waiting
-    Accepted { used: u64 }
-    Rejected
-}
-
-pub fn sasl_request(uid: u32) -> str { "\u{0}AUTH EXTERNAL ${std.enc.hex_str(std.bytes.of_str("$uid"))}\r\n" }
-
-pub fn sasl_reply(data: [u8]) -> SaslReply {
-    let end = std.bytes.find(data, 0, data.len(), std.bytes.of_str("\r\n"))
-    if end == data.len() { return if end > SASL_MAX_LINE { .Rejected } else { .Waiting } }
-    if end >= 3 && data[..3] == std.bytes.of_str("OK ")[..] { .Accepted { used: end + 2 } } else { .Rejected }
-}
-
-/// The path of the first Unix socket in a D-Bus address.
-pub fn bus_socket(spec: str) -> Option<str> {
-    for entry in spec.split(";") {
-        if !entry.starts_with("unix:") { continue }
-        for pair in entry.replace("unix:", "").split(",") {
-            if !pair.starts_with("path=") { continue }
-            let raw = (try std.enc.percent_decode_bytes(std.bytes.of_str(pair)[5..])).ok() ?? []
-            let path = std.text.from_utf8_slice(raw) ?? ""
-            if !path.is_empty() { return .Some(path) }
-        }
-    }
-    .None
+    /// A screen reader runs. `Tray.reader_bus` holds the address of its bus.
+    Reader
 }
 
 priv const MENU_LABELS: [str; 3] = ["", "Open Vial", "Quit Vial"]
@@ -371,20 +76,6 @@ priv fn has_properties(item: bool, iface: str) -> bool {
     iface.is_empty() || iface == (if item { ITEM_IFACE } else { MENU_IFACE })
 }
 
-priv struct BusReply {
-    error: str = ""
-    sig: str = ""
-    body: Vec<u8> = []
-}
-
-priv fn BusReply.of(sig: str, move w: BusWriter) -> BusReply { BusReply { sig: sig.clone(), body: w.finish() } }
-
-priv fn BusReply.fault(error: str, text: str) -> BusReply {
-    let w = BusWriter.new()
-    w.put_str(text)
-    BusReply { error: error.clone(), sig: "s", body: w.finish() }
-}
-
 /// The signature a method takes, or `None` when the object has no such method.
 priv fn method_args(item: bool, iface: str, member: str) -> Option<str> {
     let (home, args) = match member {
@@ -428,153 +119,11 @@ priv fn put_menu_node(mut w: BusWriter, id: u64, children: bool) {
     w.close_array(nested)
 }
 
-/// A non-blocking connection to the session bus.
-pub linear struct BusClient {
-    sock: std.os.Fd
-    rx: std.bytes.Bytes
-    tx: std.bytes.Bytes
-    serial: u32
-    closed: bool
-}
-
 priv fn connect_bus_socket() -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Unix, std.sys.Stdio } {
     let path = bus_socket(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") ?? std.path.join(std.sys.Env.var("XDG_RUNTIME_DIR") ?? "", "bus")
     let conn = (try std.sys.Unix.connect(path)).ok()
     if conn.is_none() { log("no session bus at $path, so no tray icon") }
     conn
-}
-
-/// Signs in on an already-connected session-bus socket.
-pub fn BusClient.open(move sock: std.os.Fd, deadline: u64) -> Option<BusClient> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let c = BusClient {
-        sock: move sock,
-        rx: std.bytes.Bytes.new(),
-        tx: std.bytes.Bytes.new(),
-        serial: 0,
-        closed: false,
-    }
-    if (try std.sys.Net.set_nonblocking(c.sock, true)).is_err() || !c.sign_in(deadline) || !c.hello(deadline) {
-        log("the session bus refused the connection")
-        c.close()
-        return .None
-    }
-    .Some(move c)
-}
-
-priv fn BusClient.sign_in(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let .Some(uid) = std.os.current_euid() else { return false }
-    c.tx.push_str(sasl_request(uid))
-    c.flush()
-    loop {
-        c.fill()
-        match sasl_reply(c.rx) {
-            .Accepted { used } => {
-                c.rx.consume(used)
-                c.tx.push_str("BEGIN\r\n")
-                return true
-            },
-            .Rejected => return false,
-            .Waiting => { if c.closed || !c.wait(deadline) { return false } },
-        }
-    }
-}
-
-priv fn BusClient.hello(mut c: BusClient, deadline: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Stdio } {
-    let serial = c.call_bus("Hello", "", [])
-    c.flush()
-    loop {
-        c.fill()
-        while c.next_msg() is .Some(m) {
-            if m.kind == DBUS_RETURN && m.reply_to == serial { return true }
-            if m.kind == DBUS_ERROR && m.reply_to == serial { return false }
-        }
-        c.flush()
-        if c.closed || !c.wait(deadline) { return false }
-    }
-}
-
-pub fn BusClient.fd(c: BusClient) -> i32 { c.sock.borrow().raw_fd() }
-pub fn BusClient.is_open(c: BusClient) -> bool { !c.closed }
-pub fn BusClient.has_pending_writes(c: BusClient) -> bool { !c.closed && !c.tx.is_empty() }
-pub fn BusClient.close(move c: BusClient) needs { std.sys.Net } {
-    let BusClient { sock, .. } = move c
-    std.sys.Net.close(move sock) ?? ()
-}
-
-pub fn BusClient.lose(mut c: BusClient, why: str) needs { std.sys.Stdio } {
-    if !c.closed { log("the tray lost the session bus: $why") }
-    c.closed = true
-}
-
-pub fn BusClient.post(mut c: BusClient, move m: BusMsg) -> u32 needs { std.sys.Stdio } {
-    c.serial += 1
-    m.serial = c.serial
-    if !c.closed { c.tx.push_bytes(m.encode()) }
-    if c.tx.len() > TRAY_MAX_BACKLOG { c.lose("it stopped reading") }
-    c.serial
-}
-
-pub fn BusClient.call_bus(mut c: BusClient, member: str, sig: str, move body: Vec<u8>) -> u32 needs { std.sys.Stdio } {
-    c.post(BusMsg { kind: DBUS_CALL, path: DBUS_PATH, iface: DBUS_NAME, member: member.clone(), dest: DBUS_NAME, sig: sig.clone(), body: move body })
-}
-
-pub fn BusClient.add_match(mut c: BusClient, rule: str) -> u32 needs { std.sys.Stdio } {
-    let w = BusWriter.new()
-    w.put_str(rule)
-    c.call_bus("AddMatch", "s", w.finish())
-}
-
-pub fn BusClient.fill(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
-    for _ in 0..TRAY_READS_PER_PUMP {
-        if c.closed { return }
-        let got = try std.sys.Net.recv_upto(c.sock, mut c.rx, TRAY_READ_CHUNK)
-        match got {
-            .Ok(n) if n > 0 => (),
-            .Ok(_) => c.lose("connection closed"),
-            .Err(err) if err.kind is .WouldBlock => return,
-            .Err(err) => c.lose(err.kind.message()),
-        }
-    }
-}
-
-pub fn BusClient.flush(mut c: BusClient) needs { std.sys.Net, std.sys.Stdio } {
-    while c.has_pending_writes() {
-        let sent = try std.sys.Net.send_from(c.sock, c.tx, 0)
-        match sent {
-            .Ok(n) => c.tx.consume(n),
-            .Err(err) if err.kind is .WouldBlock => return,
-            .Err(err) => c.lose(err.kind.message()),
-        }
-    }
-}
-
-/// Sleeps until the socket is ready. Returns false once `deadline` passes.
-pub fn BusClient.wait(c: BusClient, deadline: u64) -> bool needs { std.sys.Poll, std.sys.Clock } {
-    let now = std.sys.Clock.now()
-    if now >= deadline { return false }
-    let opened = (try std.sys.Poll.open()).ok()
-    let .Some(p) = move opened else { return false }
-    let read = std.sys.Interest.of(.Readable)
-    let want = if c.has_pending_writes() { read.with(.Writable) } else { read }
-    let events: Vec<std.sys.PollEvent> = []
-    let ready = (try std.sys.Poll.register(mut p, c.fd(), std.sys.Token { raw: 1 }, want)).is_ok()
-        && (try std.sys.Poll.wait(mut p, mut events, .Some(deadline - now))).is_ok()
-    std.sys.Poll.close(mut p) ?? ()
-    ready
-}
-
-pub fn BusClient.next_msg(mut c: BusClient) -> Option<BusMsg> needs { std.sys.Stdio } {
-    match move BusMsg.decode(c.rx.view_of()) {
-        .Partial => .None,
-        .Malformed => {
-            c.lose("malformed message")
-            .None
-        },
-        .Whole { msg, used } => {
-            c.rx.consume(used)
-            .Some(move msg)
-        },
-    }
 }
 
 /// The tray icon and its menu, served over the session bus.
@@ -586,6 +135,9 @@ pub linear struct Tray {
     folder: str
     registration: u32
     motion: u32
+    reading: u32
+    address: u32
+    pub reader_bus: str
     /// A tray host took the icon.
     shown: bool
 }
@@ -600,9 +152,9 @@ pub fn Tray.start(folder: str) -> Option<Tray> needs { std.sys.Env, std.sys.Unix
 
 /// Signs in on a connected session-bus socket.
 pub fn Tray.open(move sock: std.os.Fd, folder: str) -> Option<Tray> needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Stdio } {
-    let bus = BusClient.open(move sock, std.sys.Clock.now() + TRAY_CONNECT_NS)?
+    let bus = BusClient.open(move sock, "session bus", std.sys.Clock.now() + BUS_CONNECT_NS)?
     let name = "org.kde.StatusNotifierItem-${std.sys.Process.pid()}-1"
-    .Some(Tray { bus: move bus, events: [], name, folder: folder.clone(), registration: 0, motion: 0, shown: false })
+    .Some(Tray { bus: move bus, events: [], name, folder: folder.clone(), registration: 0, motion: 0, reading: 0, address: 0, reader_bus: "", shown: false })
 }
 
 /// Whether the icon is there to bring a closed window back.
@@ -626,6 +178,10 @@ pub fn Tray.announce(mut t: Tray) needs { std.sys.Net, std.sys.Stdio } {
     let _ = t.bus.add_match("type='signal',sender='$DBUS_NAME',interface='$DBUS_NAME',member='NameOwnerChanged',arg0='$WATCHER'")
     t.register()
     t.ask_motion()
+    let _ = t.bus.add_match("type='signal',sender='$READING_NAME',path='$READING_PATH',interface='$PROPS_IFACE',member='PropertiesChanged',arg0='$READING_STATUS'")
+    // This service can start after the panel. It then says nothing about a screen reader that was already on.
+    let _ = t.bus.add_match("type='signal',sender='$DBUS_NAME',interface='$DBUS_NAME',member='NameOwnerChanged',arg0='$READING_NAME'")
+    t.ask_reading()
     t.bus.flush()
 }
 
@@ -651,6 +207,36 @@ priv fn Tray.ask_motion(mut t: Tray) needs { std.sys.Stdio } {
     })
 }
 
+/// Asks whether a screen reader runs. The bus also tells when that changes.
+priv fn Tray.ask_reading(mut t: Tray) needs { std.sys.Stdio } {
+    let w = BusWriter.new()
+    w.put_str(READING_STATUS)
+    t.reading = t.bus.post(BusMsg { kind: DBUS_CALL, flags: DBUS_NO_START, path: READING_PATH, iface: PROPS_IFACE, member: "GetAll", dest: READING_NAME, sig: "s", body: w.finish() })
+}
+
+/// Whether the properties that follow say that a program reads windows.
+priv fn is_read(mut r: std.bytes.Reader) -> Option<bool> {
+    let len = bus_u32(mut r)?.to_u64()
+    bus_align(mut r, 8)?
+    let stop = r.pos() + len
+    let on = false
+    while r.pos() < stop {
+        bus_align(mut r, 8)?
+        let name = bus_str(mut r)?
+        if bus_sig(mut r)? != "b" { return .None }
+        if bus_u32(mut r)? != 0 && (name == "IsEnabled" || name == "ScreenReaderEnabled") { on = true }
+    }
+    .Some(on)
+}
+
+/// Asks for the address of the bus that screen readers use, once `m` says that one runs.
+priv fn Tray.hear_reading(mut t: Tray, m: BusMsg) needs { std.sys.Stdio } {
+    let r = std.bytes.Reader.new(m.body)
+    if m.kind == DBUS_SIGNAL && bus_str(mut r) != .Some(READING_STATUS) { return }
+    if is_read(mut r) != .Some(true) { return }
+    t.address = t.bus.post(BusMsg { kind: DBUS_CALL, path: READING_PATH, iface: READING_NAME, member: "GetAddress", dest: READING_NAME })
+}
+
 /// Whether the portal's answer asks for less motion. A portal without that setting answers with an error.
 priv fn wants_stillness(m: BusMsg) -> bool {
     let r = std.bytes.Reader.new(m.body)
@@ -673,10 +259,7 @@ priv fn Tray.receive(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
     match m.kind {
         DBUS_CALL => {
             let reply = t.answer_call(m)
-            if (m.flags & DBUS_NO_REPLY) != 0 { return }
-            let kind = if reply.error.is_empty() { DBUS_RETURN } else { DBUS_ERROR }
-            let BusReply { error, sig, body } = move reply
-            let _ = t.bus.post(BusMsg { kind, flags: DBUS_NO_REPLY, reply_to: m.serial, dest: m.sender.clone(), error: move error, sig: move sig, body: move body })
+            t.bus.answer(m, move reply)
         },
         DBUS_RETURN | DBUS_ERROR => {
             if m.reply_to == t.registration {
@@ -684,9 +267,18 @@ priv fn Tray.receive(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
                 log(if t.shown { "tray icon ready" } else { "no tray took the icon: ${m.error}" })
             }
             if m.reply_to == t.motion && wants_stillness(m) { t.events.push(.Still) }
+            if m.reply_to == t.reading && m.kind == DBUS_RETURN && m.sig == "a{sv}" { t.hear_reading(m) }
+            if m.reply_to == t.address && m.kind == DBUS_RETURN && m.sig == "s" {
+                let r = std.bytes.Reader.new(m.body)
+                t.reader_bus = bus_str(mut r) ?? ""
+                t.events.push(.Reader)
+            }
         },
         DBUS_SIGNAL => {
-            let .Some(owner) = watcher_owner(m) else { return }
+            if m.path == READING_PATH && m.member == "PropertiesChanged" && m.sig == "sa{sv}as" { t.hear_reading(m) }
+            let .Some((name, owner)) = new_owner(m) else { return }
+            if name == READING_NAME && !owner.is_empty() { t.ask_reading() }
+            if name != WATCHER { return }
             t.shown = false
             if owner.is_empty() { log("the tray is gone") } else { t.register() }
         },
@@ -694,14 +286,14 @@ priv fn Tray.receive(mut t: Tray, move m: BusMsg) needs { std.sys.Stdio } {
     }
 }
 
-/// The new owner of the tray host's name, when `m` announces one. Empty means that the tray went away.
-priv fn watcher_owner(m: BusMsg) -> Option<str> {
+/// The name of a service and its new owner, when `m` announces one. Without an owner, the service went away.
+priv fn new_owner(m: BusMsg) -> Option<(str, str)> {
     if m.sender != DBUS_NAME || m.iface != DBUS_NAME || m.member != "NameOwnerChanged" || m.sig != "sss" { return .None }
     let r = std.bytes.Reader.new(m.body)
     let name = bus_str(mut r)?
     bus_str(mut r)?
     let owner = bus_str(mut r)?
-    if name == WATCHER { .Some(owner) } else { .None }
+    .Some((name, owner))
 }
 
 priv fn Tray.answer_call(mut t: Tray, m: BusMsg) -> BusReply {

@@ -9,7 +9,7 @@ xkb_keycodes "test" {
     minimum = 8;
     maximum = 255;
     <ESC> = 9; <AE01> = 10; <BKSP> = 22; <TAB> = 23; <AD03> = 26; <RTRN> = 36; <AC01> = 38; <LFSH> = 50;
-    <AB04> = 55; <CAPS> = 66; <NMLK> = 77; <KP7> = 79; <RALT> = 108; <LEFT> = 113; <DELE> = 119;
+    <AB04> = 55; <CAPS> = 66; <NMLK> = 77; <KP7> = 79; <RALT> = 108; <LEFT> = 113; <INS> = 118; <DELE> = 119;
     alias <DEL2> = <DELE>;
 };
 xkb_types "test" {
@@ -49,6 +49,7 @@ xkb_symbols "test" {
     key <KP7> { [ KP_Home, KP_7 ] };
     key <RALT> { [ ISO_Level3_Shift ] };
     key <LEFT> { repeat = No, [ Left ] };
+    key <INS> { [ Insert ] };
     key <DEL2> { [ Delete ] };
     modifier_map Shift { <LFSH> };
     modifier_map Lock { <CAPS> };
@@ -76,6 +77,7 @@ priv fn offers() -> Vec<(str, u32)> {
     [
         ("wl_compositor", 6), ("wl_shm", 2), ("wl_output", 4), ("wl_seat", 9), ("xdg_wm_base", 7),
         ("wp_viewporter", 1), ("wp_fractional_scale_manager_v1", 1), ("wp_cursor_shape_manager_v1", 2),
+        ("wl_data_device_manager", 4),
     ]
 }
 
@@ -265,7 +267,10 @@ test "the handshake binds each global at a version the panel speaks" {
     provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let .Some(s) = Desk.open()? else { return }
         s.watch()
-        let wanted: [(str, u32); 6] = [("wl_compositor", 4), ("wl_shm", 1), ("wl_seat", 7), ("xdg_wm_base", 5), ("wp_cursor_shape_manager_v1", 1), ("wl_output", 0)]
+        let wanted: [(str, u32); 7] = [
+            ("wl_compositor", 4), ("wl_shm", 1), ("wl_seat", 7), ("xdg_wm_base", 5), ("wp_cursor_shape_manager_v1", 1),
+            ("wl_data_device_manager", 3), ("wl_output", 0),
+        ]
         for v in wanted { assert bound(s.seen, v.0).1 == v.1 }
         assert s.keyboard() != 0
         assert s.pointer() != 0
@@ -460,15 +465,15 @@ test "keys arrive as keysyms and text, and a held key repeats on time" {
         send(s.peer, k, 5, [25, 200])
         send(s.peer, k, 3, [1, 1, 30, 1])
         assert s.w.pump(1000.0) == [WinEvent.Key { sym: 0x61, ctrl: false }, WinEvent.Text { cp: 0x61 }]
-        assert s.w.next_repeat_ms(1000.0) == .Some(200.0)
+        assert s.w.next_due_ms(1000.0) == .Some(200.0)
         assert s.w.pump(1199.0).is_empty()
         assert s.w.pump(1200.0).len() == 2
-        assert s.w.next_repeat_ms(1200.0) == .Some(40.0)
+        assert s.w.next_due_ms(1200.0) == .Some(40.0)
         assert s.w.pump(1330.0).len() == 2
-        assert s.w.next_repeat_ms(1330.0) == .Some(30.0)
+        assert s.w.next_due_ms(1330.0) == .Some(30.0)
         send(s.peer, k, 3, [2, 2, 30, 0])
         assert s.w.pump(1335.0).is_empty()
-        assert s.w.next_repeat_ms(1335.0) == .None
+        assert s.w.next_due_ms(1335.0) == .None
 
         send(s.peer, k, 4, [3, SHIFT, 0, 0, 0])
         send(s.peer, k, 3, [3, 3, 2, 1])
@@ -477,9 +482,9 @@ test "keys arrive as keysyms and text, and a held key repeats on time" {
         assert s.w.pump(1400.0) == [WinEvent.Key { sym: 0x21, ctrl: false }, WinEvent.Text { cp: 0x21 }, WinEvent.Key { sym: 0x76, ctrl: true }]
         send(s.peer, k, 3, [5, 4, 30, 1])
         let _ = s.w.pump(1500.0)
-        assert s.w.next_repeat_ms(1500.0).is_some()
+        assert s.w.next_due_ms(1500.0).is_some()
         send(s.peer, k, 5, [0xffffffff, 200])
-        assert s.w.pump(1500.0).is_empty() && s.w.next_repeat_ms(1500.0).is_none()
+        assert s.w.pump(1500.0).is_empty() && s.w.next_due_ms(1500.0).is_none()
         send(s.peer, k, 2, [5, 0])
         assert s.w.pump(5000.0).is_empty()
         send(s.peer, k, 3, [6, 5, 0xffffffff, 1])
@@ -504,6 +509,121 @@ test "a keyboard that leaves and returns gets a new object" {
         send_keymap(s.peer, again, KEYMAP)
         send(s.peer, again, 3, [1, 1, 1, 1])
         assert s.w.pump(0.0) == [WinEvent.Key { sym: 0xff1b, ctrl: false }]
+        s.close()
+    }
+}
+
+/// Announces something that another program holds ready, under the given names.
+priv fn Desk.offer(s: Desk, id: u32, kinds: [str]) needs { WindowTest } {
+    send(s.peer, s.clipboard(), 0, [id])
+    for kind in kinds {
+        let m = WlMsg.new(id, 0u16)
+        m.put_str(kind)
+        std.sys.Net.send(s.peer, m.finish()) ?? ()
+    }
+}
+
+priv fn Desk.clipboard(s: Desk) -> u32 { made_by(s.seen, s.id_of("wl_data_device_manager"), 1, 0) }
+
+/// Presses and releases a key with these modifiers.
+priv fn Desk.chord(s: Desk, mods: u32, key: u32) needs { WindowTest } {
+    let k = s.keyboard()
+    send(s.peer, k, 4, [1, mods, 0, 0, 0])
+    send(s.peer, k, 3, [2, 1, key, 1])
+    send(s.peer, k, 3, [3, 1, key, 0])
+}
+
+/// The name of the text that the panel asked for on offer `id`, and the socket that came along.
+priv fn Desk.asked(s: Desk, id: u32) -> (str, std.os.Fd) needs { WindowTest } {
+    let io = WireOs.malloc(4096)
+    wl_put_u64_ptr(io, 1024, io.raw())
+    wl_put_u64_ptr(io, 1032, 1024)
+    let hdr = MsgHdr { name: 0, namelen: 0, _pad0: 0, iov: io.raw() + 1024, iovlen: 1, control: io.raw() + 2048, controllen: 64, flags: 0, _pad1: 0 }
+    let n = WireOs.recvmsg(s.peer.borrow().raw_fd(), mut hdr, MSG_DONTWAIT) ?? 0
+    let raw = std.bytes.Bytes.new()
+    for i in 0..n.to_u64() { raw.push_byte(io.read_at(i)) }
+    let kind = ""
+    for q in take_requests(mut raw) {
+        let at: u64 = 0
+        if q.id == id && q.opcode == 1 { kind = wl_str(q.data, mut at) ?? "" }
+    }
+    assert !kind.is_empty() && hdr.controllen == 24
+    let fd = std.os.from_raw(wl_get_u32_ptr(io, 2064).to_i32())
+    WireOs.free(io)
+    (kind, move fd)
+}
+
+test "a paste brings the text of the clipboard" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
+        let .Some(s) = Desk.open()? else { return }
+        send_keymap(s.peer, s.keyboard(), KEYMAP)
+        s.w.paste()
+        s.offer(0xff000001, ["image/png"])
+        send(s.peer, s.clipboard(), 5, [0xff000001])
+        assert s.w.pump(0.0).is_empty()
+        s.w.paste()
+        assert requests(s.peer).is_empty() && s.w.next_due_ms(0.0) == .None
+
+        s.offer(0xff000002, ["image/png", "text/plain", "text/plain;charset=utf-8", "UTF8_STRING"])
+        send(s.peer, s.clipboard(), 5, [0xff000002])
+        assert s.w.pump(0.0).is_empty() && has(requests(s.peer), 0xff000001, 2, [])
+        let ways: [(u32, u32); 4] = [(CTRL, 47), (CTRL | SHIFT, 47), (CTRL | LOCK, 47), (SHIFT, 110)]
+        for how in ways {
+            s.chord(how.0, how.1)
+            assert s.w.pump(0.0) == [WinEvent.Key { sym: 'v', ctrl: true }]
+            s.w.paste()
+            assert s.w.next_due_ms(0.0) == .Some(PASTE_LOOK_MS)
+            let (kind, theirs) = s.asked(0xff000002)
+            assert kind == "text/plain;charset=utf-8"
+            std.sys.Net.send(theirs, std.bytes.of_str("my")) ?? ()
+            assert s.w.pump(5.0).is_empty()
+            std.sys.Net.send(theirs, std.bytes.of_str("-box\n")) ?? ()
+            std.sys.Net.close(move theirs) ?? ()
+            assert s.w.pump(10.0) == [.Pasted] && s.w.pasted == "my-box\n" && s.w.next_due_ms(10.0) == .None
+        }
+        s.chord(0, 110)
+        assert s.w.pump(20.0) == [WinEvent.Key { sym: 0xff63, ctrl: false }]
+        send(s.peer, s.clipboard(), 5, [0])
+        assert s.w.pump(20.0).is_empty() && has(requests(s.peer), 0xff000002, 2, [])
+        s.w.paste()
+        assert requests(s.peer).is_empty() && s.w.next_due_ms(20.0) == .None
+
+        // Something dragged across the window.
+        s.offer(0xff000001, ["text/plain"])
+        send(s.peer, s.clipboard(), 1, [5, 9, 0, 0, 0xff000001])
+        assert s.w.pump(20.0).is_empty() && requests(s.peer).is_empty()
+        send(s.peer, s.clipboard(), 2, [])
+        assert s.w.pump(20.0).is_empty() && has(requests(s.peer), 0xff000001, 2, [])
+        s.close()
+    }
+}
+
+test "a paste ends even if the other program says nothing, never stops, or goes away" {
+    provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
+        let .Some(s) = Desk.open()? else { return }
+        s.offer(0xff000001, ["UTF8_STRING"])
+        send(s.peer, s.clipboard(), 5, [0xff000001])
+        for said in ["", "late"] {
+            assert s.w.pump(0.0).is_empty()
+            s.w.paste()
+            let (_, theirs) = s.asked(0xff000001)
+            std.sys.Net.send(theirs, std.bytes.of_str(said)) ?? ()
+            // A second try changes nothing.
+            s.w.paste()
+            assert s.w.pump(999.0).is_empty() && requests(s.peer).is_empty()
+            let ended = s.w.pump(1000.0)
+            assert if said.is_empty() { ended.is_empty() } else { ended == [.Pasted] }
+            assert s.w.pasted == said && s.w.next_due_ms(1000.0) == .None
+            std.sys.Net.close(move theirs) ?? ()
+        }
+        assert s.w.pump(0.0).is_empty()
+        s.w.paste()
+        let (_, flood) = s.asked(0xff000001)
+        std.sys.Net.set_nonblocking(flood, true) ?? ()
+        for _ in 0..40 { std.sys.Net.send(flood, Vec.filled<u8>(4096, 'x')) ?? () }
+        assert s.w.pump(5.0) == [.Pasted] && s.w.pasted.len() == MAX_PASTE
+        std.sys.Net.close(move flood) ?? ()
+        s.w.paste()
         s.close()
     }
 }
@@ -593,6 +713,11 @@ test "a keymap decides level, case, layout, and repeat" {
     assert m.meaning(23, SHIFT, 0) == KeyMeaning { sym: 0xfe20, cp: 0, ctrl: false }
     assert m.meaning(119, 0, 0).sym == 0xffff
     assert m.meaning(200, 0, 0).sym == 0
+    // A shortcut means the same letter with Caps Lock and in another alphabet.
+    assert m.meaning(38, 0, 1).sym != 'a'
+    let ways: [(u32, u32); 5] = [(0, 0), (SHIFT, 0), (LOCK, 0), (0, 1), (LOCK, 1)]
+    for how in ways { assert m.meaning(38, CTRL | how.0, how.1) == KeyMeaning { sym: 'a', cp: 'a', ctrl: true } }
+    assert m.meaning(113, CTRL, 1) == KeyMeaning { sym: 0xff51, cp: 0, ctrl: true }
     assert m.repeats(38)
     assert m.repeats(22)
     assert !m.repeats(50)

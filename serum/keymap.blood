@@ -1,6 +1,7 @@
 /// Reads the XKB keymap a compositor hands to its clients, and says what each key types.
 namespace serum
 
+const MOD_SHIFT: u32 = 1
 priv const MOD_LOCK: u32 = 2
 priv const MOD_CTRL: u32 = 4
 priv const REAL_MODS: u32 = 255
@@ -198,6 +199,7 @@ Up ff52 0
 Right ff53 0
 Down ff54 0
 End ff57 0
+Insert ff63 0
 Mode_switch ff7e 0
 Num_Lock ff7f 0
 KP_Space ff80 20
@@ -738,8 +740,22 @@ pub fn XkbKeymap.repeats(m: XkbKeymap, code: u32) -> bool {
     if m.keys.get_view(code) is .Some(k) { k.repeats } else { false }
 }
 
+/// The letter of a shortcut on this key. Caps Lock and an alphabet without Latin letters do not change it.
+priv fn XkbKey.letter(k: XkbKey, layout: u32) -> Option<XkbSym> {
+    let n = k.groups.len()
+    for i in 0..n {
+        let g = (layout.to_u64() + i) % n
+        if k.groups[g].syms.is_empty() { continue }
+        let s = k.groups[g].syms[0]
+        if s.sym >= 'a' && s.sym <= 'z' { return .Some(s) }
+    }
+    .None
+}
+
 /// What key `code` means under the modifier mask and layout the compositor last sent.
 pub fn XkbKeymap.meaning(m: XkbKeymap, code: u32, mods: u32, layout: u32) -> KeyMeaning {
+    let ctrl = (mods & MOD_CTRL) != 0
+    if ctrl && m.keys.get_view(code) is .Some(k) && k.letter(layout) is .Some(s) { return KeyMeaning { sym: s.sym, cp: s.cp, ctrl } }
     let found = XkbSym { sym: 0, cp: 0 }
     let used: u32 = 0
     if m.keys.get_view(code) is .Some(k) && !k.groups.is_empty() {
@@ -761,5 +777,5 @@ pub fn XkbKeymap.meaning(m: XkbKeymap, code: u32, mods: u32, layout: u32) -> Key
         let cp = upper_cp(found.cp)
         found = XkbSym { sym: sym_of_char(cp), cp }
     }
-    KeyMeaning { sym: found.sym, cp: found.cp, ctrl: (mods & MOD_CTRL) != 0 }
+    KeyMeaning { sym: found.sym, cp: found.cp, ctrl }
 }
