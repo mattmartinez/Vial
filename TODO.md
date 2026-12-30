@@ -7,7 +7,7 @@
 - [ ] Add a Homebrew formula in a tap of our own. Homebrew already has a keyboard tool named `vial`.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
-## After v0.5.0
+## After v0.5.1
 
 - [ ] Tell containers when a shared file changes on the computer, so that tools that reload code need no polling.
 - [ ] Show containers a changed shared file at once on macOS. Today they can see an old or cut-off version for a few seconds.
