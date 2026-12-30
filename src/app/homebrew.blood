@@ -23,8 +23,11 @@ fn lasting_path(program: str) -> str needs { std.sys.Fs } {
     if std.sys.Fs.exists(linked) ?? false { linked } else { program.clone() }
 }
 
-/// Whoever keeps this program's path for later has to use this one.
-fn this_program() -> str needs { std.sys.Process, std.sys.Fs } { lasting_path(std.sys.Process.self_path() ?? "vial") }
+/// Whoever keeps this program's path for later has to use this one. It is also right for a process that runs on after an upgrade has replaced its file.
+fn this_program() -> str needs { std.sys.Process, std.sys.Fs } {
+    let path = std.sys.Process.self_path() ?? "vial"
+    lasting_path(std.text.strip_suffix(path, " (deleted)") ?? path)
+}
 
 /// Finds a file of the QEMU that Homebrew installed for this program.
 fn brewed_qemu(program: str, file: str) -> Option<str> needs { std.sys.Fs } {

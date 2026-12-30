@@ -45,12 +45,19 @@ const SILENT: str = "It does not answer, so it may be starting or stopping. Try 
 /// Whether somebody has pressed Ctrl-C. That also ends the command that is running at that moment.
 fn is_cancelled(watch: std.sys.SignalWatcher) -> bool needs { std.sys.Signals } { ((try std.sys.Signals.try_recv(watch)).ok() ?? .None) is .Some(_) }
 
-/// Makes the guest hold back all writes, until `go_on` lets it write again.
-fn stand_still(m: Machine) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } fails { NotCopied } {
+/// Starts a command in the guest. The agent ends it when this connection closes.
+fn begin(m: Machine, argv: Vec<str>) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } fails { NotCopied } {
     let .Some(fd) = (try vsock_session(m, vm.PORT_EXEC)).ok() else { fail NotCopied { why: SILENT } }
     errdefer std.sys.close_quiet(move fd)
-    let ask = vm.ExecRequest { token: m.token.clone(), argv: ["setsid", "--wait", "/bin/bash", "-c", STAND_STILL] }
+    let ask = vm.ExecRequest { token: m.token.clone(), argv: argv.clone() }
     if (try std.sys.Net.send(fd, std.bytes.of_str("${std.json.encode(ask)}\n").view_of())).is_err() { fail NotCopied { why: SILENT } }
+    fd
+}
+
+/// Makes the guest hold back all writes, until `go_on` lets it write again.
+fn stand_still(m: Machine) -> std.os.Fd needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } fails { NotCopied } {
+    let fd = begin(m, ["setsid", "--wait", "/bin/bash", "-c", STAND_STILL])?
+    errdefer std.sys.close_quiet(move fd)
     let said = std.bytes.Bytes.new()
     if !(listen(fd, mut said) is .Still) { fail NotCopied { why: "It cannot hold back its writes. ${said.into_str_lossy().trim()}" } }
     fd
@@ -109,6 +116,9 @@ fn forget_copy(qmp: str) needs { std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.
 /// still for just a moment, and QEMU copies the changes as they are at that moment, even if it needs longer for it.
 fn copy_in_two_steps(m: Machine, dir: str, from: str, to: str, watch: std.sys.SignalWatcher) needs { std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Process, std.sys.Signals, VsockConnectSys } fails { NotCopied } {
     let qmp = std.path.join(dir, "qmp.sock")
+    // A machine in which a command runs does not fall asleep.
+    let awake = begin(m, ["sleep", "infinity"])?
+    defer std.sys.close_quiet(move awake)
     forget_copy(qmp)
     qmp_do(qmp, NOTE_CHANGES)?
     defer forget_copy(qmp)
@@ -265,6 +275,7 @@ fn copied_config(f: Fork, source: NativeConfig, published: str) -> NativeConfig 
     if c.cpu > 0 { cfg.cpu = c.cpu }
     if c.memory > 0 { cfg.memory = c.memory }
     if c.disk > 0 { cfg.disk = c.disk }
+    if c.sleep is .Some(minutes) { cfg.sleep = minutes }
     // Two databases that write to the same files would destroy them, so a copy shares only what its own options name.
     cfg.mounts = c.mounts.clone() ?? []
     cfg.copied_from = [f.source.clone()]

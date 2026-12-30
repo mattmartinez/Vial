@@ -107,6 +107,23 @@ test "relay preserves half-close in both directions" {
     }
 }
 
+test "a pair that the machine itself needs is no use of the machine" {
+    provide { std.sys.Host } {
+        let poller = try { std.sys.Poll.open()? } catch { std.sys.IoError { .. } => { assert false; return } }
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let relay = Relay.new()
+        defer relay.close_all(mut poller)
+        for own in [true, false] {
+            let (guest, a) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+            defer std.sys.close_quiet(move guest)
+            let (client, b) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
+            defer std.sys.close_quiet(move client)
+            if own { relay.join_own(mut poller, move a, move b, []) } else { relay.join(mut poller, move a, move b, []) }
+        }
+        assert relay.active_count() == 2 && relay.use_count() == 1
+    }
+}
+
 test "relay ends its older pairs once their clients have everything" {
     provide { std.sys.Host } {
         let room = socket_room()?

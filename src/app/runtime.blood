@@ -23,6 +23,7 @@ struct Profile {
     kubeconfig: str = ""
     mounts: Vec<str> = []
     kept_ports: str = ""
+    sleep: u64 = 0
     cpu: u64 = 0
     used: u64 = 0
     storage: u64 = 0

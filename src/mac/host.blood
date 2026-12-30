@@ -75,7 +75,7 @@ fn finish_host_dial(mut st: DaemonState, mut poller: std.sys.Poller, done: Optio
     let guest = std.os.from_raw(d.asker)
     let target = std.os.from_raw(d.target)
     if (try std.sys.Net.send(guest, [vm.HOST_OPEN])).is_err() { std.sys.close_quiet(move guest); std.sys.close_quiet(move target); return }
-    st.port_relay.join(mut poller, move guest, move target, d.tail.view_of())
+    st.port_relay.join_own(mut poller, move guest, move target, d.tail.view_of())
 }
 
 /// The address and the port that a client in the guest wants.

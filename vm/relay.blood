@@ -37,6 +37,8 @@ struct Pair {
     active: bool = false
     gen: u64 = 0
     since: u64 = 0
+    // The machine itself needs this pair, whether or not anyone uses the machine.
+    own: bool = false
     framed: bool = false
     flow: Flow = Flow {}
     a: Side = Side {}
@@ -70,6 +72,13 @@ pub fn Relay.use_frames(mut r: Relay) { r.framed = true }
 pub fn Relay.has_room(r: Relay, pending: u64) -> bool { r.active + pending < r.max_slots }
 
 pub fn Relay.active_count(r: Relay) -> u64 { r.active }
+
+/// How many pairs show that somebody uses the machine.
+pub fn Relay.use_count(r: Relay) -> u64 {
+    let n: u64 = 0
+    for p in r.slots { if p.active && !p.own { n += 1 } }
+    n
+}
 
 pub fn parse_nofile_limit(limits_text: str) -> u64 {
     for line in limits_text.lines() {
@@ -346,7 +355,17 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
 
 /// Adds a pair whose `a` has sent `early` before. Closes both if that fails.
 pub fn Relay.join(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    join_pair(mut r, mut poller, move a, move b, early, false)
+}
+
+/// Does the same for a pair that the machine itself needs.
+pub fn Relay.join_own(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    join_pair(mut r, mut poller, move a, move b, early, true)
+}
+
+fn join_pair(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8], own: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let .Some(slot) = (try place(mut r, mut poller, move a, move b)).ok() else { return }
+    r.slots[slot].own = own
     if early.len == 0 { return }
     if r.framed { take_frames(mut r.slots[slot], early) } else { r.slots[slot].b.out.push_bytes(early) }
     hear_a(mut r, mut poller, slot)

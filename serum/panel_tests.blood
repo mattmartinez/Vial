@@ -592,6 +592,10 @@ test "a screen reader finds everything in the order of the window" {
         s.draw(mut p)
         assert p.part("vial lab").chosen && !p.part("ssh").enabled && p.part("power").name == "Start lab"
         assert p.part("CPU").name == "CPU unknown" && p.part("hint").name == "Start the profile to see its containers."
+        let nap = opened([LAB.replace("Stopped", "Asleep")])
+        s.draw(mut nap)
+        assert nap.part("hint").name == "It sleeps. The next docker command wakes it."
+        assert nap.part("vial lab").name == "lab, Asleep" && nap.part("power").name == "Start lab" && nap.status() == "0 running, 1 profile"
         let none = opened([])
         s.draw(mut none)
         assert none.spoken() == ["0 running, 0 profiles", "New profile", "Close", "No profiles yet. Create a Linux VM to run Docker locally.", "New profile"]
@@ -748,11 +752,12 @@ test "numbers and ports read the way people write them" {
 }
 
 test "an empty list waits for Docker only while Docker does not answer" {
-    let rows: [(str, str, str); 4] = [
+    let rows: [(str, str, str); 5] = [
         ("Running", "", "No containers yet."),
         ("Running", "This machine has no internet. Run vial doctor to see why.", "No containers yet."),
         ("Running", "Guest metrics unavailable. Docker unavailable. Check the CLI and guest socket.", "Waiting for Docker…"),
         ("Stopped", "", "Start the profile to see its containers."),
+        ("Asleep", "", "It sleeps. The next docker command wakes it."),
     ]
     for r in rows { assert Profile { name: "web", state: r.0.clone(), warning: r.1.clone() }.empty_hint() == r.2 }
 }

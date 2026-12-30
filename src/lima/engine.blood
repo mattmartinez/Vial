@@ -9,6 +9,8 @@ struct Config {
     disk: u64 = 0
     // .None keeps the mounts that the machine has now.
     mounts: Option<Vec<str>> = .None
+    // Minutes without use until the machine sleeps, or 0 for never. .None keeps what it has now.
+    sleep: Option<u64> = .None
 }
 
 fn engine_tools(os: str, machine: str) -> Vec<str> {

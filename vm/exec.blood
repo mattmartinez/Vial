@@ -46,6 +46,8 @@ pub struct AgentStatus {
     pub udp: Vec<u16> = []
     /// New connections to other computers go through this one.
     pub far: bool = false
+    // For how many seconds nothing has needed the machine.
+    pub idle: u64 = 0
 }
 
 pub struct Frame {

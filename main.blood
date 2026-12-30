@@ -4,9 +4,10 @@ fn usage() -> str {
     r#"VIAL    Local Linux VMs for Docker
 
   vial start [name] [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]...
+             [--sleep MINUTES]
   vial stop [name]       Shut down without removing data
   vial restart [name]    Reboot an existing profile
-  vial fork NAME COPY [--cpu N] [--memory GiB] [--disk GiB] [--mount /path]...
+  vial fork NAME COPY [options of vial start]
                          Copy a VM with its images, containers and volumes
   vial delete [name] --force
                          Remove the VM with its images, containers and volumes
@@ -31,7 +32,9 @@ The default profile is default. A new one gets 4 CPUs, 8 GiB of memory and a
 60 GiB disk. Pass options to vial start on a stopped profile to change it. Disks
 only grow. By default no host directory is mounted. --mount shares a writable
 directory. Repeat it to share more. The new list replaces the old one, and
---mount none shares nothing."#
+--mount none shares nothing. --sleep turns the VM off after that many minutes
+without use, and the next docker command turns it on again. --sleep off keeps
+it on."#
 }
 
 fn say(s: str) needs { std.sys.Stdio } {
@@ -105,10 +108,19 @@ fn configure(options: [str]) -> Option<Config> {
             paths.push(v.clone())
             c.mounts = .Some(paths)
         }
+        else if k == "--sleep" && (v == "off" || (n >= 1 && n <= 1440)) { c.sleep = .Some(n) }
         else { return .None }
         i += 2
     }
     .Some(c)
+}
+
+/// Reads the options for a machine, and says so if one is wrong.
+fn read_options(args: [str]) -> Option<Config> needs { std.sys.Stdio, std.sys.Env } {
+    let .Some(c) = configure(args) else { let _ = error(option_help()); return .None }
+    if c.sleep is .None || use_native() { return .Some(c) }
+    let _ = error("--sleep needs Vial's own engine. Unset VIAL_ENGINE.")
+    .None
 }
 
 fn start(name: str) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
@@ -133,7 +145,9 @@ fn banner() -> str {
 fn describe(p: Profile) -> str {
     let msg = "profile      ${p.name}\nstatus       ${p.state}"
     if p.sampled { msg.push("  ·  ${p.uptime / 3600}h ${p.uptime / 60 % 60}m") }
+    if p.state == ASLEEP { msg.push("  ·  the next docker command wakes it") }
     if p.autostart { msg.push("\nstarts       at login") }
+    if p.sleep > 0 { msg.push("\nsleeps       after ${p.sleep} min without use") }
     msg.push("\nguest        linux/${p.arch}\nruntime      docker\nresources    ${p.cores} CPU · ${p.memory / 1024} GiB RAM")
     if p.sampled {
         msg.push("\nCPU          ${p.cpu}%\nmemory       ${p.used} / ${p.memory} MiB\ndisk         ${p.storage} / ${p.disk} MiB")
@@ -244,7 +258,7 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
     let r = if use_native() { native_autostart(p.name, on) } else { autostart(p.name, on) }
     if r.code != 0 { return finish(r) }
     if !on { say("${p.name} no longer starts when you log in."); return 0 }
-    if p.state == "Running" {
+    if p.state != "Stopped" {
         say("${p.name} starts each time you log in. Run vial restart ${p.name} so the login service manages this session. To stop that, run vial autostart ${p.name} --off.")
     } else {
         say("${p.name} starts each time you log in. To stop that, run vial autostart ${p.name} --off.")
@@ -252,8 +266,17 @@ fn register(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdi
     0
 }
 
-fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Poll, std.sys.Tty, VsockConnectSys } {
-    if p.state != "Running" { return error("Start the profile first with vial start ${p.name}") }
+/// Answers with the exit code if a machine cannot take a command. One that sleeps wakes up first.
+fn refusal(p: Profile) -> Option<u8> needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
+    if p.state != "Running" && p.state != ASLEEP { return .Some(error("Start the profile first with vial start ${p.name}")) }
+    let r = if use_native() { native_wake(p.name) } else { Reply { code: 0 } }
+    if r.code == 0 { .None } else { .Some(finish(r)) }
+}
+
+fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Unix, std.sys.Net, std.sys.Poll, std.sys.Tty, VsockConnectSys } {
+    // The program docker itself waits until the machine is awake.
+    let waits = op == "docker" && p.state == ASLEEP
+    if !waits && refusal(p) is .Some(code) { return code }
     if op == "history" { return history(p.name, args) }
     if op == "ssh" && use_native() { return native_exec(p.name, args) }
     if op == "kubectl" && p.kubeconfig.is_empty() { return error("Run vial kubernetes ${p.name} first.") }
@@ -271,7 +294,7 @@ fn attach(p: Profile, op: str, args: [str]) -> u8 needs { std.sys.Process, std.s
 }
 
 fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Unix, std.sys.Net, std.sys.Poll, VsockConnectSys } {
-    let .Some(cfg) = configure(args) else { return error(option_help()) }
+    let .Some(cfg) = read_options(args) else { return 1 }
     if p.state != "Stopped" { return error("Run vial stop ${p.name} before changing its resources.") }
     if cfg.disk > 0 && cfg.disk * 1024 < p.disk { return error("The ${p.name} disk is ${p.disk / 1024} GiB. Disks only grow.") }
     let r = if use_native() { native_resize(p.name, cfg) } else { resize(p.name, cfg) }
@@ -281,7 +304,7 @@ fn reconfigure(p: Profile, args: [str]) -> u8 needs { std.sys.Process, std.sys.S
 
 fn name_help() -> str { "Use a lowercase profile name of 1–32 letters, digits, underscores or hyphens, starting with a letter or digit." }
 
-fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536 or --mount /path." }
+fn option_help() -> str { "Invalid options. Use --cpu 1..128, --memory 2..1024, --disk 10..65536, --mount /path or --sleep 1..1440." }
 
 fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Fs } {
     if run(["uname", "-s"], false).out == "Darwin" {
@@ -298,7 +321,7 @@ fn launch_panel() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Env, std
 }
 
 fn show_skill() -> u8 needs { std.sys.Process, std.sys.Stdio, std.sys.Fs } {
-    let dir = std.path.join(std.path.parent(this_program()) ?? ".", "skills/vial")
+    let dir = beside("skills/vial")
     if !(std.sys.Fs.exists(std.path.join(dir, "SKILL.md")) ?? false) { return error("$dir is missing. Keep the skills directory beside vial.") }
     say(dir)
     0
@@ -369,7 +392,7 @@ fn dispatch(op: str, name: str, rest: Vec<str>, json: bool) -> u8 needs { std.sy
         }
     }
     if op != "start" { return error("No profile $name. Create it with vial start $name.") }
-    let .Some(cfg) = configure(rest.view_of()) else { return error(option_help()) }
+    let .Some(cfg) = read_options(rest.view_of()) else { return 1 }
     let created = if native { native_create(name, cfg) } else { create(name, cfg) }
     if created.code != 0 { return finish(created) }
     start(name)
