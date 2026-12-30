@@ -128,9 +128,15 @@ test "$1" = --host
 test "$2" = "unix://$stub/data dir/web/sock/docker.sock"
 shift 2
 case "$1" in
-	ps) echo '123456789abc|api|running|127.0.0.1:8080->80/tcp' ;;
+	ps) echo '123456789abc|api|running|127.0.0.1:8080->80/tcp|"shop"' ;;
 	run) test "$2" = "a b" && cat ;;
 	stop) test "$2" = 123456789abc ;;
+	compose) echo "$*" >> "$stub/composed" ;;
+	logs)
+		test "$*" = "logs --tail 300 123456789abc"
+		if [ -e "$stub/no-log" ]; then echo 'No such container' >&2; exit 1; fi
+		echo 'to stderr' >&2
+		seq 1 "$(cat "$stub/log-lines")" ;;
 	*) exit 1 ;;
 esac
 DOCKER
@@ -208,12 +214,33 @@ test "$(./vial socket web)" = "unix://$stub/data dir/web/sock/docker.sock"
 ./vial status web | grep -A 1 'mounts  */work/a b' | grep '^  */data' >/dev/null
 ./vial _panel snapshot | jq -e 'length == 1 and (.[0] |
 	(.name == "web" and .sampled and .used == 1024 and .cpu == 12 and
-	(.containers | length == 1 and .[0].name == "api" and .[0].cpu == 7 and .[0].used == 64)))' >/dev/null
+	(.containers | length == 1 and .[0].name == "api" and .[0].project == "shop" and .[0].cpu == 7 and .[0].used == 64)))' >/dev/null
 touch "$stub/twin"
 ./vial list --json | jq -e 'map(.name) == ["web", "twin"] and all(.sampled)' >/dev/null
 rm "$stub/twin"
 ./vial _panel container-stop web 123456789abc
 reject _panel container-stop web --help
+echo 3 > "$stub/log-lines"
+test "$(./vial _panel logs web 123456789abc)" = "$(printf 'to stderr\n1\n2\n3')"
+echo 100000 > "$stub/log-lines"
+./vial _panel logs web 123456789abc > "$stub/log"
+test "$(tail -n 1 "$stub/log")" = 100000
+test "$(wc -c < "$stub/log")" -le 65536
+test "$(wc -l < "$stub/log")" -gt 9000
+test "$(($(head -n 1 "$stub/log") + $(wc -l < "$stub/log")))" = 100001
+touch "$stub/no-log"
+if ./vial _panel logs web 123456789abc 2>"$stub/err"; then exit 1; fi
+test "$(cat "$stub/err")" = 'No such container'
+reject _panel logs web --follow
+reject _panel logs web
+./vial _panel project-stop web shop
+./vial _panel project-start web shop
+test "$(cat "$stub/composed")" = "$(printf 'compose -p shop stop\ncompose -p shop start')"
+reject _panel project-stop web --help
+reject _panel project-stop web 'a b'
+touch "$stub/no-compose"
+{ ./vial _panel project-stop web shop || true; } 2>&1 | grep 'Docker Compose is missing' >/dev/null
+rm "$stub/no-compose"
 test "$(echo hello | ./vial ssh web -- cat)" = hello
 test "$(echo data | ./vial docker --profile web run 'a b')" = data
 test "$(echo next | { ./vial start web >/dev/null; cat; })" = next
@@ -388,6 +415,7 @@ set -eu
 PATH=/usr/bin:/bin
 if [ "$1" = --version ]; then echo "Docker version 29.0.0"; exit; fi
 if [ "$1" = compose ]; then echo "Docker Compose version v2.30.0"; exit; fi
+if [ "$1" = --host ]; then echo "$*" >> "$nstub/docked"; fi
 if [ "$1" = context ]; then
 	case "$2" in
 		show) echo "${DOCKER_CONTEXT:-$(cat "$nstub/ctx")}" ;;
@@ -446,7 +474,12 @@ perl -e 'use Fcntl ":flock"; $| = 1; open F, ">>", $ARGV[0]; flock F, LOCK_EX; p
 holder=$!
 for _ in $(seq 50); do grep held "$nstub/held" >/dev/null && break; sleep 0.1; done
 nrun list | grep '^web  ·  Running' >/dev/null
+: > "$nstub/vms/web/sock/quiet.sock"
+nrun _panel logs web 123456789abc
+grep -x -- "--host unix://$nstub/vms/web/sock/quiet.sock logs --tail 300 123456789abc" "$nstub/docked" >/dev/null
 : > "$nstub/vms/web/asleep"
+if nrun _panel logs web 123456789abc 2>"$nstub/err"; then exit 1; fi
+grep 'web is not running' "$nstub/err" >/dev/null
 nrun _panel snapshot | jq -e '.[0].state == "Asleep" and .[0].sleep == 0 and .[0].warning == ""' >/dev/null
 nrun status web | grep 'Asleep  ·  the next docker command wakes it' >/dev/null
 if nrun use web | grep 'not running'; then exit 1; fi

@@ -521,7 +521,7 @@ fn native_inspected_in(root: str, row: Profile) -> Profile needs { std.sys.Fs, s
     } else {
         trouble.push("Guest metrics unavailable.")
     }
-    let ps = run(["docker", "--host", quiet_socket(p, dir), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
+    let ps = run(["docker", "--host", quiet_socket(p, dir), "ps", "-a", "--format", CONTAINER_ROW], false)
     if ps.code == 0 {
         p.containers = parse_containers(ps.out)
         if status is .Some(st) && st.sampled { add_loads(mut p.containers, st.containers) }

@@ -93,7 +93,7 @@ test "invalid creation flags never become Lima arguments" {
 }
 
 test "Docker rows preserve stopped services and port bindings" {
-    let rows = parse_containers("aabb11223344|api|running|127.0.0.1:8080->80/tcp, [::1]:123->53/udp\nbad\n0123456789ab|jobs|exited|")
+    let rows = parse_containers("aabb11223344|api|running|127.0.0.1:8080->80/tcp, [::1]:123->53/udp|\nbad\n0123456789ab|jobs|exited||")
     assert rows.len() == 2
     assert rows[0].ports.contains("8080->80/tcp")
     assert rows[1].state == "exited" && rows[1].ports.is_empty()
@@ -104,8 +104,31 @@ test "Docker rows preserve stopped services and port bindings" {
     assert describe(p).contains("jobs")
 }
 
+test "a container belongs to a project only under a name that Compose allows" {
+    let labels: [(str, str); 9] = [
+        (r#""shop""#, "shop"), (r#""my_shop-2""#, "my_shop-2"), (r#""""#, ""), ("", ""), ("shop", ""),
+        (r#""Shop""#, ""), (r#""-p""#, ""), (r#""a|b""#, ""), (r#""a\nb""#, ""),
+    ]
+    for label in labels {
+        let rows = parse_containers("aabb11223344|shop-web-1|running||${label.0}")
+        assert rows.len() == 1 && rows[0].name == "shop-web-1" && rows[0].project == label.1
+    }
+}
+
+test "the panel gets the end of a long log, from the start of a line on" {
+    let logs: [(str, u64, bool, str); 6] = [
+        ("one\ntwo\nthree\n", 100, false, "one\ntwo\nthree\n"),
+        ("one\ntwo\nthree\n", 8, false, "three\n"),
+        ("o\nthree\n", 100, true, "three\n"),
+        ("abcdef\n", 4, false, "def\n"),
+        ("abcdef", 3, false, "def"),
+        ("", 3, true, ""),
+    ]
+    for l in logs { assert ending(std.bytes.Bytes.from_vec(std.bytes.of_str(l.0)), l.1, l.2) == l.3 }
+}
+
 test "containers of Kubernetes show their pod, and its own parts stay hidden" {
-    let rows = parse_containers("a1|k8s_web_shop-7d9f-x2_default_0a-1b_1|running|\na2|k8s_POD_shop-7d9f-x2_default_0a-1b_1|running|\na3|k8s_coredns_coredns-6b_kube-system_2c_1|running|\na4|k8s_tools|running|\na5|k8s_web_shop-7d9f-x2_default_0a-1b_0|exited|\na6|k8s_db_db-0_default_3d_1|running|\na7|k8s_db_db-0_staging_4e_1|running|\na8|k8s_db_db-0_staging_4e_0|exited|")
+    let rows = parse_containers("a1|k8s_web_shop-7d9f-x2_default_0a-1b_1|running||\na2|k8s_POD_shop-7d9f-x2_default_0a-1b_1|running||\na3|k8s_coredns_coredns-6b_kube-system_2c_1|running||\na4|k8s_tools|running||\na5|k8s_web_shop-7d9f-x2_default_0a-1b_0|exited||\na6|k8s_db_db-0_default_3d_1|running||\na7|k8s_db_db-0_staging_4e_1|running||\na8|k8s_db_db-0_staging_4e_0|exited||")
     assert ["${r.name} ${r.state}" for r in rows] == ["shop-7d9f-x2/web running", "k8s_tools running", "db-0/db running", "staging/db-0/db running"]
     assert retire_script().contains("label=io.kubernetes.pod.uid") && !retire_script().contains("name=^k8s_")
 }

@@ -35,12 +35,22 @@ priv const LEFT: f64 = 23.0
 priv const RIGHT: f64 = 373.0
 priv const MAIN_TOP: f64 = 115.0
 priv const FOOTER_H: f64 = 64.0
+/// The line with the container's name above its log, and one row of the log.
+priv const LOG_HEAD: f64 = 34.0
+const LOG_ROW_H: f64 = 15.0
 
 /// The whole panel.
 priv fn Panel.window(p: Panel) -> Rect { Rect { x: 0.0, y: 0.0, w: PANEL_W, h: p.height } }
 
 /// The part between the header and the footer, which scrolls.
 pub fn Panel.main(p: Panel) -> Rect { Rect { x: 1.0, y: MAIN_TOP, w: PANEL_W - 2.0, h: p.height - FOOTER_H - MAIN_TOP } }
+
+/// The part of the window that a log scrolls through. It shows whole rows, which lie in its middle.
+fn Panel.log_view(p: Panel) -> Rect {
+    let h = p.main().h - LOG_HEAD - 10.0
+    let rows = std.f64.floor((h - 12.0) / LOG_ROW_H) * LOG_ROW_H
+    Rect { x: LEFT, y: MAIN_TOP + LOG_HEAD + (h - rows) * 0.5, w: RIGHT - LEFT, h: rows }
+}
 
 /// The canvases behind the window: the fixed background, what stays put, and the frame on screen.
 pub struct Stage {
@@ -157,7 +167,7 @@ priv fn Panel.draw_base(mut p: Panel, mut s: Stage) {
     p.vials = []
     p.bars = []
     s.e.c = s.backdrop.clone()
-    p.draw_main(mut s.e)
+    if p.log.open { p.draw_log(mut s.e) } else { p.draw_main(mut s.e) }
     for v in p.vials { if !p.is_moving(v) { p.draw_vial(mut s.e, v) } }
     s.e.c.unclip()
     let main = std.mem.take(mut p.parts)
@@ -353,8 +363,41 @@ priv fn Panel.draw_details(mut p: Panel, mut e: Easel, top: f64) -> f64 {
         p.tell("hint", hint, Rect { x: LEFT, y: y - 2.0, w: wide, h: 22.0 })
         return y + 22.0
     }
-    for i in 0..q.containers.len() { p.draw_service(mut e, q.containers[i], i, y + 30.0 * i.to_f64()) }
-    y + 30.0 * q.containers.len().to_f64()
+    let groups: u64 = 0
+    for i in 0..q.containers.len() {
+        let c = q.containers[i].clone()
+        if !c.project.is_empty() && (i == 0 || q.containers[i - 1].project != c.project) {
+            p.draw_project(mut e, q, c.project, groups, y)
+            groups += 1
+            y += 30.0
+        }
+        p.draw_service(mut e, c, i, y)
+        y += 30.0
+    }
+    y
+}
+
+/// The small button at the end of a row that starts or stops what the row names.
+priv fn Panel.draw_switch(mut p: Panel, mut e: Easel, me: Target, name: str, on: bool, mid: f64) {
+    let at = Rect { x: RIGHT - 24.0, y: mid - 12.0, w: 24.0, h: 24.0 }
+    e.icon(if on { .Stop } else { .Start }, at.cx(), at.cy(), 15.6, if p.is_hot(me) { RING } else { 0x9e878dff })
+    p.ring_around(mut e, at.grow(-3.0), 3.0, me)
+    let (tip, said) = if on { ("stop $name", "Stop $name") } else { ("start $name", "Start $name") }
+    p.offer(Spot { at, clip: p.main(), target: me, tip, enabled: !p.busy }, said)
+}
+
+/// The row above the containers of a Compose project.
+priv fn Panel.draw_project(mut p: Panel, mut e: Easel, q: Profile, name: str, i: u64, y: f64) {
+    let mid = y + 15.5
+    let (on, all) = q.tally(name)
+    let count = "$on of $all running"
+    e.rule(Rect { x: LEFT, y, w: RIGHT - LEFT, h: 1.0 }, ROW_LINE)
+    let used = e.put_right(SMALL, count, RIGHT - 34.0, mid, DIM)
+    let at = Rect { x: LEFT, y, w: RIGHT - LEFT - 34.0, h: 30.0 }
+    e.put(ROW, e.fit(ROW, name, at.w - used - 10.0), LEFT, mid, SOFT)
+    p.spots.push(Spot { at, clip: p.main(), target: .Nothing, tip: "$name · $count" })
+    p.tell("group $name", "Project $name, $count", at)
+    p.draw_switch(mut e, Target.Project { index: i }, name, on > 0, mid)
 }
 
 /// The glass of a bar, and the blood that fills `share` percent of it.
@@ -370,28 +413,78 @@ priv fn Panel.draw_bar(mut p: Panel, mut e: Easel, at: Rect, share: u64, key: st
 priv fn Panel.draw_service(mut p: Panel, mut e: Easel, c: Container, i: u64, y: f64) {
     let on = c.is_on()
     let mid = y + 15.5
+    let left = if c.project.is_empty() { LEFT } else { LEFT + 12.0 }
     e.rule(Rect { x: LEFT, y, w: RIGHT - LEFT, h: 1.0 }, ROW_LINE)
-    e.signal(LEFT, mid, on)
+    e.signal(left, mid, on)
     let ports = e.fit(ROW, published(c.ports), (RIGHT - LEFT) * 0.4)
     let ports_w = std.f64.max(58.0, e.width(ROW, ports))
     e.put_right(ROW, ports, RIGHT - 34.0, mid, MUTED)
     let vein = Rect { x: RIGHT - 34.0 - ports_w - 64.0, y: mid - 3.0, w: 54.0, h: 6.0 }
     p.draw_bar(mut e, vein, if on { 100 } else { 0 }, c.id, c.cpu)
-    e.put(ROW, e.fit(ROW, c.name, vein.x - 10.0 - LEFT - 18.0), LEFT + 18.0, mid, if on { TEXT } else { MUTED })
-    let me: Target = .Container { index: i }
-    let at = Rect { x: RIGHT - 24.0, y: mid - 12.0, w: 24.0, h: 24.0 }
-    e.icon(if on { .Stop } else { .Start }, at.cx(), at.cy(), 15.6, if p.is_hot(me) { RING } else { 0x9e878dff })
-    p.ring_around(mut e, at.grow(-3.0), 3.0, me)
+    let log: Target = .Log { index: i }
+    e.put(ROW, e.fit(ROW, c.short_name(), vein.x - 10.0 - left - 18.0), left + 18.0, mid, if p.is_hot(log) { HOT } else if on { TEXT } else { MUTED })
     let row = Rect { x: LEFT, y, w: vein.x - LEFT - 6.0, h: 30.0 }
+    p.ring_around(mut e, Rect { x: left, y: y + 6.0, w: row.right() - left - 4.0, h: 19.0 }, 3.0, log)
     let tips: [(Rect, str); 3] = [
         (row, "${c.name} · ${c.state}"),
         (vein.grow(6.0), c.usage()),
         (Rect { x: RIGHT - 34.0 - ports_w, y, w: ports_w, h: 30.0 }, c.ports.clone()),
     ]
     for s in tips { p.spots.push(Spot { at: s.0, clip: p.main(), target: .Nothing, tip: s.1.clone() }) }
-    p.tell("row ${c.id}", c.spoken(), Rect { x: LEFT, y, w: RIGHT - LEFT - 30.0, h: 30.0 })
-    let (tip, name) = if on { ("stop ${c.name}", "Stop ${c.name}") } else { ("start ${c.name}", "Start ${c.name}") }
-    p.offer(Spot { at, clip: p.main(), target: me, tip, enabled: !p.busy }, name)
+    p.tell("row ${c.id}", c.spoken(), Rect { x: row.right(), y, w: RIGHT - 30.0 - row.right(), h: 30.0 })
+    p.offer(Spot { at: row, clip: p.main(), target: log, tip: "${c.name} · ${c.state}\nClick to see its log.", enabled: !p.busy }, "Log of ${c.name}")
+    p.draw_switch(mut e, Target.Container { index: i }, c.name, on, mid)
+}
+
+/// Whether the container of the open log runs, and what the panel says about it.
+priv fn Panel.log_state(p: Panel) -> (bool, str) {
+    let .Some(q) = p.current() else { return (false, "gone") }
+    if p.log_index() is .Some(i) { return (q.containers[i].is_on(), q.containers[i].usage()) }
+    (false, if q.name == p.log.machine && !q.is_on() { q.state.clone() } else { "gone" })
+}
+
+/// The log of one container, in place of the machines.
+priv fn Panel.draw_log(mut p: Panel, mut e: Easel) {
+    p.rack = Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+    let view = p.log_view()
+    let box = Rect { x: LEFT - 10.0, y: MAIN_TOP, w: RIGHT - LEFT + 20.0, h: p.main().h - 10.0 }
+    let head = Rect { x: LEFT, y: MAIN_TOP, w: RIGHT - LEFT, h: LOG_HEAD }
+    let (on, state) = p.log_state()
+    let name = p.log.name.clone()
+    e.fill(box, 8.0, 0x0a0507ff)
+    e.outline(box, 8.0, FIELD_LINE)
+    e.rule(Rect { x: box.x, y: head.bottom(), w: box.w, h: 1.0 }, FIELD_LINE)
+    e.signal(LEFT, head.cy(), on)
+    let used = e.put_right(SMALL, state, RIGHT, head.cy(), MUTED)
+    e.put(BODY, e.fit(BODY, name, head.w - used - 28.0), LEFT + 18.0, head.cy(), TEXT)
+    p.spots.push(Spot { at: head, clip: p.main(), target: .Nothing, tip: "$name · $state" })
+    p.tell("log", "Log of $name, ${state.replace(" ·", ",")}", head)
+    p.log.room = std.f64.max(0.0, p.log.rows.len().to_f64() * LOG_ROW_H - view.h)
+    p.log.move_by(if p.log.follows { p.log.room } else { 0.0 })
+    if p.log.rows.is_empty() || !p.log.problem.is_empty() { p.draw_log_note(mut e, view) } else { p.draw_log_rows(mut e, view) }
+    if p.over == .Main { draw_thumb(mut e, Rect { w: view.w + 9.0, ..view }, view.right() + 3.0, p.log.scroll, p.log.room) }
+    e.c.unclip()
+}
+
+/// What stands in place of a log that is empty, or that nobody can read.
+priv fn Panel.draw_log_note(mut p: Panel, mut e: Easel, view: Rect) {
+    let failed = !p.log.problem.is_empty()
+    let text = if failed { p.log.problem.clone() } else if p.log.loaded { "No output yet." } else { "Reading the log…" }
+    let lines = e.wrap(SMALL, text, view.w)
+    for i in 0..lines.len() { e.put(SMALL, lines[i], LEFT, view.y + 8.5 + i.to_f64() * 17.0, if failed { ALERT } else { MUTED }) }
+    p.tell("log note", text, Rect { x: LEFT, y: view.y, w: view.w, h: lines.len().to_f64() * 17.0 })
+}
+
+/// The rows in view, whatever the scrolling leaves of the first one.
+priv fn Panel.draw_log_rows(mut p: Panel, mut e: Easel, view: Rect) {
+    let first = std.f64.round(p.log.scroll / LOG_ROW_H).to_u64()
+    let last = std.num.min(p.log.rows.len(), first + (view.h / LOG_ROW_H).to_u64())
+    for i in first..last {
+        let at = Rect { x: view.x, y: view.y + (i - first).to_f64() * LOG_ROW_H, w: view.w, h: LOG_ROW_H }
+        e.put(TINY, p.log.row_text(i), at.x, at.cy(), SOFT)
+        let line = p.log.rows[i].line
+        if i == first || p.log.rows[i - 1].line != line { p.tell("line $line", p.log.lines[line], at) }
+    }
 }
 
 /// A button with an icon, a label or both. Returns its width.
@@ -420,9 +513,10 @@ priv fn Panel.draw_button(mut p: Panel, mut e: Easel, x: f64, y: f64, icon: Opti
         .Ssh => "SSH to $machine",
         .Restart => "Restart $machine",
         .Power => "$label $machine",
+        .Container { .. } => "$label ${p.log.name}",
         _ => label.clone(),
     }
-    p.offer(Spot { at, clip: p.window(), target, tip: if label.is_empty() { "Restart" } else { "" }, enabled: enabled && !p.busy }, name)
+    p.offer(Spot { at, clip: p.window(), target, tip: if label.is_empty() { "Restart" } else { "" }, enabled: enabled && (!p.busy || target == .Back) }, name)
     w
 }
 
@@ -439,6 +533,15 @@ priv fn Panel.draw_footer(mut p: Panel, mut e: Easel) {
     e.slope(bar, 0.0, 95.0, 0x1e0e13ff, 0x140d10ff, 1.0)
     e.fill(Rect { x: bar.x, y: bar.y, w: bar.w, h: 1.0 }, 0.0, 0x412029ff)
     let y = bar.y + 13.0
+    if p.log.open {
+        p.draw_button(mut e, LEFT, y, .None, "Back", .Back, false, true)
+        let .Some(i) = p.log_index() else { return }
+        let on = p.log_state().0
+        let label = if on { "Stop container" } else { "Start container" }
+        let w = p.button_width(e, true, label, true)
+        p.draw_button(mut e, RIGHT - w, y, .Some(if on { .Stop } else { .Start }), label, Target.Container { index: i }, true, true)
+        return
+    }
     let .Some(q) = p.current() else {
         let w = p.button_width(e, true, "New profile", true)
         p.draw_button(mut e, RIGHT - w, y, .Some(.Plus), "New profile", .First, true, true)

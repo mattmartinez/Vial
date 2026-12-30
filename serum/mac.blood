@@ -291,8 +291,10 @@ pub fn mac_key(code: u16, cp: u32, flags: u64) -> u32 {
         53 => KEY_ESCAPE,
         76 => KEY_ENTER,
         115 => KEY_HOME,
+        116 => KEY_PAGE_UP,
         117 => KEY_DELETE,
         119 => KEY_END,
+        121 => KEY_PAGE_DOWN,
         123 => if command { KEY_HOME } else { KEY_LEFT },
         124 => if command { KEY_END } else { KEY_RIGHT },
         125 => KEY_DOWN,
@@ -465,7 +467,7 @@ priv fn MacApp.take(mut a: MacApp, what: MacEvent) needs { MacDesktop } {
         .Screens => if a.mac.window is .Some(w) && Cocoa.screen(w).is_none() { a.hide() },
         .Window { e } => {
             // Escape first closes what lies over the panel, and then the popover.
-            if e is .Key { sym, .. } && sym == KEY_ESCAPE && !a.panel.form.open && a.panel.error.is_empty() {
+            if e is .Key { sym, .. } && sym == KEY_ESCAPE && !a.panel.has_way_back() {
                 a.hide()
                 return
             }

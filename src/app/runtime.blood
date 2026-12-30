@@ -6,6 +6,7 @@ struct Container {
     name: str
     state: str
     ports: str
+    project: str = ""
     cpu: u64 = 0
     used: u64 = 0
 }
@@ -98,15 +99,17 @@ fn feed(move argv: Vec<str>, input: [u8]) -> Reply needs { std.sys.Process } {
     }
 }
 
-fn valid_name(s: str) -> bool {
-    if s.is_empty() || s.len() > 32 { return false }
+/// Compose has the same rule for the name of a project, without a limit to its length.
+fn is_plain(s: str) -> bool {
     for i in 0..s.len() {
         let b = s.byte(i)
         if (b >= 97 && b <= 122) || (b >= 48 && b <= 57) { continue }
         if i == 0 || (b != 45 && b != 95) { return false }
     }
-    true
+    !s.is_empty()
 }
+
+fn valid_name(s: str) -> bool { s.len() <= 32 && is_plain(s) }
 
 fn number(s: str) -> u64 { std.num.parse_u64(s) ?? 0 }
 
@@ -118,18 +121,27 @@ fn shown_name(name: str) -> str {
     if a[3] == "default" { "${a[2]}/${a[1]}" } else { "${a[3]}/${a[2]}/${a[1]}" }
 }
 
+/// What `docker ps` tells about a container. It names a project only if Compose starts and stops the container with it. Compose leaves out one-off
+/// containers, and those of other programs that set just its label for a project. A label can hold any text, also line breaks, so it is written as JSON.
+const CONTAINER_ROW: str = r#"{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}|{{if and (.Label "com.docker.compose.config-hash") (ne (.Label "com.docker.compose.oneoff") "True")}}{{json (.Label "com.docker.compose.project")}}{{end}}"#
+
+fn project_name(label: str) -> str {
+    let name = (try std.json.decode<str>(label)).ok() ?? ""
+    if is_plain(name) { name } else { "" }
+}
+
 // After a restart, a pod has new containers next to its old ones. Docker lists the newest first.
 fn parse_containers(rows: str) -> Vec<Container> {
     let items: Vec<Container> = []
     let seen: Vec<str> = [""]
     for line in rows.lines() {
-        let a = line.split("|")
-        if a.len() != 4 { continue }
+        let a = std.text.splitn(line, "|", 5)
+        if a.len() != 5 { continue }
         let name = shown_name(a[1])
         if seen.contains(name) { continue }
         seen.push(name.clone())
         items.push(Container { id: a[0].clone(), name: name,
-            state: a[2].clone(), ports: a[3].clone() })
+            state: a[2].clone(), ports: a[3].clone(), project: project_name(a[4]) })
     }
     items
 }
@@ -191,7 +203,7 @@ fn inspected(row: Profile) -> Profile needs { std.sys.Process } {
         p.uptime = number(values[3])
         p.sampled = true
     } else { p.warning = "Guest metrics unavailable. " }
-    let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", "{{.ID}}|{{.Names}}|{{.State}}|{{.Ports}}"], false)
+    let ps = run(["docker", "--host", p.socket.clone(), "ps", "-a", "--format", CONTAINER_ROW], false)
     if ps.code == 0 {
         p.containers = parse_containers(ps.out)
         if sampled { add_usage(mut p.containers, values.slice(4, values.len()).view_of()) }

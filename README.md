@@ -19,7 +19,9 @@ Run `./vial ui` to open the panel and place the Vial flask in your top bar. Clic
 
 Each vial holds one profile. The blood level shows the share of memory in use. The blood sloshes harder as processor load rises. A red light marks a running machine. An empty ring marks one that is stopped or asleep. Select a vial to view processor, memory, disk usage, containers, and published ports. Each running container draws a stream of blood that speeds up with its processor use. Hover over a stream to see its exact numbers.
 
-More than three profiles shrink into rows with running machines first. Hover over a small vial to see its full name and memory use. Use **+** to create a profile. Use **SSH** to open a guest shell in your terminal. Use the machine buttons to start, stop, or restart a profile. Use the button beside a container to start or stop it.
+More than three profiles shrink into rows with running machines first. Hover over a small vial to see its full name and memory use. Use **+** to create a profile. Use **SSH** to open a guest shell in your terminal. Use the machine buttons to start, stop, or restart a profile. Use the button beside a container to start or stop it. The containers of a Docker Compose project stand together under its name, with one button for all of them.
+
+Select the name of a container to read the last 300 lines of its log. While the container runs, new lines appear every two seconds. Scroll with the wheel, the arrow keys, `Page Up`, `Page Down`, `Home`, or `End`. Press `Escape` or select **Back** to return to your machines.
 
 Press `Tab` to move through the panel in reading order. Press `Space` or `Enter` to use the highlighted item. Orca on Linux and VoiceOver on macOS can read every machine, number, container, button, and text field. They also speak the result of each command.
 

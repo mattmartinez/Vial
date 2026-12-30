@@ -354,11 +354,14 @@ test "the keyboard reaches every button and stays on its machine when the order 
         let p = opened([WEB, LAB])
         s.draw(mut p)
         let reached: Vec<Target> = []
-        for _ in 0..9 {
+        for _ in 0..11 {
             p.tap(0xff09)
             reached.push(p.focus)
         }
-        assert reached == [Target.Vial { index: 1 }, Target.Container { index: 0 }, Target.Container { index: 1 }, .Ssh, .Restart, .Power, .New, .Close, Target.Vial { index: 0 }]
+        assert reached == [
+            Target.Vial { index: 1 }, Target.Log { index: 0 }, Target.Container { index: 0 }, Target.Log { index: 1 }, Target.Container { index: 1 },
+            .Ssh, .Restart, .Power, .New, .Close, Target.Vial { index: 0 },
+        ]
         assert p.ring
         p.tap(0xff09)
         assert p.focus == (Target.Vial { index: 1 })
@@ -455,11 +458,16 @@ test "a cut name shows in full under an unsteady hand, after a click and while n
         }
         assert p.tip.is_none()
         p.tick(400.0)
-        assert p.tip.is_some() && p.tip_text() == "$api · running"
-        let _ = p.press(at.cx(), 500.0)
-        let _ = p.release(500.0)
+        assert p.tip.is_some() && p.tip_text() == "$api · running\nClick to see its log."
+
+        // The numbers do not answer to a click.
+        let at = p.point_at(mut s, "7% CPU")
+        p.tick(800.0)
+        let _ = p.press(at.cx(), 850.0)
+        let _ = p.release(850.0)
         s.draw(mut p)
         assert p.tip.is_some()
+        p.leave()
 
         // A pointer on its way somewhere opens nothing.
         let at = p.point_at(mut s, "7% CPU")
@@ -575,7 +583,7 @@ test "a screen reader finds everything in the order of the window" {
         assert p.spoken() == [
             "1 running, 2 profiles", "New profile", "Close", "web, Running, 50% RAM", "lab, Stopped",
             "web, 4 CPUs, 8 GiB, x86_64", "CPU 40%", "Memory 4 of 8 GiB", "Disk 8.8 of 60 GiB",
-            "Containers (2)", "api, running, port 8080, 7% CPU, 64 MiB", "Stop api", "job, exited", "Start job",
+            "Containers (2)", "api, running, port 8080, 7% CPU, 64 MiB", "Log of api", "Stop api", "job, exited", "Log of job", "Start job",
             "SSH to web", "Restart web", "Stop web",
         ]
         for spot in p.spots {
@@ -685,6 +693,217 @@ test "absurd values from a guest neither trap nor slow the panel" {
         assert p.tip.is_some() && p.tip_text().len() < 1000
         assert p.profiles[0].containers[0].name == "x${"é".repeat(199)}"
         assert p.profiles[0].containers[0].id == "0123456789ab"
+    }
+}
+
+/// Two containers that stand alone and two Compose projects, in Docker's order.
+priv const SHOP: str = """
+{"name":"dev","state":"Running","cores":4,"memory":8192,"used":4096,"cpu":4,"sampled":true,"containers":[{"name":"shop-web-1","id":"aaaaaaaaaaa1","state":"running","ports":"","project":"shop"},{"name":"solo","id":"aaaaaaaaaaa2","state":"running","ports":""},{"name":"blog_db_1","id":"aaaaaaaaaaa3","state":"exited","ports":"","project":"blog"},{"name":"shop-db-1","id":"aaaaaaaaaaa4","state":"exited","ports":"","project":"shop"},{"name":"job","id":"aaaaaaaaaaa5","state":"exited","ports":""}]}
+"""
+
+test "the containers of a Compose project stand together, and one button acts on all of them" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([SHOP])
+        s.draw(mut p)
+        let dev = p.profiles[0].clone()
+        assert [c.name.clone() for c in dev.containers] == ["solo", "job", "blog_db_1", "shop-web-1", "shop-db-1"]
+        assert [c.short_name() for c in dev.containers] == ["solo", "job", "db_1", "web-1", "db-1"]
+        assert dev.projects() == ["blog", "shop"] && dev.tally("shop") == (1, 2) && dev.tally("blog") == (0, 1)
+        let said = p.spoken()
+        assert said[9..] == [
+            "solo, running, 0% CPU, 0 MiB", "Log of solo", "Stop solo", "job, exited", "Log of job", "Start job",
+            "Project blog, 0 of 1 running", "Start blog", "blog_db_1, exited", "Log of blog_db_1", "Start blog_db_1",
+            "Project shop, 1 of 2 running", "Stop shop", "shop-web-1, running, 0% CPU, 0 MiB", "Log of shop-web-1", "Stop shop-web-1", "shop-db-1, exited", "Log of shop-db-1", "Start shop-db-1",
+            "SSH to dev", "Restart dev", "Stop dev",
+        ]
+        p.reach(Target.Project { index: 1 })
+        s.draw(mut p)
+        assert p.main_scroll > 0.0 && p.use_focus() == .Nothing
+        assert p.sent() == [["project-stop", "dev", "shop"]] && p.notice == "Stopping shop in dev…"
+        p.receive("", "", 0.0)
+        p.receive(list([SHOP]), "", 0.0)
+        let _ = p.sent()
+        let _ = p.click(mut s, Target.Project { index: 0 })
+        assert p.sent() == [["project-start", "dev", "blog"]] && p.notice == "Starting blog in dev…"
+        p.receive("", "", 0.0)
+        p.receive(list([SHOP.replace("\"project\":\"blog\"", "\"project\":\"\"")]), "", 0.0)
+        assert p.focus == .Nothing
+        p.reach(Target.Project { index: 0 })
+        p.tick(4000.0)
+        p.receive(list([SHOP]), "", 4000.0)
+        assert p.focus == (Target.Project { index: 1 })
+        // The last one of the project stops while the button is down.
+        p.point(mut s, Target.Project { index: 1 })
+        let _ = p.press(0.0, 8000.0)
+        p.tick(8000.0)
+        p.receive(list([SHOP.replace("aaaaaaaaaaa1\",\"state\":\"running\"", "aaaaaaaaaaa1\",\"state\":\"exited\"")]), "", 8000.0)
+        s.draw(mut p)
+        let _ = p.release(8000.0)
+        assert !p.busy
+    }
+    for c in [("shop", "shop"), ("shop-", "shop-"), ("shopping-1", "shopping-1"), ("my-web", "my-web"), ("shop_web", "web")] {
+        assert Container { id: "", name: c.0.clone(), state: "", ports: "", project: "shop" }.short_name() == c.1
+    }
+}
+
+/// Numbered lines, as Docker returns them.
+priv fn numbered(from: u64, to: u64) -> str { std.text.join(["line $i\n" for i in from..to], "") }
+
+test "a click on a container opens its log, which reads on by itself and closes again" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        assert p.is_flowing() && !p.has_way_back()
+        let _ = p.click(mut s, Target.Log { index: 0 })
+        assert p.log.open && p.sent().is_empty() && std.mem.take(mut p.news) == "Log of api" && p.focus == .Back
+        s.draw(mut p)
+        assert !p.is_flowing() && p.has_way_back() && p.part("log note").name == "Reading the log…"
+        p.tick(1.0)
+        assert p.sent() == [["logs", "web", "0123456789ab"]] && p.patience(1.0) is .None
+        assert p.is_waiting() && !p.must_finish()
+        p.receive(numbered(0, 3), "", 10.0)
+        s.draw(mut p)
+        assert p.spoken() == ["1 running, 2 profiles", "New profile", "Close", "Log of api, 7% CPU, 64 MiB", "line 0", "line 1", "line 2", "Back", "Stop container api"]
+        assert p.patience(10.0) is .Some(rest) && rest == 2000.0
+        p.tick(2010.0)
+        assert p.sent() == [["logs", "web", "0123456789ab"]]
+        // The list still comes every four seconds, and the log right after it.
+        p.receive(numbered(0, 4), "", 2020.0)
+        p.tick(4015.0)
+        assert p.sent() == [["snapshot"]]
+        p.receive(list([WEB, LAB]), "", 4030.0)
+        p.tick(4030.0)
+        assert p.sent() == [["logs", "web", "0123456789ab"]]
+        // A command goes first, and its answer brings a new list and a new look at the log.
+        let _ = p.click(mut s, Target.Container { index: 0 })
+        assert p.sent().is_empty() && p.busy && p.must_finish()
+        p.receive(numbered(0, 4), "", 4040.0)
+        assert p.sent() == [["container-stop", "web", "0123456789ab"]]
+        p.receive("", "", 4100.0)
+        assert p.sent() == [["snapshot"]]
+        p.receive(list([WEB.replace("\"running\"", "\"exited\""), LAB]), "", 4200.0)
+        p.tick(4200.0)
+        assert p.sent() == [["logs", "web", "0123456789ab"]]
+        p.receive(numbered(0, 5), "", 4210.0)
+        s.draw(mut p)
+        assert p.part("log").name == "Log of api, exited" && p.part("line 4").name == "line 4" && p.part("container 0123456789ab").name == "Start container api"
+        // A stopped container writes nothing more until the next list says otherwise.
+        p.tick(8199.0)
+        assert p.sent().is_empty()
+        let _ = p.key(KEY_ESCAPE, false, 8199.0)
+        assert !p.log.open && !p.has_way_back() && p.focus == (Target.Log { index: 0 })
+        s.draw(mut p)
+        assert p.is_flowing() && p.part("vial web").chosen
+        p.tick(8200.0)
+        assert p.sent() == [["snapshot"]]
+    }
+}
+
+test "a log follows its end until someone scrolls back" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        let _ = p.click(mut s, Target.Log { index: 0 })
+        p.tick(0.0)
+        p.receive(numbered(0, 300), "", 0.0)
+        s.draw(mut p)
+        assert p.log.room > 4000.0 && p.log.scroll == p.log.room && p.part("line 299").name == "line 299"
+        p.wheel(-100000.0)
+        s.draw(mut p)
+        assert p.log.scroll == 0.0 && p.part("line 0").name == "line 0" && p.main_scroll == 0.0
+        p.tap(KEY_PAGE_DOWN)
+        p.tap(KEY_DOWN)
+        s.draw(mut p)
+        let before = p.log.scroll
+        // Docker returns the last 300 lines, so the first ones leave as new ones come.
+        p.tick(2000.0)
+        p.receive(numbered(7, 307), "", 2000.0)
+        s.draw(mut p)
+        assert p.log.scroll == before - 7.0 * LOG_ROW_H && p.log.row_text(0) == "line 7"
+        p.tick(4000.0)
+        p.receive(list([WEB]), "", 4000.0)
+        p.tick(4000.0)
+        p.receive(numbered(900, 1200), "", 4000.0)
+        assert p.log.scroll == 0.0
+        p.tap(KEY_END)
+        p.tick(6000.0)
+        p.receive(numbered(1000, 1300), "", 6000.0)
+        s.draw(mut p)
+        assert p.log.scroll == p.log.room && p.part("line 299").name == "line 1299"
+        p.tap(KEY_HOME)
+        p.tap(KEY_UP)
+        assert p.log.scroll == 0.0 && !p.log.follows
+        // A short panel shows fewer lines but still the last one.
+        p.tap(KEY_END)
+        p.height = 460.0
+        p.dirty = true
+        s.draw(mut p)
+        assert p.part("line 299").at.bottom() <= p.main().bottom()
+    }
+}
+
+test "a log says why it is empty and what became of its container" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB, LAB])
+        let _ = p.click(mut s, Target.Log { index: 0 })
+        p.tick(0.0)
+        p.receive("", "", 0.0)
+        s.draw(mut p)
+        assert p.part("log note").name == "No output yet."
+        p.tick(2000.0)
+        p.receive("", "vial: Error response from daemon:\n  no reading", 2000.0)
+        s.draw(mut p)
+        assert p.part("log note").name == "vial: Error response from daemon: no reading" && p.error.is_empty()
+        // It is asked again only after the next list.
+        assert p.patience(2000.0) is .Some(rest) && rest == 2000.0
+        p.tick(4000.0)
+        // Compose has made the container anew.
+        p.receive(list([WEB.replace("0123456789ab", "cccccccccccc"), LAB]), "", 4000.0)
+        p.tick(4000.0)
+        assert p.sent()[2..] == [["snapshot"], ["logs", "web", "cccccccccccc"]] && !p.log.loaded
+        p.receive("ready\n", "", 4000.0)
+        s.draw(mut p)
+        assert p.part("line 0").name == "ready"
+        for change in [("\"api\"", "\"other\"", "gone"), ("Running", "Stopped", "Stopped"), ("\"web\"", "\"old\"", "gone")] {
+            let web = WEB.replace(change.0, change.1)
+            let q = p.clone()
+            q.tick(8000.0)
+            if change.1 == "Stopped" { web = web.replace("0123456789ab", "ffffffffffff").replace("\"api\"", "\"x\"") }
+            q.receive(list([web, LAB]), "", 8000.0)
+            q.tick(8000.0)
+            s.draw(mut q)
+            assert q.part("log").name == "Log of api, ${change.2}" && q.part("line 0").name == "ready" && q.sent() == [["snapshot"]]
+            assert q.part("back").enabled && q.part("container cccccccccccc").key == "missing"
+        }
+    }
+}
+
+test "a log waits while the panel is hidden or a dialog is open, and closes for a new machine" {
+    provide { std.sys.Host } {
+        let s = canvas()?
+        let p = opened([WEB])
+        let _ = p.click(mut s, Target.Log { index: 0 })
+        p.tick(0.0)
+        p.receive(numbered(0, 2), "", 0.0)
+        let _ = p.sent()
+        p.set_visible(false, 100.0)
+        p.tick(9000.0)
+        assert p.sent().is_empty() && p.patience(9000.0) is .None
+        p.set_visible(true, 9000.0)
+        assert p.log.open && p.sent() == [["snapshot"]]
+        p.receive(list([WEB]), "", 9000.0)
+        let _ = p.click(mut s, .New)
+        p.tick(9000.0)
+        assert p.form.open && p.sent().is_empty()
+        p.tap(KEY_ESCAPE)
+        assert p.log.open && !p.form.open && p.sent() == [["snapshot"]]
+        p.receive(list([WEB]), "", 9100.0)
+        let _ = p.click(mut s, .New)
+        p.write("new")
+        p.tap(KEY_RETURN)
+        assert !p.log.open && p.sent() == [["create", "new", "4", "8", "60"]]
     }
 }
 
