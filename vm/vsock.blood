@@ -4,11 +4,14 @@ pub const PORT_DOCKER: u32 = 2375
 pub const PORT_CONTROL: u32 = 2376
 pub const PORT_TCP: u32 = 2377
 pub const PORT_EXEC: u32 = 2378
-/// The computer keeps connections to this one open, for what the guest sends to the computer.
+/// The computer keeps connections to this one open, for what the guest sends to the computer or through it.
 pub const PORT_HOST: u32 = 2379
-/// What the computer answers there when the port that the guest wants is open or closed.
+/// What the computer answers there when the port that the guest wants is open, is closed, or does not answer.
 pub const HOST_OPEN: u8 = 1
 pub const HOST_CLOSED: u8 = 0
+pub const HOST_SILENT: u8 = 2
+/// The address of the computer in the guest, as in QEMU's network.
+pub const HOST_ADDRESS: str = "10.0.2.2"
 /// Where the guest's firewall sends TCP connections to the computer. This is a TCP port of the agent.
 pub const HOST_DOOR: u16 = 1
 

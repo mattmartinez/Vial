@@ -1,10 +1,14 @@
 /// Carries the datagrams of all UDP ports over one connection. Each frame has its port and the number of its client, so
-/// that an answer finds its way back.
+/// that an answer finds its way back. Port 0 is for datagrams that the guest sends to other computers, and their answers.
+/// These start with the address and the port of the other computer.
 namespace vm
 
 pub const MAX_UDP_PORTS: u64 = 1000
 pub const MAX_CLIENTS: u64 = 1024
 pub const MAX_DATAGRAM: u64 = 65_507
+/// The port of a frame for another computer, and how many bytes stand before its data.
+pub const FAR_PORT: u16 = 0
+pub const FAR_HEAD: u64 = 6
 const FRAME_HEAD: u64 = 6
 const FRESH: u64 = 0x8000
 const LINE_ROOM: u64 = 1 << 20
@@ -16,6 +20,28 @@ pub struct Datagram {
     /// The number belonged to another client before.
     pub fresh: bool
     pub data: Vec<u8>
+}
+
+/// Someone who sends datagrams from one address and port.
+@derive(Copy)
+pub struct Client {
+    pub from: std.sys.SocketAddr
+    pub seen: u64
+    /// The other side has heard of this client and not only of the last one with its number.
+    pub known: bool = false
+}
+
+/// The number of a client. A new one gets the number that nobody has used for the longest time once all are taken.
+pub fn client_number(mut clients: Vec<Client>, from: std.sys.SocketAddr, now: u64) -> u64 {
+    let oldest: u64 = 0
+    for i in 0..clients.len() {
+        if clients[i].from == from { clients[i].seen = now; return i }
+        if clients[i].seen < clients[oldest].seen { oldest = i }
+    }
+    let new = Client { from: from, seen: now }
+    if clients.len() < MAX_CLIENTS { clients.push(new); return clients.len() - 1 }
+    clients[oldest] = new
+    oldest
 }
 
 pub struct DatagramLine {

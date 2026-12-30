@@ -85,6 +85,7 @@ The first start builds a base disk on your computer from an official Ubuntu imag
 On macOS, some things differ:
 
 - Vial keeps its machines out of Time Machine, because each backup would copy whole disks.
+- Machines reach the internet through IP forwarding on the Mac. Some VPN clients, such as the AWS VPN Client, turn it off until you disconnect. Meanwhile, Vial opens the connections of a machine itself. They work like those of any other program on the Mac, so they also reach what is behind the VPN. `ping` does not work, and connections that were open before break.
 - Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
 - On Apple silicon, containers run images for `arm64` only.
 - A container can see an old or cut-off version of a shared file for a few seconds after you change it.

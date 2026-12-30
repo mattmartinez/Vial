@@ -1,10 +1,9 @@
-/// The kernel's queue for packets that wait for a decision of this program. The guest's firewall puts packets there.
+/// The kernel's queues for packets that wait for a decision of this program. The guest's firewall puts packets there.
 namespace agent
 
 const AF_NETLINK: i32 = 16
 const SOCK_RAW: i32 = 3
 const NETLINK_NETFILTER: i32 = 12
-const QUEUE: u16 = 5650
 
 const NLMSG_ERROR: u16 = 2
 const QUEUE_PACKET: u16 = 0x300
@@ -15,13 +14,34 @@ const MESSAGE_HEAD: u64 = 20
 const NF_DROP: u32 = 0
 const NF_ACCEPT: u32 = 1
 
-/// The first packet of a connection. `who` is the client's address, the port that it wants, and the port that it comes
-/// from.
+@derive(Copy)
+struct Queue {
+    raw: i32 = -1
+    number: u16
+}
+
+/// A client's address, and the address and port that it wants.
+@derive(Copy, Eq)
+struct Wish {
+    from: std.sys.Ipv4Addr
+    to: std.sys.Ipv4Addr
+    port: u16
+}
+
+/// The first packet of a connection, and the port that it comes from.
 @derive(Copy)
 struct Knock {
     id: u32
-    who: u64
-    port: u16
+    wish: Wish
+    from_port: u16
+}
+
+/// A packet in what the kernel sent, from `start` to `end`.
+@derive(Copy)
+struct Queued {
+    id: u32
+    start: u64
+    end: u64
 }
 
 fn put_attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
@@ -31,27 +51,30 @@ fn put_attribute(mut out: std.bytes.Bytes, kind: u16, value: [u8]) {
     while out.len() % 4 != 0 { out.push_byte(0) }
 }
 
-fn queue_message(kind: u16, attributes: [u8]) -> std.bytes.Bytes {
+fn queue_message(queue: u16, kind: u16, attributes: [u8]) -> std.bytes.Bytes {
     let out = std.bytes.Bytes.new()
     out.push_u32_le((MESSAGE_HEAD + attributes.len()).to_u32())
     out.push_u16_le(kind)
     out.push_u16_le(1)
     out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0, 0, 0])
-    out.push_u16_be(QUEUE)
+    out.push_u16_be(queue)
     out.push_bytes(attributes)
     out
 }
 
-/// Asks for the queue and for the first 128 bytes of each packet.
-fn queue_setup() -> [std.bytes.Bytes; 2] {
+/// Asks for the queue and for that many bytes of each packet.
+fn queue_setup(queue: u16, bytes: u32) -> [std.bytes.Bytes; 2] {
     let bind = std.bytes.Bytes.new()
     put_attribute(mut bind, 1, [1, 0, 0, 2])
     let copy = std.bytes.Bytes.new()
-    put_attribute(mut copy, 2, [0, 0, 0, 128, 2])
-    [queue_message(QUEUE_CONFIG, bind.view_of()), queue_message(QUEUE_CONFIG, copy.view_of())]
+    let mode = std.bytes.Bytes.new()
+    mode.push_u32_be(bytes)
+    mode.push_byte(2)
+    put_attribute(mut copy, 2, mode.view_of())
+    [queue_message(queue, QUEUE_CONFIG, bind.view_of()), queue_message(queue, QUEUE_CONFIG, copy.view_of())]
 }
 
-fn verdict_message(id: u32, verdict: u32, mark: u32) -> std.bytes.Bytes {
+fn verdict_message(queue: u16, id: u32, verdict: u32, mark: u32) -> std.bytes.Bytes {
     let attributes = std.bytes.Bytes.new()
     let decision = std.bytes.Bytes.new()
     decision.push_u32_be(verdict)
@@ -62,34 +85,27 @@ fn verdict_message(id: u32, verdict: u32, mark: u32) -> std.bytes.Bytes {
         value.push_u32_be(mark)
         put_attribute(mut attributes, 3, value.view_of())
     }
-    queue_message(QUEUE_VERDICT, attributes.view_of())
+    queue_message(queue, QUEUE_VERDICT, attributes.view_of())
 }
 
-fn read_knock(attributes: [u8]) -> Option<Knock> {
-    let id: u32 = 0
-    let packet: (u64, u64) = (0, 0)
-    let at: u64 = 0
-    while at + 4 <= attributes.len() {
-        let size = std.bytes.load_u16_le(attributes, at).to_u64()
-        if size < 4 || at + size > attributes.len() { return .None }
-        let kind = std.bytes.load_u16_le(attributes, at + 2)
-        if kind == 1 && size >= 8 { id = std.bytes.load_u32_be(attributes, at + 4) }
-        if kind == 10 { packet = (at + 4, at + size) }
+/// The number and the place of the packet in a message whose attributes start at `from`.
+fn find_packet(data: [u8], from: u64, end: u64) -> Option<Queued> {
+    let found = Queued { id: 0, start: 0, end: 0 }
+    let at = from
+    while at + 4 <= end {
+        let size = std.bytes.load_u16_le(data, at).to_u64()
+        if size < 4 || at + size > end { return .None }
+        let kind = std.bytes.load_u16_le(data, at + 2)
+        if kind == 1 && size >= 8 { found.id = std.bytes.load_u32_be(data, at + 4) }
+        if kind == 10 { found.start = at + 4; found.end = at + size }
         at += (size + 3) / 4 * 4
     }
-    let (start, end) = packet
-    if start + 20 > end { return .None }
-    let tcp = start + (attributes[start] & 15).to_u64() * 4
-    if tcp + 4 > end { return .None }
-    let address = std.bytes.load_u32_le(attributes, start + 12).to_u64()
-    let port = std.bytes.load_u16_be(attributes, tcp + 2)
-    let from = std.bytes.load_u16_be(attributes, tcp)
-    .Some(Knock { id: id, who: address << 32 | port.to_u64() << 16 | from.to_u64(), port: port })
+    if found.start + 20 > found.end { .None } else { .Some(found) }
 }
 
 /// The packets in what the kernel sent, and the number of an error if it reported one.
-fn read_knocks(data: [u8]) -> (Vec<Knock>, u64) {
-    let knocks: Vec<Knock> = []
+fn read_queued(data: [u8]) -> (Vec<Queued>, u64) {
+    let packets: Vec<Queued> = []
     let error: u64 = 0
     let at: u64 = 0
     while at + MESSAGE_HEAD <= data.len() {
@@ -97,24 +113,35 @@ fn read_knocks(data: [u8]) -> (Vec<Knock>, u64) {
         if size < MESSAGE_HEAD || at + size > data.len() { break }
         let kind = std.bytes.load_u16_le(data, at + 4)
         if kind == NLMSG_ERROR { error = less(1 << 32, std.bytes.load_u32_le(data, at + 16).to_u64()) }
-        if kind == QUEUE_PACKET && read_knock(data[at + MESSAGE_HEAD..at + size]) is .Some(k) { knocks.push(k) }
+        if kind == QUEUE_PACKET && find_packet(data, at + MESSAGE_HEAD, at + size) is .Some(p) { packets.push(p) }
         at += (size + 3) / 4 * 4
     }
-    (knocks, error)
+    (packets, error)
 }
 
-/// Opens the queue, or answers with -1. The firewall lets packets pass while nobody has it open.
-fn open_queue() -> i32 needs { VsockListenSys, std.sys.Net, std.sys.Fs } {
+fn address_at(packet: [u8], at: u64) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits(std.bytes.load_u32_be(packet, at)) }
+
+/// Who wants what, from the first bytes of a TCP or UDP packet.
+fn read_knock(id: u32, packet: [u8]) -> Option<Knock> {
+    if packet.len < 20 { return .None }
+    let ports = (packet[0] & 15).to_u64() * 4
+    if ports < 20 || ports + 4 > packet.len { return .None }
+    let wish = Wish { from: address_at(packet, 12), to: address_at(packet, 16), port: std.bytes.load_u16_be(packet, ports + 2) }
+    .Some(Knock { id: id, wish: wish, from_port: std.bytes.load_u16_be(packet, ports) })
+}
+
+/// Opens a queue, or answers with -1. The firewall lets packets pass while nobody has it open.
+fn open_queue(number: u16, bytes: u32) -> i32 needs { VsockListenSys, std.sys.Net, std.sys.Fs } {
     let raw = try { VsockListenSys.socket(AF_NETLINK, SOCK_RAW | vm.SOCK_CLOEXEC | vm.SOCK_NONBLOCK, NETLINK_NETFILTER)? } catch { std.os.Errno { .. } => return -1 }
     let queue = std.os.from_raw(raw)
-    for message in queue_setup() {
+    for message in queue_setup(number, bytes) {
         if (try std.sys.Net.send(queue, message.view_of())).is_err() { std.sys.close_quiet(move queue); return -1 }
     }
     std.os.into_raw(move queue)
 }
 
-fn decide(queue: i32, id: u32, verdict: u32, mark: u32) needs { std.sys.Net } {
-    let fd = std.os.from_raw(queue)
-    let _ = (try std.sys.Net.send(fd, verdict_message(id, verdict, mark).view_of())).is_ok()
+fn decide(queue: Queue, id: u32, verdict: u32, mark: u32) needs { std.sys.Net } {
+    let fd = std.os.from_raw(queue.raw)
+    let _ = (try std.sys.Net.send(fd, verdict_message(queue.number, id, verdict, mark).view_of())).is_ok()
     let _ = std.os.into_raw(move fd)
 }

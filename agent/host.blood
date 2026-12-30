@@ -1,10 +1,13 @@
-/// Passes on what the guest sends to HOST_ADDRESS. In QEMU's network that is the computer itself, with the services
+/// Passes on what the guest sends to `vm.HOST_ADDRESS`. In QEMU's network that is the computer itself, with the services
 /// that listen only on its loopback address. Apple's network has nothing like it, so there the guest's firewall holds the
 /// first packet of such a connection. The agent asks the computer for the port on a connection that the computer keeps
-/// open for this. Then the packet goes on to the agent, or the firewall refuses it.
+/// open for this. Then the packet goes on to the agent, or the firewall refuses it. Connections to other computers can go
+/// the same way, see `FarSide`.
 namespace agent
 
-const HOST_ADDRESS: str = "10.0.2.2"
+const HOST_QUEUE: u16 = 5650
+/// The first packet of a connection is short.
+const KNOCK_BYTES: u32 = 128
 
 const TOK_HOST_DOOR: u64 = 6
 const TOK_HOST_LINE: u64 = 7
@@ -16,11 +19,15 @@ const TOK_ANSWER_END: u64 = 2_000_000_000
 
 const CLOSED_MARK: u32 = 5650
 const CALLER_TIMEOUT_NS: u64 = 3_000_000_000
+/// Longer than the computer tries to reach another one.
+const FAR_CALLER_TIMEOUT_NS: u64 = 20_000_000_000
 
-/// A client in the guest that wants a port of the computer. `asked` is the connection that will bring the answer.
+/// A client in the guest that wants a port of the computer or of another one. Its first packet waits in `queue`. `asked`
+/// is the connection that will bring the answer.
 @derive(Copy)
 struct Caller {
     knock: Knock
+    queue: Queue
     asked: i32 = -1
     deadline: u64
 }
@@ -28,7 +35,7 @@ struct Caller {
 /// The computer's side of a client that may come in.
 @derive(Copy)
 struct Welcome {
-    who: u64
+    knock: Knock
     raw: i32
     deadline: u64
 }
@@ -36,7 +43,7 @@ struct Welcome {
 struct HostSide {
     door: i32 = -1
     line: i32 = -1
-    queue: i32 = -1
+    queue: Queue = Queue { number: HOST_QUEUE }
     queue_armed: bool = false
     pool: vm.LinePool = vm.LinePool.new(TOK_SPARE_PEND_BASE, MAX_SPARES, 256)
     spares: Vec<i32> = []
@@ -46,16 +53,20 @@ struct HostSide {
     complained: bool = false
 }
 
-fn open_host_side(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockListenSys } fails { std.sys.IoError } {
+/// Listens where the firewall sends connections to.
+fn open_guest_door() -> i32 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
     let any = std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.UNSPECIFIED, port: vm.HOST_DOOR }
-    h.door = std.os.into_raw(std.sys.Net.listen(any, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 })?)
-    let door = std.os.from_raw(h.door)
-    let quick = try std.sys.Net.set_nonblocking(door, true)
-    let _ = std.os.into_raw(move door)
-    quick?
+    let door = std.sys.Net.listen(any, std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 512 })?
+    errdefer std.sys.close_quiet(move door)
+    std.sys.Net.set_nonblocking(door, true)?
+    std.os.into_raw(move door)
+}
+
+fn open_host_side(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockListenSys } fails { std.sys.IoError } {
+    h.door = open_guest_door()?
     h.line = std.os.into_raw(vsock_listen(vm.CID_ANY, vm.PORT_HOST, 128, true)?)
-    h.queue = open_queue()
-    if h.queue < 0 { log("cannot open the firewall's queue, so containers do not reach the computer") }
+    h.queue.raw = open_queue(HOST_QUEUE, KNOCK_BYTES)
+    if h.queue.raw < 0 { log("cannot open the firewall's queue, so containers do not reach the computer") }
     std.sys.Poll.register(mut poller, h.door, std.sys.Token { raw: TOK_HOST_DOOR }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register(mut poller, h.line, std.sys.Token { raw: TOK_HOST_LINE }, std.sys.Interest.of(.Readable))?
 }
@@ -63,21 +74,22 @@ fn open_host_side(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.N
 fn close_host_side(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
     vm.deregister_and_close(mut poller, h.door)
     vm.deregister_and_close(mut poller, h.line)
-    vm.deregister_and_close(mut poller, h.queue)
+    vm.deregister_and_close(mut poller, h.queue.raw)
     h.pool.close_all(mut poller)
     for raw in h.spares { std.sys.close_quiet(std.os.from_raw(raw)) }
     for c in h.callers { vm.deregister_and_close(mut poller, c.asked) }
     for w in h.welcome { std.sys.close_quiet(std.os.from_raw(w.raw)) }
 }
 
+/// An address or a mask as `/proc/net/route` writes it.
+fn route_address(word: str) -> std.sys.Ipv4Addr { std.sys.Ipv4Addr.from_bits((std.num.parse_u64_radix(word, 16) ?? 0).to_u32().swap_bytes()) }
+
 /// The network device and the gateway of the default route, from `/proc/net/route`.
 fn default_route(text: str) -> Option<(str, str)> {
     for line in text.lines() {
         let cols = line.split("\t")
         if cols.len() < 8 || cols[1] != "00000000" || cols[7] != "00000000" || cols[2].len() != 8 { continue }
-        let parts: Vec<str> = []
-        for i in 0..4 { parts.push("${std.num.parse_u64_radix(cols[2][6 - i * 2..8 - i * 2], 16) ?? 0}") }
-        return .Some((cols[0].clone(), std.text.join(parts, ".")))
+        return .Some((cols[0].clone(), route_address(cols[2]).text()))
     }
     .None
 }
@@ -87,12 +99,12 @@ fn default_route(text: str) -> Option<(str, str)> {
 fn host_rules(device: str, gateway: str) -> Vec<str> {
     [
         "filter INPUT -p tcp --dport ${vm.HOST_DOOR} -m mark --mark $CLOSED_MARK -j REJECT --reject-with tcp-reset",
-        "mangle OUTPUT -d $HOST_ADDRESS -p tcp --syn -j NFQUEUE --queue-num $QUEUE --queue-bypass",
-        "mangle PREROUTING ! -i $device -d $HOST_ADDRESS -p tcp --syn -j NFQUEUE --queue-num $QUEUE --queue-bypass",
-        "nat OUTPUT -d $HOST_ADDRESS ! -p tcp -j DNAT --to-destination $gateway",
-        "nat PREROUTING ! -i $device -d $HOST_ADDRESS ! -p tcp -j DNAT --to-destination $gateway",
-        "nat OUTPUT -d $HOST_ADDRESS -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
-        "nat PREROUTING ! -i $device -d $HOST_ADDRESS -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
+        "mangle OUTPUT -d ${vm.HOST_ADDRESS} -p tcp --syn -j NFQUEUE --queue-num $HOST_QUEUE --queue-bypass",
+        "mangle PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} -p tcp --syn -j NFQUEUE --queue-num $HOST_QUEUE --queue-bypass",
+        "nat OUTPUT -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway",
+        "nat PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway",
+        "nat OUTPUT -d ${vm.HOST_ADDRESS} -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
+        "nat PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
     ]
 }
 
@@ -103,8 +115,8 @@ fn change_rule(change: str, rule: str) -> bool needs { std.sys.Process } {
     run_quiet(move argv)
 }
 
-/// Sends connections to HOST_ADDRESS the right way. The guest may not have its default route yet, so this runs again
-/// until it has.
+/// Sends connections to the computer the right way. The guest may not have its default route yet, so this runs again until
+/// it has.
 fn route_host(mut h: HostSide) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     if h.door < 0 || h.routed { return }
     let .Some((device, gateway)) = default_route(read("/proc/net/route")) else { return }
@@ -115,32 +127,40 @@ fn route_host(mut h: HostSide) needs { std.sys.Fs, std.sys.Process, std.sys.Stdi
         h.routed = false
     }
     h.complained = !h.routed
-    if h.routed { log("passing connections to $HOST_ADDRESS on to the computer") }
+    if h.routed { log("passing connections to ${vm.HOST_ADDRESS} on to the computer") }
 }
 
 fn wants_callers(st: ServeState) -> bool { st.port_relay.has_room(ports_coming(st)) }
 
-fn arm_host_queue(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll } {
+fn arm_queues(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Poll } {
     let want = wants_callers(st)
-    if st.host.queue < 0 || want == st.host.queue_armed { return }
-    st.host.queue_armed = vm.set_fd_armed(mut poller, st.host.queue, TOK_HOST_QUEUE, want)
+    if st.host.queue.raw >= 0 && want != st.host.queue_armed { st.host.queue_armed = vm.set_fd_armed(mut poller, st.host.queue.raw, TOK_HOST_QUEUE, want) }
+    if st.far.queue.raw >= 0 && want != st.far.queue_armed { st.far.queue_armed = vm.set_fd_armed(mut poller, st.far.queue.raw, TOK_FAR_QUEUE, want) }
 }
 
-/// Lets a client's first packet go on. If the port is closed, a mark on it makes the firewall refuse it.
-fn answer_caller(h: HostSide, id: u32, open: bool) needs { std.sys.Net } { decide(h.queue, id, NF_ACCEPT, if open { 0 } else { CLOSED_MARK }) }
+/// Lets a client's first packet go on if the port is open. If it is closed, a mark on the packet makes the firewall refuse
+/// it. Without an answer, the packet gets lost, as it does in any network, and the client sends it again.
+fn answer_caller(c: Caller, answer: u8) needs { std.sys.Net } {
+    let mark = if answer == vm.HOST_CLOSED { CLOSED_MARK } else { 0 }
+    decide(c.queue, c.knock.id, if answer == vm.HOST_SILENT { NF_DROP } else { NF_ACCEPT }, mark)
+}
 
-/// Takes the first packets of new connections to the computer.
-fn hear_callers(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
-    let queue = std.os.from_raw(st.host.queue)
+fn same_client(a: Knock, b: Knock) -> bool { a.wish == b.wish && a.from_port == b.from_port }
+
+/// Takes the first packets of new connections to the computer or to others.
+fn hear_callers(mut st: ServeState, mut poller: std.sys.Poller, from: Queue, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio } {
+    let deadline = now + if from.number == HOST_QUEUE { CALLER_TIMEOUT_NS } else { FAR_CALLER_TIMEOUT_NS }
+    let queue = std.os.from_raw(from.raw)
     let data = std.bytes.Bytes.new()
     while wants_callers(st) && ((try std.sys.Net.recv_upto(queue, mut data, 4096)).ok() ?? 0) > 0 {
-        let (knocks, error) = read_knocks(data.view_of())
+        let (packets, error) = read_queued(data.view_of())
         if error != 0 { log("the firewall's queue failed with error $error") }
-        for k in knocks {
+        for p in packets {
+            let .Some(k) = read_knock(p.id, data.view_range(p.start, p.end)) else { decide(from, p.id, NF_DROP, 0); continue }
             // A client that waits for a second sends its first packet again.
-            if st.host.welcome.any({ w => w.who == k.who }) { answer_caller(st.host, k.id, true) }
-            else if st.host.callers.any({ c => c.knock.who == k.who }) { decide(st.host.queue, k.id, NF_DROP, 0) }
-            else { st.host.callers.push(Caller { knock: k, deadline: now + CALLER_TIMEOUT_NS }) }
+            if st.host.welcome.any({ w => same_client(w.knock, k) }) { decide(from, k.id, NF_ACCEPT, 0) }
+            else if st.host.callers.any({ c => same_client(c.knock, k) }) { decide(from, k.id, NF_DROP, 0) }
+            else { st.host.callers.push(Caller { knock: k, queue: from, deadline: deadline }) }
         }
         data.clear()
     }
@@ -154,14 +174,15 @@ fn accept_spares(mut h: HostSide, mut poller: std.sys.Poller, now: u64) needs { 
     let _ = std.os.into_raw(move line)
 }
 
-/// Writes the port that a client wants on a spare connection. The answer comes on the same connection.
+/// Writes the address and the port that a client wants on a spare connection. The answer comes on the same connection.
 fn ask_computer(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     for i in 0..h.callers.len() {
         while h.callers[i].asked < 0 {
             let raw = h.spares.pop() ?? -1
             if raw < 0 { return }
             let spare = std.os.from_raw(raw)
-            let sent = (try std.sys.Net.send(spare, std.bytes.of_str("${h.callers[i].knock.port}\n").view_of())).is_ok()
+            let wish = h.callers[i].knock.wish
+            let sent = (try std.sys.Net.send(spare, std.bytes.of_str("${wish.to.text()} ${wish.port}\n").view_of())).is_ok()
             let _ = std.os.into_raw(move spare)
             if sent && vm.set_fd_armed(mut poller, raw, TOK_ANSWER_BASE + raw.to_u64(), true) { h.callers[i].asked = raw }
             else { std.sys.close_quiet(std.os.from_raw(raw)) }
@@ -185,31 +206,30 @@ fn hear_computer(mut h: HostSide, mut poller: std.sys.Poller, raw: i32, now: u64
         return
     }
     let _ = (try h.callers.swap_remove(i)).is_ok()
-    let open = said.byte(0) == vm.HOST_OPEN
-    if open {
+    if said.byte(0) == vm.HOST_OPEN {
         let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
-        h.welcome.push(Welcome { who: caller.knock.who, raw: raw, deadline: now + CALLER_TIMEOUT_NS })
+        h.welcome.push(Welcome { knock: caller.knock, raw: raw, deadline: now + CALLER_TIMEOUT_NS })
     } else { vm.deregister_and_close(mut poller, raw) }
-    answer_caller(h, caller.knock.id, open)
+    answer_caller(caller, said.byte(0))
 }
 
 /// Hands out the computer's side for a client that comes in, or -1. All connections from one address to one port are alike
 /// until they carry data.
-fn take_welcome(mut h: HostSide, wants: u64) -> i32 {
-    let .Some(i) = h.welcome.find_index({ w => w.who >> 16 == wants }) else { return -1 }
+fn take_welcome(mut h: HostSide, wish: Wish) -> i32 {
+    let .Some(i) = h.welcome.find_index({ w => w.knock.wish == wish }) else { return -1 }
     let raw = h.welcome[i].raw
     let _ = (try h.welcome.swap_remove(i)).is_ok()
     raw
 }
 
-/// Joins each client that comes in with the computer's side of its connection.
-fn accept_callers(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockListenSys } {
-    let door = std.os.from_raw(st.host.door)
+/// Joins each client that comes in at a door with the computer's side of its connection.
+fn accept_callers(mut st: ServeState, mut poller: std.sys.Poller, at: i32) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockListenSys } {
+    let door = std.os.from_raw(at)
     while (try std.sys.Net.accept_nonblocking(door)).ok() is .Some(client) {
-        let wants = wanted_by(client)
-        let raw = take_welcome(mut st.host, wants)
+        let .Some(wish) = wanted_by(client) else { std.sys.close_quiet(move client); continue }
+        let raw = take_welcome(mut st.host, wish)
         if raw < 0 {
-            log("closing a client that wants port ${wants & 0xffff} of the computer, because its first packet did not come here")
+            log("closing a client that wants ${wish.to.text()}:${wish.port}, because its first packet did not come here")
             std.sys.close_quiet(move client)
             continue
         }
@@ -218,12 +238,24 @@ fn accept_callers(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sy
     let _ = std.os.into_raw(move door)
 }
 
+/// Returns false if the event belongs to something else.
+fn host_event(mut st: ServeState, mut poller: std.sys.Poller, tok: u64, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockListenSys } {
+    if tok == TOK_HOST_DOOR { accept_callers(mut st, mut poller, st.host.door) }
+    else if tok == TOK_FAR_DOOR { accept_callers(mut st, mut poller, st.far.door) }
+    else if tok == TOK_HOST_QUEUE { hear_callers(mut st, mut poller, st.host.queue, now) }
+    else if tok == TOK_FAR_QUEUE { hear_callers(mut st, mut poller, st.far.queue, now) }
+    else if tok == TOK_HOST_LINE { accept_spares(mut st.host, mut poller, now) }
+    else if tok >= TOK_ANSWER_BASE && tok < TOK_ANSWER_END { hear_computer(mut st.host, mut poller, (tok - TOK_ANSWER_BASE).to_i32(), now) }
+    else { return false }
+    true
+}
+
 fn sweep_host_side(mut h: HostSide, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     h.pool.sweep(mut poller, now)
     for c in h.callers {
         if now < c.deadline { continue }
         vm.deregister_and_close(mut poller, c.asked)
-        answer_caller(h, c.knock.id, false)
+        answer_caller(c, if c.queue.number == HOST_QUEUE { vm.HOST_CLOSED } else { vm.HOST_SILENT })
     }
     h.callers.retain { c => now < c.deadline }
     for w in h.welcome { if now >= w.deadline { std.sys.close_quiet(std.os.from_raw(w.raw)) } }

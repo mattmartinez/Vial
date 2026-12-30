@@ -191,17 +191,6 @@ test "a guest cannot fill the computer's disk through its console" {
     }
 }
 
-fn local_port(n: u64) -> std.sys.SocketAddr { std.sys.SocketAddr.localhost((20_000 + n).to_u16()) }
-
-test "a new UDP client gets the number that nobody has used for the longest time" {
-    let clients: Vec<UdpClient> = []
-    for n in 0..vm.MAX_CLIENTS { assert udp_client(mut clients, local_port(n), n) == n }
-    clients[1].known = true
-    assert udp_client(mut clients, local_port(0), 5_000) == 0
-    assert udp_client(mut clients, local_port(9_000), 5_001) == 1
-    assert !clients[1].known && clients.len() == vm.MAX_CLIENTS
-}
-
 test "a guest that starts again gets new connections" {
     provide { std.sys.Host } {
         let poller = std.sys.Poll.open()?
@@ -222,6 +211,94 @@ test "a guest that starts again gets new connections" {
             notice_boot(mut st, mut poller, vm.AgentStatus { boot: boot.clone(), uptime: 5 }, 110_000_000_000)
             assert st.host.spares.active_count() == spares && st.port_relay.active_count() == pairs
         }
+    }
+}
+
+/// Asks for a port on a spare connection, as the guest does, and answers with what comes back until there are `size` bytes.
+fn ask_from_guest(mut st: DaemonState, mut poller: std.sys.Poller, text: str, now: u64, size: u64) -> str needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let (guest, spare) = std.sys.Unix.pair()?
+    defer std.sys.close_quiet(move guest)
+    st.host.spares.add(mut poller, move spare, std.u64.MAX)
+    std.sys.Net.send(guest, std.bytes.of_str(text).view_of())?
+    std.sys.Net.set_nonblocking(guest, true)?
+    let heard = std.bytes.Bytes.new()
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..100 {
+        for i in 0..std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000))? {
+            let _ = st.port_relay.handle(mut poller, events[i]) || host_event(mut st, mut poller, Machine { dir: "", cid: 0, token: "" }, events[i].token.raw, now)
+        }
+        sweep_host_side(mut st.host, mut poller, now)
+        let _ = (try std.sys.Net.recv_upto(guest, mut heard, 64)).is_ok()
+        if heard.len() >= size { break }
+    }
+    std.text.from_utf8_lossy(heard.view_of()).replace("\0", "closed").replace("\u{1}", "open ").replace("\u{2}", "silent")
+}
+
+test "the guest reaches ports of this computer and of others" {
+    provide { std.sys.Host, VsockConnectSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let st = DaemonState {}
+        defer st.port_relay.close_all(mut poller)
+        let far = std.sys.Ipv4Addr.parse("127.0.0.9")?
+        let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: far, port: 0 }, std.sys.ListenOptions {})?
+        defer std.sys.close_quiet(move door)
+        let port = std.sys.Net.local_port(door)?
+        assert ask_from_guest(mut st, mut poller, "127.0.0.9 $port\nhello", 0, 1)? == "open "
+        let client = std.sys.Net.accept(door)?
+        defer std.sys.close_quiet(move client)
+        let heard = std.bytes.Bytes.new()
+        std.sys.Net.recv_upto(client, mut heard, 64)?
+        assert heard.view_of() == b"hello"
+        for closed in ["10.0.2.2 $port\n", "$port\n", "127.0.0.9\n", "127.0.0.9 0\n", "127.0.0.9 70000\n", "127.0.0.9 $port 1\n", "localhost $port\n"] {
+            assert ask_from_guest(mut st, mut poller, closed, 0, 1)? == "closed"
+        }
+    }
+}
+
+test "datagrams of the guest go to other computers from one port for each sender, and answers find it" {
+    provide { std.sys.Host, VsockConnectSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let other = std.sys.bind_udp(std.sys.SocketAddr.localhost(0))?
+        defer std.sys.close_quiet(move other)
+        let (ours, theirs) = std.sys.Unix.pair()?
+        let guest = vm.DatagramLine.open(mut poller, move ours, 1)
+        let u = UdpSide { line: vm.DatagramLine.open(mut poller, move theirs, DAEMON_TOK_UDP_LINE) }
+        let head = std.bytes.Bytes.new()
+        head.push_bytes([127, 0, 0, 1])
+        head.push_u16_be(std.sys.Net.local_port(other)?)
+        let from: Vec<std.sys.SocketAddr> = []
+        for (client, fresh, size) in [(7u64, true, 5u64), (7, false, 0), (8, true, 60_000), (7, true, 5)] {
+            let frame = std.bytes.Bytes.new()
+            frame.push_bytes(head.view_of())
+            for _ in 0..size { frame.push_byte(65) }
+            let events: Vec<std.sys.PollEvent> = []
+            assert guest.put(vm.FAR_PORT, client, fresh, frame.view_of()) && guest.flush(mut poller)
+            let data = std.bytes.Bytes.new()
+            let answers: Vec<vm.Datagram> = []
+            let asked = false
+            for _ in 0..100 {
+                for i in 0..std.sys.Poll.wait(mut poller, mut events, .Some(10_000_000))? { let _ = udp_event(mut u, mut poller, events[i], 5) }
+                if !guest.flush(mut poller) || !guest.fill() { break }
+                for d in guest.take() { answers.push(d.clone()) }
+                if !answers.is_empty() { break }
+                if !asked && u.far.len() > client && u.far[client].raw >= 0 {
+                    let info = std.sys.Net.recv_from(other, mut data, vm.MAX_DATAGRAM)?
+                    from.push(info.addr)
+                    asked = true
+                    std.sys.Net.send_to(other, info.addr, data.view_of())?
+                }
+            }
+            assert answers.len() == 1 && answers[0].client == client && answers[0].port == vm.FAR_PORT && answers[0].data.view_of() == frame.view_of()
+        }
+        assert from[0] == from[1] && from[0] != from[2] && from[0] != from[3]
+        sweep_far(mut u, mut poller, 4 + FAR_IDLE_NS)
+        assert u.far[7].raw >= 0
+        sweep_far(mut u, mut poller, 5 + FAR_IDLE_NS)
+        assert u.far[7].raw < 0 && u.far[8].raw < 0
+        guest.close(mut poller)
+        close_udp(mut u, mut poller)
     }
 }
 

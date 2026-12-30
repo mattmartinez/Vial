@@ -1,18 +1,18 @@
 namespace agent
 
 test "control replies answer ping, ports, latest, and status" {
-    assert control_reply("ping", .None, [], []) == "ok\n"
-    assert control_reply("ports", .None, [8080, 18089], []) == "[8080,18089]\n"
-    assert control_reply("latest", .None, [], []).starts_with("err ")
+    assert control_reply("ping", .None, [], [], false) == "ok\n"
+    assert control_reply("ports", .None, [8080, 18089], [], false) == "[8080,18089]\n"
+    assert control_reply("latest", .None, [], [], false).starts_with("err ")
     let sample = Reading {
         boot: "b1", at: 1700000000, uptime: 42, cpu: 15, memory: 2048,
         used: 512, storage: 1200, moved: 4, stalled: 0, kills: 0,
         containers: [Load { id: "aabb11223344", name: "api", cpu: 9, used: 64 }]
     }
-    assert control_reply("latest", .Some(sample.clone()), [], []) == "15\n512\n1200\n42\naabb11223344 9 64\n"
-    let status_json = control_reply("status", .Some(sample), [18089], [])
+    assert control_reply("latest", .Some(sample.clone()), [], [], false) == "15\n512\n1200\n42\naabb11223344 9 64\n"
+    let status_json = control_reply("status", .Some(sample), [18089], [], true)
     let parsed = try { std.json.decode<vm.AgentStatus>(status_json)? } catch { std.json.Bad { .. } => vm.AgentStatus {} }
-    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089]
+    assert parsed.sampled && parsed.boot == "b1" && parsed.cpu == 15 && parsed.used == 512 && parsed.ports == [18089] && parsed.far
     assert parsed.containers.len() == 1 && parsed.containers[0].name == "api"
 }
 
@@ -181,21 +181,35 @@ fn hex(bytes: std.bytes.Bytes) -> str {
 
 const ACCEPT_7: str = "20000000010301000000000000000000000016120c0002000000000100000007"
 const REFUSE_258: str = "28000000010301000000000000000000000016120c00020000000001000001020800030000001612"
+const REFUSE_FAR_258: str = "28000000010301000000000000000000000016130c00020000000001000001020800030000001612"
+const DROP_7: str = "20000000010301000000000000000000000016130c0002000000000000000007"
 
 test "the kernel's queue gets the right bytes, and its packets name the client and the port" {
-    let setup = queue_setup()
+    let setup = queue_setup(HOST_QUEUE, KNOCK_BYTES)
     assert hex(setup[0]) == "1c000000020301000000000000000000000016120800010001000002"
     assert hex(setup[1]) == "2000000002030100000000000000000000001612090002000000008002000000"
-    assert hex(verdict_message(7, NF_ACCEPT, 0)) == ACCEPT_7
-    assert hex(verdict_message(258, NF_ACCEPT, CLOSED_MARK)) == REFUSE_258
+    assert hex(verdict_message(HOST_QUEUE, 7, NF_ACCEPT, 0)) == ACCEPT_7
+    assert hex(verdict_message(HOST_QUEUE, 258, NF_ACCEPT, CLOSED_MARK)) == REFUSE_258
     let packet = "70000000000301000000000000000000000016120c000100000001020800000008000500000000031000090000000000000000000000000030000a004600003c1c4640004006b1e6ac1100020a000202010101019c400bb80000000000000000000000000000000008000c0000000001"
     let error = "24000000020000000000000000000000ffffffff00000000000000000000000000000000"
     let data = std.bytes.Bytes.new()
     let _ = data.push_hex_decoded("$packet$error$packet")?
-    let (knocks, code) = read_knocks(data.view_of())
-    assert knocks.len() == 2 && code == 1
-    assert knocks[1].id == 258 && knocks[1].who == 0x20011ac0bb89c40 && knocks[1].port == 3000
-    for len in 0..data.len() { assert read_knocks(data.view_range(0, len)).0.len() <= 1 }
+    let (packets, code) = read_queued(data.view_of())
+    assert packets.len() == 2 && code == 1
+    let .Some(k) = read_knock(packets[1].id, data.view_range(packets[1].start, packets[1].end)) else { assert false; return }
+    assert k.id == 258 && k.from_port == 40_000 && k.wish == wish("172.17.0.2", "10.0.2.2", 3000)
+    for len in 0..data.len() { assert read_queued(data.view_range(0, len)).0.len() <= 1 }
+}
+
+fn wish(from: str, to: str, port: u16) -> Wish {
+    Wish { from: (try std.sys.Ipv4Addr.parse(from)).ok() ?? std.sys.Ipv4Addr.UNSPECIFIED, to: (try std.sys.Ipv4Addr.parse(to)).ok() ?? std.sys.Ipv4Addr.UNSPECIFIED, port: port }
+}
+
+/// A client that comes from port `n` and waits in the queue `raw`.
+fn caller(n: u32, wants: Wish, raw: i32, deadline: u64) -> Caller {
+    let far = wants.to.text() != vm.HOST_ADDRESS
+    let queue = Queue { raw: raw, number: if far { FAR_TCP_QUEUE } else { HOST_QUEUE } }
+    Caller { knock: Knock { id: n, wish: wants, from_port: n.to_u16() }, queue: queue, deadline: deadline }
 }
 
 fn heard(raw: i32) -> std.bytes.Bytes needs { std.sys.Net } {
@@ -223,29 +237,30 @@ test "the computer decides whether a client's port is open" {
             near.push(std.os.into_raw(move a))
             far.push(std.os.into_raw(move b))
         }
-        let h = HostSide { queue: near[0], spares: [near[1], near[2], near[3]] }
-        h.callers = [Caller { knock: Knock { id: 7, who: 70, port: 3000 }, deadline: 100 }, Caller { knock: Knock { id: 258, who: 80, port: 81 }, deadline: 100 }]
+        let h = HostSide { spares: [near[1], near[2], near[3]] }
+        h.callers = [caller(7, wish("172.17.0.2", "10.0.2.2", 3000), near[0], 100), caller(258, wish("172.17.0.2", "192.0.2.80", 81), near[0], 100)]
         ask_computer(mut h, mut poller)
         assert h.spares == [near[1]] && h.callers[0].asked == near[3] && h.callers[1].asked == near[2]
-        assert heard(far[3]).into_str_lossy() == "3000\n" && heard(far[2]).into_str_lossy() == "81\n"
+        assert heard(far[3]).into_str_lossy() == "10.0.2.2 3000\n" && heard(far[2]).into_str_lossy() == "192.0.2.80 81\n"
 
         // The first client's connection ends without an answer, so the last spare one takes its place.
         std.sys.close_quiet(std.os.from_raw(far[3]))
         hear_computer(mut h, mut poller, near[3], 1)
         assert h.spares.is_empty() && h.callers[0].asked == near[1] && h.welcome.is_empty()
-        assert heard(far[1]).into_str_lossy() == "3000\n"
+        assert heard(far[1]).into_str_lossy() == "10.0.2.2 3000\n"
         tell(far[1], vm.HOST_OPEN)
         hear_computer(mut h, mut poller, near[1], 1)
-        assert h.callers.len() == 1 && h.welcome.len() == 1 && h.welcome[0].who == 70
+        assert h.callers.len() == 1 && h.welcome.len() == 1 && h.welcome[0].knock.id == 7
         tell(far[2], vm.HOST_CLOSED)
         hear_computer(mut h, mut poller, near[2], 1)
         assert h.callers.is_empty() && h.welcome.len() == 1
-        assert hex(heard(far[0])) == "$ACCEPT_7$REFUSE_258"
+        assert hex(heard(far[0])) == "$ACCEPT_7$REFUSE_FAR_258"
 
-        // Nobody comes in for the first client, and nothing answers for a third one.
-        h.callers.push(Caller { knock: Knock { id: 258, who: 90, port: 82 }, deadline: 50 })
+        // Nobody comes in for the first client, and nothing answers for two more. Only the one that wants the computer itself is refused.
+        h.callers.push(caller(258, wish("172.17.0.2", "10.0.2.2", 82), near[0], 50))
+        h.callers.push(caller(7, wish("172.17.0.2", "192.0.2.80", 82), near[0], 50))
         sweep_host_side(mut h, mut poller, 60)
-        assert h.callers.is_empty() && h.welcome.len() == 1 && hex(heard(far[0])) == REFUSE_258
+        assert h.callers.is_empty() && h.welcome.len() == 1 && hex(heard(far[0])) == "$REFUSE_258$DROP_7"
         sweep_host_side(mut h, mut poller, 2 + CALLER_TIMEOUT_NS)
         assert h.welcome.is_empty()
         close_host_side(mut h, mut poller)
@@ -254,13 +269,12 @@ test "the computer decides whether a client's port is open" {
 }
 
 test "a client gets the computer's side for its own address and port, also when it uses one port for two" {
-    let address: u64 = 0x20011ac
-    let first = Welcome { who: address << 32 | 3000 << 16 | 40000, raw: 10, deadline: 100 }
-    let second = Welcome { who: address << 32 | 81 << 16 | 40000, raw: 11, deadline: 100 }
+    let first = Welcome { knock: Knock { id: 1, wish: wish("172.17.0.2", "10.0.2.2", 3000), from_port: 40_000 }, raw: 10, deadline: 100 }
+    let second = Welcome { knock: Knock { id: 2, wish: wish("172.17.0.2", "10.0.2.2", 81), from_port: 40_000 }, raw: 11, deadline: 100 }
     let h = HostSide { welcome: [first, second] }
-    assert take_welcome(mut h, address << 16 | 82) == -1 && take_welcome(mut h, 0x30011ac << 16 | 81) == -1
-    assert take_welcome(mut h, address << 16 | 81) == 11 && take_welcome(mut h, address << 16 | 81) == -1
-    assert take_welcome(mut h, address << 16 | 3000) == 10 && h.welcome.is_empty()
+    for other in [wish("172.17.0.2", "10.0.2.2", 82), wish("172.17.0.3", "10.0.2.2", 81), wish("172.17.0.2", "192.0.2.80", 81)] { assert take_welcome(mut h, other) == -1 }
+    assert take_welcome(mut h, second.knock.wish) == 11 && take_welcome(mut h, second.knock.wish) == -1
+    assert take_welcome(mut h, first.knock.wish) == 10 && h.welcome.is_empty()
 }
 
 test "the kernel knows which port a client wanted, if it keeps track of connections" {
@@ -273,7 +287,22 @@ test "the kernel knows which port a client wanted, if it keeps track of connecti
         defer std.sys.close_quiet(move caller)
         let client = std.sys.Net.accept(door)?
         defer std.sys.close_quiet(move client)
-        let wants = wanted_by(client)
-        assert wants == 0 || wants == 0x0100007f << 16 | port.to_u64()
+        assert (wanted_by(client) ?? wish("127.0.0.1", "127.0.0.1", port)) == wish("127.0.0.1", "127.0.0.1", port)
     }
+}
+
+test "a datagram for another computer goes out with its address, and the answer comes from there" {
+    // From 10.0.2.15:5353 to 192.0.2.53:53, with "ask" as its data.
+    let sent = std.bytes.Bytes.new()
+    let _ = sent.push_hex_decoded("4500001f1c464000401100000a00020fc000023514e90035000b000061736b")?
+    let .Some((from, frame)) = read_letter(sent.view_of()) else { assert false; return }
+    assert from == std.sys.SocketAddr.V4 { ip: wish("10.0.2.15", "", 0).from, port: 5353 }
+    assert hex(frame) == "c0000235003561736b"
+    let answer = letter_packet(frame.view_of(), wish("10.0.2.15", "", 0).from, 5353)
+    assert hex(answer) == "4500001f0000000040110000c00002350a00020f003514e9000b000061736b"
+    // Neither a cut one nor TCP is a datagram.
+    for len in 0..sent.len() { assert read_letter(sent.view_range(0, len)) is .None }
+    let tcp = sent.view_of().to_vec()
+    tcp[9] = 6
+    assert read_letter(tcp.view_of()) is .None
 }

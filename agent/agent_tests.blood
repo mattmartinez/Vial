@@ -172,6 +172,17 @@ test "connections to the computer go around the way in from outside" {
     assert rules[6] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp -j REDIRECT --to-ports 1"
 }
 
+test "only what leaves the computer's own network goes the other way" {
+    let head = "Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\t\tMTU\tWindow\tIRTT\n"
+    let way = "enp0s1\t00000000\t0140A8C0\t0003\t0\t0\t100\t00000000\t0\t0\t0\nenp0s1\t0040A8C0\t00000000\t0001\t0\t0\t100\t00FFFFFF\t0\t0\t0\n"
+    let docker = "docker0\t000011AC\t00000000\t0001\t0\t0\t0\t0000FFFF\t0\t0\t0\n"
+    let stay = "add rule ip vial out ct mark & 0x1000 == 0x1000 meta mark set meta mark | 0x1000\n"
+    let near = "add rule ip vial out ip daddr & 255.255.255.0 == 192.168.64.0 return\n"
+    let far = "add rule ip vial out oifname \"enp0s1\" ip daddr < 224.0.0.0 meta l4proto { tcp, udp } ct mark set ct mark | 0x1000\n"
+    assert exit_rules("enp0s1", "$head$way$docker", true) == "flush chain ip vial out\n$near$far$stay"
+    assert exit_rules("enp0s1", "$head$way$docker", false) == "flush chain ip vial out\n$stay"
+}
+
 test "a command in the guest does not see what systemd tells the agent alone" {
     let own: Vec<(str, str)> = [("PATH", "/usr/bin"), ("STATE_DIRECTORY", "/var/lib/vial"), ("GLIBC_TUNABLES", "glibc.malloc.hugetlb=0"), ("LANG", "C.UTF-8")]
     assert command_env(own.view_of(), false) == ["PATH=/usr/bin", "LANG=C.UTF-8", "HOME=/root"]

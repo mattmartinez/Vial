@@ -51,6 +51,7 @@ struct ServeState {
     exec_pool: vm.LinePool = vm.LinePool.new(TOK_EXEC_PEND_BASE, MAX_EXEC_PENDING, MAX_EXEC_LINE)
     dialer: vm.Dialer = vm.Dialer.new(TOK_DIAL_BASE, MAX_DIALING)
     host: HostSide = HostSide {}
+    far: FarSide = FarSide {}
     udp: UdpSide = UdpSide {}
     docker_relay: vm.Relay = vm.Relay.with_limits(DOCKER_RELAY_BASE, 128)
     port_relay: vm.Relay = vm.Relay.with_limits(PORT_RELAY_BASE, 512)
@@ -153,6 +154,7 @@ fn shutdown_serve(mut st: ServeState, mut poller: std.sys.Poller) needs { std.sy
     st.dialer.close_all(mut poller)
     close_host_side(mut st.host, mut poller)
     close_udp(mut st.udp, mut poller)
+    close_far_side(mut st, mut poller)
     if st.docker_relay.active_count() > 0 { st.docker_relay.close_all(mut poller) }
     if st.port_relay.active_count() > 0 { st.port_relay.close_all(mut poller) }
 }
@@ -198,7 +200,7 @@ fn sync_serve_listeners(
     }
 
     set_serve_armed(mut poller, exec_ln, TOK_EXEC, st.exec_pool.has_room(), mut st.exec_armed)
-    arm_host_queue(mut st, mut poller)
+    arm_queues(mut st, mut poller)
 }
 
 /// Tells the computer how its request for a port went, and connects both if something answers there.
@@ -288,7 +290,7 @@ fn dispatch_pending(
     line: str,
     move tail: Vec<u8>,
     now: u64,
-) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process } {
+) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, std.sys.Process, std.sys.Stdio, VsockListenSys } {
     if kind == KIND_EXEC {
         dispatch_exec_line(st, exec_q, permits, raw, line, move tail)
         return
@@ -322,9 +324,13 @@ fn dispatch_pending(
         send_text_and_close(std.os.from_raw(raw), apply_guest_time(payload))
         return
     }
+    if payload == "far on" || payload == "far off" {
+        send_text_and_close(std.os.from_raw(raw), steer(mut st, mut poller, payload == "far on", now))
+        return
+    }
     let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())
     let udp = vm.merge_ports(vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of()).view_of(), st.nat_udp.view_of())
-    let reply = control_reply(payload, st.last, ports.view_of(), udp.view_of())
+    let reply = control_reply(payload, st.last, ports.view_of(), udp.view_of(), st.far.on)
     send_text_and_close(std.os.from_raw(raw), reply)
 }
 
@@ -406,7 +412,7 @@ fn dispatch_serve_event(
     if st.docker_relay.handle(mut poller, ev) || st.port_relay.handle(mut poller, ev) { return false }
     let tok = ev.token.raw
     let now = std.sys.Clock.now()
-    if udp_event(mut st.udp, mut poller, ev, now) { return false }
+    if udp_event(mut st.udp, mut poller, ev, now) || host_event(mut st, mut poller, tok, now) { return false }
     if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
     if tok == TOK_DOCKER {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
@@ -424,14 +430,6 @@ fn dispatch_serve_event(
         }
     } else if tok == TOK_EXEC {
         accept_into_pool(mut poller, mut st.exec_pool, exec_ln, now)
-    } else if tok == TOK_HOST_DOOR {
-        accept_callers(mut st, mut poller)
-    } else if tok == TOK_HOST_QUEUE {
-        hear_callers(mut st, mut poller, now)
-    } else if tok >= TOK_ANSWER_BASE && tok < TOK_ANSWER_END {
-        hear_computer(mut st.host, mut poller, (tok - TOK_ANSWER_BASE).to_i32(), now)
-    } else if tok == TOK_HOST_LINE {
-        accept_spares(mut st.host, mut poller, now)
     } else if st.dialer.owns(tok) {
         let done = st.dialer.step(mut poller, tok)
         finish_dial(mut st, mut poller, done)
@@ -463,6 +461,7 @@ fn serve_loop(
         st.port_relay.use_frames()
         open_host_side(mut st.host, mut poller)?
         route_host(mut st.host)
+        if std.sys.Fs.exists(FAR_SPACE) ?? false { remove_space() }
     }
     let events: Vec<std.sys.PollEvent> = []
     let next_tick = std.sys.Clock.now() + SECOND
