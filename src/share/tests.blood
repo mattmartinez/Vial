@@ -418,7 +418,7 @@ fn hear_changes() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio,
         assert w.watches.len() == 1 && w.nodes.len() == 1
 
         // The last milliseconds before that count too, unless the machine itself has changed something.
-        let written = std.sys.Fs.stat("$dir/new/x")?.modified.ns
+        let written = std.sys.Fs.stat("$dir/new/x")?.changed.ns
         for (machine_changed, reported) in [(false, true), (true, false)] {
             if machine_changed { f.changed.with { t => t.store(std.perf.now_ns(), .Release) } }
             let late = vm.new_message()
