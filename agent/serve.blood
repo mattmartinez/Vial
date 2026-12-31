@@ -141,7 +141,7 @@ fn hist_worker(jobs: std.sync.Channel<HistJob>) needs { std.sys.Fs, std.sys.Net,
     }
 }
 
-fn exec_worker(jobs: std.sync.Channel<ExecJob>, permits: std.sync.Channel<u8>, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, PtySys, std.sys.ProcSys } {
+fn exec_worker(jobs: std.sync.Channel<ExecJob>, permits: std.sync.Channel<u8>, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, PtySys, std.sys.ProcSys } {
     while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
         handle_exec_job(job, base_env.view_of())
         let _ = std.sync.Channel.try_send(permits, 1)

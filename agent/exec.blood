@@ -12,6 +12,7 @@ const EXEC_TOK_END: u64 = 4
 /// The poller tells a session of everything but one thing: that a command which is slow to read has room for more input.
 const SESSION_WAIT_NS: u64 = 1_000_000_000
 const EXEC_FEED_NS: u64 = 2_000_000
+const EXEC_GOODBYE_NS: u64 = 10_000_000_000
 const SYS_PIDFD_OPEN: i64 = 434
 
 fn send_error_frame(fd: std.os.Fd, msg: str) needs { std.sys.Net } {
@@ -261,8 +262,19 @@ fn handle_exec_parsed(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8], base_env: 
     vm.close_raw([io.out, io.err, io.end])
 }
 
-fn handle_exec_job(job: ExecJob, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, PtySys, std.sys.ProcSys } {
+/// Reads on until the client has closed its end. When a socket closes while input still waits in it, the output that the client has not read yet can get lost.
+fn see_off(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + EXEC_GOODBYE_NS
+    let unread = std.bytes.Bytes.new()
+    while vm.wait_readable(fd, deadline) {
+        unread.clear()
+        if ((try std.sys.Net.recv_upto(fd, mut unread, EXEC_CHUNK)).ok() ?? 0) == 0 { return }
+    }
+}
+
+fn handle_exec_job(job: ExecJob, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys, std.sys.ProcSys } {
     let fd = std.os.from_raw(job.raw)
     defer std.sys.close_quiet(move fd)
     handle_exec_parsed(fd, job.req, job.tail.view_of(), base_env)
+    see_off(fd)
 }
