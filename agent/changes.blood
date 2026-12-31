@@ -3,7 +3,6 @@
 namespace agent
 
 const O_WRONLY: i32 = 1
-const O_APPEND: i32 = 0x400
 const O_NONBLOCK: i32 = 0x800
 const O_CLOEXEC: i32 = 0x80000
 const O_PATH: i32 = 0x200000
@@ -14,7 +13,6 @@ const S_IFDIR: u32 = 0x4000
 const S_IFREG: u32 = 0x8000
 const S_IFLNK: u32 = 0xa000
 
-const PROBE: str = "/sys/kernel/tracing/instances/vial"
 /// In a line of the probe, the name of the program takes this many places, whatever it holds.
 const PROGRAM_PLACES: u64 = 16
 const MOST_WATCHED: u64 = 32_768
@@ -263,22 +261,10 @@ fn SharedFolder.report(mut f: SharedFolder, found: [Found], all: bool, age: u64,
     f.tell(vm.Watched { all: !gone.is_empty(), age, files: if gone.is_empty() { fresh } else { f.watched.keys() } })?
 }
 
-/// Writes to a file of the kernel without clearing what is there.
-fn set(path: str, text: str) needs { ShowSys } {
-    let .Ok(fd) = try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("$path\0"), O_WRONLY | O_APPEND | O_CLOEXEC, 0) else { return }
-    let _ = (try ShowSys.write(fd, std.bytes.of_str(text))).is_ok()
-    let _ = ShowSys.close(fd)
-}
-
 /// Has the kernel say who starts to watch a file. Answers with -1 if it cannot.
-fn open_probe() -> i32 needs { std.sys.Fs, std.sys.Stdio, ShowSys } {
-    // An agent before this one may have left all of this.
-    let _ = (try std.sys.Fs.create_dir_mode(PROBE, 0o700)).is_ok()
-    set("$PROBE/trace_clock", "mono")
-    set("$PROBE/buffer_size_kb", "64")
-    for kind in ["x64", "ia32", "arm64"] { set("/sys/kernel/tracing/kprobe_events", "r:vial/watch __${kind}_sys_inotify_add_watch") }
-    set("$PROBE/events/vial/watch/enable", "1")
-    let probe = if read("$PROBE/events/vial/watch/enable").trim() == "1" { (try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("$PROBE/trace_pipe\0"), O_NONBLOCK | O_CLOEXEC, 0)).ok() ?? -1 } else { -1 }
+fn open_probe() -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    for kind in ["x64", "ia32", "arm64"] { let _ = (try write_into(PROBES, "r:vial/watch __${kind}_sys_inotify_add_watch")).is_ok() }
+    let probe = open_tracing("vial", [("vial/watch", "")])
     if probe < 0 { log("the kernel does not say who watches a file, so this looks every second") }
     probe
 }

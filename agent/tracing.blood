@@ -1,0 +1,23 @@
+/// Lets the kernel tell this agent of things that no file and no socket says.
+namespace agent
+
+const PROBES: str = "/sys/kernel/tracing/kprobe_events"
+
+/// Opens a channel for these events of the kernel, each with its filter if it has one. Answers with -1 if the kernel gives none of them.
+fn open_tracing(name: str, events: [(str, str)]) -> i32 needs { std.sys.Fs } {
+    let place = "/sys/kernel/tracing/instances/$name"
+    // An agent before this one may have left all of this.
+    let _ = (try std.sys.Fs.create_dir_mode(place, 0o700)).is_ok()
+    for (file, text) in [("trace_clock", "mono"), ("buffer_size_kb", "64"), ("tracing_on", "1")] { let _ = (try write_into("$place/$file", text)).is_ok() }
+    let on = false
+    for (event, filter) in events {
+        let given = try {
+            if !filter.is_empty() { write_into("$place/events/$event/filter", filter)? }
+            write_into("$place/events/$event/enable", "1")?
+            true
+        } catch { std.sys.IoError { .. } => false }
+        if given { on = true }
+    }
+    if !on { return -1 }
+    match try std.sys.Fs.open("$place/trace_pipe", .ReadNonBlock) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
+}

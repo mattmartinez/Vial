@@ -103,6 +103,11 @@ fn open_udp(mut s: UdpSide, mut poller: std.sys.Poller, move fd: std.os.Fd) need
     s.line = vm.DatagramLine.open(mut poller, move fd, TOK_UDP_LINE)
 }
 
+/// Tells the computer that a port has opened or closed here.
+fn tell_of_ports(mut s: UdpSide, mut poller: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if s.line.put(vm.FAR_PORT, 0, false, []) && !s.line.flush(mut poller) { close_udp(mut s, mut poller) }
+}
+
 /// Answers with false if the event belongs to something else.
 fn udp_event(mut s: UdpSide, mut poller: std.sys.Poller, ev: std.sys.PollEvent, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let tok = ev.token.raw

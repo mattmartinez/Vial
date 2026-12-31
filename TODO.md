@@ -20,13 +20,12 @@ The goal is to beat Colima and Docker Desktop in every row, and to get as close 
 
 - [ ] Run `tools/bench.sh` before each release. Treat a row that gets more than 10% slower as a bug.
 
-The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with the code of version 0.4.0.
+The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with the code of version 0.4.0. The number for a published port is from December 30, with the code after version 0.5.1.
 
 The rows where Vial is furthest behind Colima come first.
 
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
-| Published port answers after `docker run -d` | 0.02 to 1.0 s | 0.02 s | 0.01 s | Let the agent report a new port at once, instead of looking once a second |
 | Data from a container to the computer | 197 MB/s | 324 MB/s | 5,922 MB/s | Replace QEMU's user network |
 | Processor use of an idle machine | 2.8% of a core | 1.8% of a core |  | Lengthen the timers of the agent and the background process |
 | First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
@@ -47,6 +46,7 @@ The rows where Vial is furthest behind Colima come first.
 | Start of a running machine | 33 ms | 55 ms |  | Keep it there |
 | Kubernetes ready on a new machine | 9.1 s | 16 s |  | Download k3s while the machine starts |
 | Round trip on an open connection | 0.13 ms | 0.25 ms | 0.03 ms | Time each step |
+| Published port answers after `docker run -d` | 0.01 s | 0.02 s | 0.01 s | Keep it there |
 | Shared folder, `npm ci` | 1.9 s | 4.5 s | 1.2 s | Keep it there |
 | Start of a stopped machine | 3.8 s | 12 s |  | Save the machine with its running programs on stop, and continue it on start |
 | Output of `docker exec` | 1,360 MB/s | 353 MB/s | 1,623 MB/s | Copy in pieces of more than 64 KiB, and raise the send buffer of the Docker socket on macOS from 8 KiB |

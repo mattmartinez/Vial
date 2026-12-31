@@ -1,6 +1,6 @@
 /// Carries the datagrams of all UDP ports over one connection. Each frame has its port and the number of its client, so
 /// that an answer finds its way back. Port 0 is for datagrams that the guest sends to other computers, and their answers.
-/// These start with the address and the port of the other computer.
+/// These start with the address and the port of the other computer. Without any data, port 0 says that a port has opened or closed in the guest.
 namespace vm
 
 pub const MAX_UDP_PORTS: u64 = 1000
