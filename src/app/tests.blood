@@ -310,19 +310,22 @@ test "the guest reaches ports of this computer and of others" {
         defer { let _ = try std.sys.Poll.close(mut poller) }
         let st = DaemonState {}
         defer st.port_relay.close_all(mut poller)
-        let far = std.sys.Ipv4Addr.parse("127.0.0.9")?
-        let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: far, port: 0 }, std.sys.ListenOptions {})?
+        // A Mac has only one address for itself.
+        let far = if std.os.target() is .MacOs { "127.0.0.1" } else { "127.0.0.9" }
+        let door = std.sys.Net.listen(std.sys.SocketAddr.V4 { ip: std.sys.Ipv4Addr.parse(far)?, port: 0 }, std.sys.ListenOptions {})?
         defer std.sys.close_quiet(move door)
         let port = std.sys.Net.local_port(door)?
-        assert ask_from_guest(mut st, mut poller, "127.0.0.9 $port\nhello", 0, 1)? == "open "
+        assert ask_from_guest(mut st, mut poller, "$far $port\nhello", 0, 1)? == "open "
         let client = std.sys.Net.accept(door)?
         defer std.sys.close_quiet(move client)
         let heard = std.bytes.Bytes.new()
         std.sys.Net.recv_upto(client, mut heard, 64)?
         assert heard.view_of() == b"hello"
-        for closed in ["10.0.2.2 $port\n", "$port\n", "127.0.0.9\n", "127.0.0.9 0\n", "127.0.0.9 70000\n", "127.0.0.9 $port 1\n", "localhost $port\n"] {
+        for closed in ["$far\n", "$far 0\n", "$far 70000\n", "$far $port 1\n", "localhost $port\n"] {
             assert ask_from_guest(mut st, mut poller, closed, 0, 1)? == "closed"
         }
+        // On macOS, `far` is this computer itself, so its port answers under every name for this computer.
+        if far != "127.0.0.1" { for closed in ["10.0.2.2 $port\n", "$port\n"] { assert ask_from_guest(mut st, mut poller, closed, 0, 1)? == "closed" } }
     }
 }
 
@@ -339,7 +342,9 @@ test "datagrams of the guest go to other computers from one port for each sender
         head.push_bytes([127, 0, 0, 1])
         head.push_u16_be(std.sys.Net.local_port(other)?)
         let from: Vec<std.sys.SocketAddr> = []
-        for (client, fresh, size) in [(7u64, true, 5u64), (7, false, 0), (8, true, 60_000), (7, true, 5)] {
+        // By default, macOS sends no datagram of more than 9,216 bytes.
+        let long: u64 = if std.os.target() is .MacOs { 9_000 } else { 60_000 }
+        for (client, fresh, size) in [(7u64, true, 5u64), (7, false, 0), (8, true, long), (7, true, 5)] {
             let frame = std.bytes.Bytes.new()
             frame.push_bytes(head.view_of())
             for _ in 0..size { frame.push_byte(65) }
@@ -563,7 +568,8 @@ fn play_qemu(raw: i32) needs { std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Po
 
 test "QEMU's news never count as its answer" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
-        std.test.with_temp_dir("vial-qmp") { dir =>
+        // The usual place on macOS has such a long name that no socket fits in there.
+        std.test.with_temp_dir_in("/tmp", "vial-qmp") { dir =>
             let door = std.os.into_raw(std.sys.Unix.listen_with_mode("$dir/qmp.sock", 1, 0o600)?)
             scope {
                 let qemu = fork { play_qemu(door) }

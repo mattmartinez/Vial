@@ -58,6 +58,9 @@ const WRITE_FROM_CACHE: u32 = 1
 /// folder then asks for each folder on the way only once in a while, and a change still arrives at once.
 const VALID_NS: u32 = 1_000_000
 
+/// The numbers from here on stand for files that are gone. The odd ones were folders.
+const GONE: u64 = 1 << 62
+
 const HEAD: u64 = 40
 const HEAD_BACK: u64 = 16
 const READ_ARGS: u64 = 40
@@ -86,20 +89,28 @@ fn name_at(ask: [u8], at: u64) -> [u8] from { ask } fails { std.os.Errno } {
     name
 }
 
-/// The folder that the machine sees. All workers share its tables. `disk` is the file system that it lies on.
+/// The folder that the machine sees. All workers share its tables. `disk` is the file system that it lies on, and `changed` is when the machine changed
+/// something in it last.
 linear struct Folder {
     files: Shared<Mutex<Files>>
+    changed: Shared<Atomic<u64>>
     disk: u64
 }
 
-fn Folder.new(move files: Shared<Mutex<Files>>) -> Folder {
+fn Folder.new(move files: Shared<Mutex<Files>>, move changed: Shared<Atomic<u64>>) -> Folder {
     let disk = files.with_mutex { t => t.nodes[ROOT].file.dev }
-    Folder { files: move files, disk }
+    Folder { files: move files, changed: move changed, disk }
 }
 
 fn Folder.release(move f: Folder) {
-    let Folder { files, .. } = move f
+    let Folder { files, changed, .. } = move f
     std.sync.Shared.release_mutex(move files)
+    std.sync.Shared.release_atomic(move changed)
+}
+
+/// When the machine changed something last, in the time of the files.
+fn Folder.changed_at(f: Folder) -> i64 needs { std.sys.Clock } {
+    std.time.wall_ns() - (std.perf.now_ns() - f.changed.with { a => a.load(.Acquire) }).to_i64()
 }
 
 fn Folder.hold(f: Folder, node: u64) -> i32 needs { Os } fails { std.os.Errno } { f.files.with_mutex { mut t => t.hold(node)? } }
@@ -417,7 +428,81 @@ fn Folder.answer(f: Folder, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fa
     }
 }
 
+/// Puts a file that is gone into an answer. Nobody may use its name afterwards.
+fn put_gone(mut out: std.bytes.Bytes, node: u64) {
+    out.push_u64_le(node)
+    for _ in 0..13 { out.push_u32_le(0) }
+    out.push_u32_le(if node & 1 == 1 { S_IFDIR | 0o700 } else { S_IFREG | 0o600 })
+    out.push_u32_le(1)
+    out.resize(out.len() + 20, 0)
+}
+
+/// Finds a file that the machine knows, whatever its name is now. Answers with false if the machine does not know it.
+fn Folder.find_known(f: Folder, file: FileId, mut out: std.bytes.Bytes) -> bool needs { Os } {
+    let node = f.files.with_mutex { t => t.index.lookup(file) ?? 0 }
+    let .Ok(fd) = try f.hold(node) else { return false }
+    defer f.let_go(node)
+    let .Ok(st) = try describe(fd, b"\0") else { return false }
+    let _ = f.files.with_mutex { mut t => t.again(file) }
+    f.put_entry(mut out, node, st)
+    true
+}
+
+/// Looks for a name as it was before a change. What is there now was missing then, and the other way round. But a file that the machine knows must not look
+/// as if it were gone, because the machine's kernel would drop everything that is mounted on it. The kernel takes this error for no answer at all.
+fn Folder.find_before(f: Folder, dir: i32, node: u64, ask: [u8], how: u32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let name = name_at(ask, 0)?
+    let rename: Option<Rename> = if how >= vm.SHOW_RENAME { f.files.with_mutex { t => t.renames.lookup(how - vm.SHOW_RENAME) } } else { .None }
+    let now = try describe(dir, name)
+    if now is .Ok(st) {
+        let came = if rename is .Some(r) { r.to == node && r.new == name && r.file == .Some(file_id(st)) } else { false }
+        fail errno(if came || !f.files.with_mutex({ t => t.knows_file(file_id(st)) }) { std.os.ENOENT } else { std.os.EINTR })
+    }
+    if now is .Err(e) && e.code != std.os.ENOENT { fail e }
+    let kind = if how == vm.SHOW_FOLDER { S_IFDIR } else { S_IFREG }
+    if rename is .Some(r) {
+        if r.from != node || r.old != name { fail errno(std.os.ENOENT) }
+        if r.file is .Some(file) && f.find_known(file, mut out) { return }
+        kind = r.kind
+    }
+    let gone = GONE + std.bytes.load_u64_le(ask, 8) * 2 + if kind == S_IFDIR { 1 } else { 0 }
+    out.push_u64_le(gone)
+    for _ in 0..4 { out.push_u64_le(0) }
+    put_gone(mut out, gone)
+}
+
+/// With another error, the machine's kernel would drop the file that is still there.
+fn must_be_gone(dir: i32, name: [u8]) needs { Os } fails { std.os.Errno } { if (try describe(dir, name)).is_ok() { fail errno(std.os.EBUSY) } }
+
+fn is_show(group: u32) -> bool { group >= vm.SHOW && group < vm.SHOW_RENAME + vm.RENAMES }
+
+/// Plays along when the agent repeats a change for show, see `vm.SHOW`.
+fn Folder.show(f: Folder, op: u32, node: u64, ask: [u8], how: u32, mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    if node >= GONE && op == FUSE_GETATTR {
+        out.push_u64_le(0)
+        out.push_u64_le(0)
+        put_gone(mut out, node)
+        return
+    }
+    let fd = f.hold(node)?
+    defer f.let_go(node)
+    match op {
+        FUSE_LOOKUP if how == vm.SHOW => f.find(fd, name_at(ask, 0)?, mut out)?,
+        FUSE_LOOKUP => f.find_before(fd, node, ask, how, mut out)?,
+        FUSE_GETATTR | FUSE_SETATTR => f.attributes(fd, mut out)?,
+        FUSE_MKNOD => f.find(fd, name_at(ask, 16)?, mut out)?,
+        FUSE_MKDIR => f.find(fd, name_at(ask, 8)?, mut out)?,
+        FUSE_SYMLINK => f.find(fd, name_at(ask, 0)?, mut out)?,
+        FUSE_UNLINK | FUSE_RMDIR => must_be_gone(fd, name_at(ask, 0)?)?,
+        FUSE_RENAME2 => must_be_gone(fd, name_at(ask, 16)?)?,
+        FUSE_OPEN => f.open(node, fd, 0, mut out)?,
+        _ => fail errno(std.os.ENOSYS),
+    }
+}
+
 fn Folder.answer_at(f: Folder, op: u32, node: u64, ask: [u8], mut out: std.bytes.Bytes) needs { Os } fails { std.os.Errno } {
+    let group = std.bytes.load_u32_le(ask, 28)
+    if is_show(group) { return f.show(op, node, ask, group, mut out)? }
     let fd = f.hold(node)?
     defer f.let_go(node)
     match op {
@@ -436,6 +521,15 @@ fn Folder.answer_at(f: Folder, op: u32, node: u64, ask: [u8], mut out: std.bytes
         FUSE_STATFS => space(fd, mut out)?,
         FUSE_SETXATTR | FUSE_GETXATTR | FUSE_LISTXATTR | FUSE_REMOVEXATTR => extended(op, fd, ask, mut out)?,
         _ => fail errno(std.os.ENOSYS),
+    }
+}
+
+fn changes_disk(op: u32, flags: u32) -> bool {
+    match op {
+        FUSE_WRITE | FUSE_SETATTR | FUSE_CREATE | FUSE_MKNOD | FUSE_MKDIR | FUSE_SYMLINK | FUSE_LINK | FUSE_UNLINK | FUSE_RMDIR | FUSE_RENAME | FUSE_RENAME2 => true,
+        FUSE_FALLOCATE | FUSE_SETXATTR | FUSE_REMOVEXATTR => true,
+        FUSE_OPEN => flags.to_i32() & O_TRUNC != 0,
+        _ => false,
     }
 }
 
@@ -468,6 +562,7 @@ fn Desk.serve(mut d: Desk, f: Folder) -> u64 needs { Os } {
         .Ok(n) => placed = n,
         .Err(e) => { d.out.truncate(HEAD_BACK); d.out.put_u32_le(4, (0 - e.code).to_u32()) },
     }
+    if changes_disk(op, arg32(d.ask, 0)) && !is_show(std.bytes.load_u32_le(d.ask, 28)) { f.changed.with { a => a.store(std.perf.now_ns(), .Release) } }
     d.out.put_u32_le(0, std.num.min(d.out.len() + placed, length(d.wanted)).to_u32())
     d.out.put_u64_le(8, unique)
     scatter(d.wanted, d.out) + placed

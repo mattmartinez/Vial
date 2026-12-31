@@ -45,6 +45,8 @@ struct Files {
     kept: u64 = 1
     most: u64
     hand: u64 = ROOT
+    // The last renames that the machine was told of, by their turn.
+    renames: Map<u32, Rename> = Map.new<u32, Rename>()
 }
 
 fn file_id(st: std.os.StatxBuf) -> FileId { FileId { dev: st.dev(), ino: st.ino, born: st.btime_sec, born_ns: st.btime_nsec } }
@@ -59,6 +61,9 @@ fn Files.new(root: i32, st: std.os.StatxBuf, most: u64) -> Files {
 }
 
 fn Files.knows(t: Files, id: u64) -> bool { id >= ROOT && id < t.nodes.len() && t.nodes[id].known > 0 }
+
+/// Whether the machine knows a file under any name.
+fn Files.knows_file(t: Files, file: FileId) -> bool { t.knows(t.index.lookup(file) ?? 0) }
 
 /// Counts one more lookup of a file that has a descriptor already, or answers 0.
 fn Files.again(mut t: Files, file: FileId) -> u64 {

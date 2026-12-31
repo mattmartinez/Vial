@@ -17,8 +17,24 @@ fn open_folder(path: str) -> Files needs { Os } fails { std.os.Errno } {
     Files.new(root, describe(root, b"\0")?, most)
 }
 
+/// Answers the machine's requests, and informs its agent about changes meanwhile.
+fn answer_and_inform(door: i32, files: Shared<Mutex<Files>>, agent: Agent) needs { Os, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
+    let changed = std.sync.Shared.new_atomic(0u64)
+    defer std.sync.Shared.release_atomic(move changed)
+    let bell = Os.eventfd(0, O_CLOEXEC)?
+    defer close_all([bell])
+    let result = scope {
+        let informer = fork { inform(agent, Folder.new(files.share(), changed.share()), bell) }
+        let result = try answer_all(door, files, changed)
+        ring(bell)
+        std.tasks.Task.join_ok(move informer)
+        result
+    }
+    match result { .Ok(_) => (), .Err(e) => fail e }
+}
+
 /// Serves the folder at `path` to QEMU at the other end of the socket `door`. Answers with the exit code of the program.
-pub fn serve(door: i32, path: str) -> u8 needs { Os, std.Unsafe, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
+pub fn serve(door: i32, path: str, agent: Agent) -> u8 needs { Os, std.Unsafe, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Process, std.sys.Stdio, std.tasks.Tasks } {
     std.sys.Process.ignore_sigpipe()
     // The machine applies its own mask to the mode of a new file.
     let _ = Os.umask(0)
@@ -26,9 +42,9 @@ pub fn serve(door: i32, path: str) -> u8 needs { Os, std.Unsafe, std.sys.Process
         .Ok(files) => std.sync.Shared.new_mutex(files),
         .Err(e) => { log("cannot open $path: ${e.message()}"); return 1 },
     }
+    defer std.sync.Shared.release_mutex(move files)
     log("sharing $path")
-    let result = try answer_all(door, files)
-    std.sync.Shared.release_mutex(move files)
+    let result = try answer_and_inform(door, files, agent)
     match result {
         .Ok(_) => { log("the machine is off, so $path is no longer shared"); 0 },
         .Err(e) => { log("lost the machine that uses $path: ${e.message()}"); 1 },

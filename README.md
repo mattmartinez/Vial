@@ -99,7 +99,6 @@ On macOS, some things differ:
 - Machines reach the internet through IP forwarding on the Mac. Some VPN clients, such as the AWS VPN Client, turn it off until you disconnect. Meanwhile, Vial opens the connections of a machine itself. They work like those of any other program on the Mac, so they also reach what is behind the VPN. `ping` does not work, and connections that were open before break.
 - Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
 - On Apple silicon, containers run images for `arm64` only.
-- A container can see an old or cut-off version of a shared file for a few seconds after you change it.
 - macOS guards Desktop, Documents, Downloads, iCloud Drive, and other disks. If `vial`, its profiles, or a shared directory is in one of these places, or you share your whole home directory, the machine stays a part of the program that started it, because it needs that program's permission. T3 Code, for example, ends such a machine after the turn of the Claude agent that started it. This does not apply to a machine that starts at login.
 
 ## Work with profiles
@@ -125,6 +124,8 @@ Vial shares no host directories by default. Pass `--mount` to share a writable d
 	./vial docker --profile dev run --rm -v "$PWD:/work" alpine ls /work
 	./vial stop dev
 	./vial start dev --mount "$PWD" --mount /path/to/data
+
+Programs in a container hear at once when a file in a shared directory changes on your computer, so tools that reload code need no polling. On Linux, this needs kernel 5.17 or newer. On macOS, a new file shows as a written one, and a deleted file shows as new attributes. Some tools follow a new directory only when they hear that somebody created it, so restart them after you add one on macOS. Uvicorn, Parcel, and `inotifywait` are such tools.
 
 A Docker volume is the safest place for the data of a database. On Linux, files in a shared directory always belong to your user, so a container cannot change their owner. A database image that starts as root fails there. Run it as your user. On macOS, the same image works as root and fails with `--user`.
 

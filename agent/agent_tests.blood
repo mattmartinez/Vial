@@ -464,3 +464,88 @@ test "the agent reads Docker's files again only when one has changed" {
         assert [a.name.clone() for a in apps.list] == ["two"]
     }
 }
+
+test "watched files and those who watch them come from the kernel's own lists" {
+    let line = "inotify wd:2 ino:a10b6 sdev:34 mask:fce ignored_mask:0 fhandle-bytes:c fhandle-type:81 f_handle:010000001100000000000000 "
+    let .Some(here) = read_watch(line, false) else { assert false; return }
+    assert here.disk == 0x34 && here.file == 0x1_0000_0011 && here.handle.view_of() == b"\x0c\0\0\0\x81\0\0\0\x01\0\0\0\x11\0\0\0\0\0\0\0"
+    let .Some(mac) = read_watch(line, true) else { assert false; return }
+    assert mac.file == 0xa10b6
+    for other in ["", "pos:\t0", "inotify wd:1 ino:1 sdev:19 mask:800afce ignored_mask:0", "inotify wd:1 ino:1 sdev:19 mask:2 ignored_mask:0 fhandle-bytes:2 fhandle-type:1 f_handle:0a0b"] {
+        assert read_watch(other, false) is .None
+    }
+    // The number of a file system with a major of 259 and a minor of 300.
+    assert kernel_disk(259 << 8 | 300 & 0xff | (300 & 0xf_ff00) << 12) == 259 << 20 | 300 && kernel_disk(52) == 52
+
+    for (said, process, at) in [
+        ("            node-1060    [000] .....   960.030372: watch: (x64_sys_call+0x1e3e/0x2390 <- __x64_sys_inotify_add_watch)", "1060", 960_030_372_000u64),
+        (" Thread-1 (watch-71      [003] d..1.    12.000001: watch: (do_syscall_64+0x7f/0x7a0 <- __x64_sys_inotify_add_watch)", "71", 12_000_001_000),
+    ] {
+        let .Some((who, when)) = read_probe(std.bytes.of_str(said)) else { assert false; return }
+        assert who == process && when == at
+    }
+    for unclear in ["", "CPU:1 [LOST 12 EVENTS]", "            node-1060    [000] .....   960.030372: other: (x)", "            node-1060    [000]"] { assert read_probe(std.bytes.of_str(unclear)) is .None }
+}
+
+fn next_list(line: std.os.Fd) -> vm.Watched needs { std.sys.Net } {
+    let .Some(message) = vm.read_message(line) else { return vm.Watched {} }
+    let list = vm.read_watched(message) ?? vm.Watched {}
+    list.files.sort()
+    list
+}
+
+test "the computer hears of each watched file once, and of those that nobody watches any more" {
+    provide { std.sys.Host, ShowSys, std.Unsafe } {
+        if !(std.os.target() is .Linux) { return }
+        let (ours, theirs) = std.sys.Unix.pair()?
+        defer { std.sys.close_quiet(move ours); std.sys.close_quiet(move theirs) }
+        let folder = SharedFolder { line: ours.borrow().raw_fd(), mount: -1, disk: 5, place: "/src", token: 0 }
+        let found = [Found { disk: if i == 3 { 6 } else { 5 }, file: i / 2, handle: [] } for i in 0u64..8]
+        folder.report(found, false, 9, EmptyWriter {})?
+        let first = next_list(theirs)
+        assert !first.all && first.age == 9 && first.files == [0, 1, 2, 3]
+        // Nothing is new, and a look at a few processes does not show what has gone.
+        folder.report(found[0..1], false, 9, EmptyWriter {})?
+        folder.report([Found { disk: 5, file: 7, handle: [] }], false, 1, EmptyWriter {})?
+        assert next_list(theirs).files == [7]
+        folder.report(found[0..3], true, 0, EmptyWriter {})?
+        let last = next_list(theirs)
+        assert last.all && last.files == [0, 1]
+    }
+}
+
+test "the agent looks at the processes only when there is a reason" {
+    let folder = SharedFolder { line: -1, mount: -1, disk: 5, place: "/src", token: 0 }
+    let f = Follower { places: [], apple: false, looked_at: 100 * SECOND, missed_since: 0, probe: 3 }
+    let now = 102 * SECOND
+    f.unclear = true
+    assert f.next_look(now) is .None
+    f.unclear = false
+    f.folders.push(folder)
+    assert f.next_look(now) is .None
+    f.stale = true
+    assert f.next_look(now) == .Some(8 * SECOND)
+    f.fresh.push("1060")
+    assert f.next_look(now) == .Some(0)
+    f.rest_until = now + 5
+    assert f.next_look(now) == .Some(5)
+    // Without help from the kernel, it looks every second.
+    f.fresh = []
+    f.stale = false
+    f.probe = -1
+    f.looked_at = now
+    assert f.next_look(now) == .Some(SECOND)
+}
+
+test "a place in a shared folder of a Mac splits into its folder and its name" {
+    for (place, folder, name) in [("a.js", "", "a.js"), ("src/a.js", "src", "a.js"), ("src/deep/x", "src/deep", "x")] {
+        let (end, start) = split_place(std.bytes.of_str(place))
+        assert place[0..end] == folder && place[start..place.len()] == name
+    }
+    let folders: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    folders.insert(std.bytes.of_str("src/deep"))
+    for inside in ["src/deep", "src/deep/x", "src/deep/x/y"] { assert is_within(std.bytes.of_str(inside), folders) }
+    for outside in ["", "src", "src/deeper", "deep"] { assert !is_within(std.bytes.of_str(outside), folders) }
+    folders.insert([])
+    assert is_within(std.bytes.of_str("deep"), folders) && is_within([], folders)
+}

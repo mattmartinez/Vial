@@ -190,9 +190,9 @@ fn follow(door: i32, rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>,
 }
 
 /// Works on each ring that comes, until the bit of its queue is set in `stop`. Then it says where it stopped.
-fn work(rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>, move stop: Shared<Atomic<u32>>, move files: Shared<Mutex<Files>>) needs { Os, std.Unsafe } {
+fn work(rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>, move stop: Shared<Atomic<u32>>, move files: Shared<Mutex<Files>>, move changed: Shared<Atomic<u64>>) needs { Os, std.Unsafe } {
     let desk = Desk {}
-    let folder = Folder.new(move files)
+    let folder = Folder.new(move files, move changed)
     while (try rings.recv()).ok() is .Some(ring) {
         let _ = ends.send(ring.run(mut desk, folder, stop)).is_ok()
     }
@@ -200,7 +200,7 @@ fn work(rings: std.sync.Channel<Ring>, ends: std.sync.Channel<u32>, move stop: S
     folder.release()
 }
 
-fn answer_all(door: i32, files: Shared<Mutex<Files>>) needs { Os, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
+fn answer_all(door: i32, files: Shared<Mutex<Files>>, changed: Shared<Atomic<u64>>) needs { Os, std.Unsafe, std.sys.Stdio, std.tasks.Tasks } fails { std.os.Errno } {
     let rings: std.sync.Channel<Ring> = std.sync.Channel.new(QUEUES)
     defer std.sync.Channel.release(move rings)
     let ends: std.sync.Channel<u32> = std.sync.Channel.new(1)
@@ -208,11 +208,11 @@ fn answer_all(door: i32, files: Shared<Mutex<Files>>) needs { Os, std.Unsafe, st
     let stop = std.sync.Shared.new_atomic(0u32)
     defer std.sync.Shared.release_atomic(move stop)
     let result = scope {
-        let a = fork { work(rings, ends, stop.share(), files.share()) }
-        let b = fork { work(rings, ends, stop.share(), files.share()) }
-        let c = fork { work(rings, ends, stop.share(), files.share()) }
-        let d = fork { work(rings, ends, stop.share(), files.share()) }
-        let e = fork { work(rings, ends, stop.share(), files.share()) }
+        let a = fork { work(rings, ends, stop.share(), files.share(), changed.share()) }
+        let b = fork { work(rings, ends, stop.share(), files.share(), changed.share()) }
+        let c = fork { work(rings, ends, stop.share(), files.share(), changed.share()) }
+        let d = fork { work(rings, ends, stop.share(), files.share(), changed.share()) }
+        let e = fork { work(rings, ends, stop.share(), files.share(), changed.share()) }
         let result = try follow(door, rings, ends, stop)
         rings.close()
         std.tasks.Task.join_ok(move a)
