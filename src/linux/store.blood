@@ -597,7 +597,8 @@ fn qemu_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose, firmwa
     let arm = cfg.arch == "aarch64"
     let argv: Vec<str> = [
         program.clone(),
-        "-machine", if arm { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm,sata=off,smbus=off,i8042=off,vmport=off" },
+        // QEMU's HPET, an old clock chip, would wake QEMU a thousand times a second, although Linux uses it only while it boots.
+        "-machine", if arm { "virt,accel=kvm,gic-version=host" } else { "q35,accel=kvm,sata=off,smbus=off,i8042=off,vmport=off,hpet=off" },
         "-cpu", "host",
         "-smp", "${cfg.cpu}",
         "-m", "${cfg.memory}G",
