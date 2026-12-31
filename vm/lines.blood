@@ -53,16 +53,23 @@ pub fn LinePool.sweep(mut p: LinePool, mut poller: std.sys.Poller, now: u64) nee
 
 /// Closes the connection if the pool is full.
 pub fn LinePool.add(mut p: LinePool, mut poller: std.sys.Poller, move fd: std.os.Fd, deadline: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if !p.has_room() { std.sys.close_quiet(move fd); return }
+    let _ = p.add_after(mut poller, move fd, deadline, [])
+}
+
+/// Does the same for a connection that has sent `early` before. Hands it over at once if its line is in there.
+pub fn LinePool.add_after(mut p: LinePool, mut poller: std.sys.Poller, move fd: std.os.Fd, deadline: u64, early: [u8]) -> Option<ReadyLine> needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if !p.has_room() { std.sys.close_quiet(move fd); return .None }
     let slot = p.slots.len()
     for i in 0..p.slots.len() {
         if !p.slots[i].active { slot = i; break }
     }
     if slot == p.slots.len() { p.slots.push(Waiting {}) }
     let raw = watch_socket(mut poller, move fd, p.tok_base + slot)
-    if raw < 0 { return }
+    if raw < 0 { return .None }
     p.slots[slot] = Waiting { active: true, raw: raw, deadline: deadline }
+    p.slots[slot].buf.push_bytes(early)
     p.active += 1
+    take_line(mut p, mut poller, slot, false)
 }
 
 pub fn find_newline(buf: std.bytes.Bytes) -> Option<u64> {
@@ -85,6 +92,11 @@ pub fn LinePool.step(mut p: LinePool, mut poller: std.sys.Poller, tok: u64) -> O
         .Ok(n) => n == 0,
         .Err(e) => !(e.kind is .WouldBlock),
     }
+    take_line(mut p, mut poller, slot, ended)
+}
+
+fn take_line(mut p: LinePool, mut poller: std.sys.Poller, slot: u64, ended: bool) -> Option<ReadyLine> needs { std.sys.Poll, std.sys.Fs } {
+    let raw = p.slots[slot].raw
     let len = p.slots[slot].buf.len()
     let .Some(end) = find_newline(p.slots[slot].buf) else {
         if ended || len >= p.max_line { close_waiting(mut p, mut poller, slot) }

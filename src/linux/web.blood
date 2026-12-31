@@ -96,9 +96,9 @@ fn take_handed(mut st: DaemonState, mut poller: std.sys.Poller, now: u64) needs 
     }
 }
 
-/// What has arrived from a client. All of it stays there, for whoever answers in the end.
-fn peek(raw: i32) -> Vec<u8> needs { VsockConnectSys } {
-    let head: Vec<u8> = Vec.filled(MAX_HEAD, 0)
+/// What has arrived from a client, at most the first `most` bytes. All of it stays there, for whoever answers in the end.
+fn peek(raw: i32, most: u64) -> Vec<u8> needs { VsockConnectSys } {
+    let head: Vec<u8> = Vec.filled(most, 0)
     let n = VsockConnectSys.recv(raw, mut head, MSG_PEEK)
     head.truncate(if n > 0 { n.to_u64() } else { 0 })
     head
@@ -130,7 +130,7 @@ fn answer_host(w: WebSide, m: Machine, c: WebCaller, host: str) -> Answer needs 
 /// Finds out what a client wants, and who can give it that. Leaves the client waiting if nobody can tell yet.
 fn serve_caller(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, i: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
     let c = st.web.callers[i]
-    match asked_host(peek(c.raw).view_of()) {
+    match asked_host(peek(c.raw, MAX_HEAD).view_of()) {
         .More => return,
         .Nothing => std.sys.close_quiet(std.os.from_raw(c.raw)),
         .Host { name: host } => match answer_host(st.web, m, c, host) {

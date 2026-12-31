@@ -6,52 +6,19 @@ namespace vial
 
 const TOK_OPENING_BASE: u64 = 3000
 const TOK_SPARE_BASE: u64 = 3100
-const SPARES: u64 = 16
 const TOK_HOST_DIAL_BASE: u64 = 10_000
 /// A computer that does not answer takes a place for 15 seconds.
 const MAX_HOST_DIALS: u64 = 1024
 const HOST_LINE: u64 = 64
-const NEXT_TRY_NS: u64 = 1_000_000_000
 
 const DARWIN_TCP: i32 = 6
 const DARWIN_KEEP_ALIVE: i32 = 8
 const DARWIN_IDLE_SECONDS: i32 = 0x10
 
 struct HostSide {
-    opening: [i32; 16] = [-1; 16]
-    spares: vm.LinePool = vm.LinePool.new(TOK_SPARE_BASE, SPARES, HOST_LINE)
+    opening: Opening = Opening { port: vm.PORT_HOST, base: TOK_OPENING_BASE }
+    spares: vm.LinePool = vm.LinePool.new(TOK_SPARE_BASE, AHEAD, HOST_LINE)
     dialer: vm.Dialer = vm.Dialer.new(TOK_HOST_DIAL_BASE, MAX_HOST_DIALS)
-    try_at: u64 = 0
-}
-
-/// Opens connections until enough of them wait for the guest.
-fn keep_spares(mut h: HostSide, mut poller: std.sys.Poller, m: Machine, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
-    if now < h.try_at { return }
-    let missing = SPARES - h.spares.active_count()
-    for i in 0..SPARES { if h.opening[i] >= 0 && missing > 0 { missing -= 1 } }
-    for i in 0..SPARES {
-        if missing == 0 { return }
-        if h.opening[i] >= 0 { continue }
-        let raw = match try vsock_connect_start(m, vm.PORT_HOST) { .Ok(.InProgress { fd }) => std.os.into_raw(move fd), .Ok(.Connected { fd }) => std.os.into_raw(move fd), .Err(_) => -1 }
-        if raw < 0 || (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOK_OPENING_BASE + i }, once_connected())).is_err() {
-            if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) }
-            h.try_at = now + NEXT_TRY_NS
-            return
-        }
-        h.opening[i] = raw
-        missing -= 1
-    }
-}
-
-/// Takes a connection that the guest has answered. Nothing answers while its agent is starting.
-fn add_spare(mut h: HostSide, mut poller: std.sys.Poller, m: Machine, slot: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let raw = h.opening[slot]
-    if raw < 0 { return }
-    h.opening[slot] = -1
-    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
-    let .Some(guest) = vsock_connect_finish(std.os.from_raw(raw)) else { h.try_at = now + NEXT_TRY_NS; return }
-    if (try std.sys.Net.send(guest, std.bytes.of_str("${m.token}\n").view_of())).is_ok() { h.spares.add(mut poller, move guest, std.u64.MAX) }
-    else { std.sys.close_quiet(move guest) }
 }
 
 fn turn_away(asker: i32, answer: u8) needs { std.sys.Net, std.sys.Fs } {
@@ -91,7 +58,7 @@ fn read_ask(line: str) -> Option<(std.sys.Ipv4Addr, u16)> {
 fn use_spare(mut st: DaemonState, mut poller: std.sys.Poller, tok: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let before = st.host.spares.active_count()
     let .Some(ask) = st.host.spares.step(mut poller, tok) else {
-        if st.host.spares.active_count() < before { st.host.try_at = now + NEXT_TRY_NS }
+        if st.host.spares.active_count() < before { st.host.opening.try_at = now + NEXT_TRY_NS }
         return
     }
     let room = st.port_relay.has_room(st.fwd_pool.active + st.fwd_pool.waiting.len() + st.host.dialer.active_count())
@@ -104,8 +71,8 @@ fn use_spare(mut st: DaemonState, mut poller: std.sys.Poller, tok: u64, now: u64
 
 /// Returns false if the event belongs to something else.
 fn host_event(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, tok: u64, now: u64) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    if tok >= TOK_OPENING_BASE && tok < TOK_OPENING_BASE + SPARES {
-        add_spare(mut st.host, mut poller, m, tok - TOK_OPENING_BASE, now)
+    if st.host.opening.owns(tok) {
+        if st.host.opening.finish(mut poller, m, tok, "", now) is .Some(guest) { st.host.spares.add(mut poller, move guest, std.u64.MAX) }
     } else if st.host.spares.owns(tok) {
         use_spare(mut st, mut poller, tok, now)
     } else if st.host.dialer.owns(tok) {
@@ -120,7 +87,7 @@ fn sweep_host_side(mut h: HostSide, mut poller: std.sys.Poller, now: u64) needs 
 }
 
 fn drop_spares(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
-    for i in 0..SPARES { vm.deregister_and_close(mut poller, h.opening[i]); h.opening[i] = -1 }
+    h.opening.close_all(mut poller)
     h.spares.close_all(mut poller)
 }
 
