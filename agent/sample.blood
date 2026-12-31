@@ -79,10 +79,10 @@ fn processor(stat: str) -> (u64, u64) {
 }
 
 // Bytes read and written by the machine's own disk since boot.
-fn traffic(diskstats: str) -> u64 {
+fn traffic(diskstats: str, disk: str) -> u64 {
     for line in diskstats.lines() {
         let words = [word.clone() for word in line.split(" ") if !word.is_empty()]
-        if words.len() > 9 && words[2] == "vda" { return (number(words[5]) + number(words[9])) * 512 }
+        if words.len() > 9 && words[2] == disk { return (number(words[5]) + number(words[9])) * 512 }
     }
     0
 }
@@ -178,7 +178,7 @@ fn count(before: Counters) -> Counters needs { std.sys.Fs, std.sys.Clock, DiskSy
         uptime: number(read("/proc/uptime").split(".")[0])
         busy: busy, total: total, memory: all / 1024
         used: less(all, field(memory, "MemAvailable:")) / 1024
-        storage: storage(), moved: traffic(read("/proc/diskstats"))
+        storage: storage(), moved: traffic(read("/proc/diskstats"), own_disk())
         stalled: pressure(read("/proc/pressure/memory"))
         kills: field(read("/proc/vmstat"), "oom_kill "), containers: containers(before.containers)
     }

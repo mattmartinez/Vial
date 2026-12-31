@@ -34,8 +34,10 @@ const CLOUD_INIT_SCRIPTS: str = "/var/lib/cloud/scripts/per-boot"
 const CLOUD_INIT_OFF: str = "/etc/cloud/cloud-init.disabled"
 const CLOUD_INIT_NOTE: str = "Vial needs cloud-init only for the first start of a machine. To run it in each start, delete this file.\n"
 const TUNED: str = "/var/lib/vial/tuned"
-const DISK: str = "/sys/class/block/vda/size"
 const DISK_SEEN: str = "/var/lib/vial/disk-size"
+
+/// The name of the machine's own disk. In QEMU it is a SCSI disk, except in a machine that an older version of Vial has started. On a Mac it is one of virtio's own kind.
+fn own_disk() -> str needs { std.sys.Fs } { if std.sys.Fs.exists("/sys/class/block/sda") ?? false { "sda" } else { "vda" } }
 
 /// Writes a file that is still there after a power cut.
 fn keep(path: str, body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
@@ -46,16 +48,17 @@ fn keep(path: str, body: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
 
 /// `vial start --disk` can have made the disk larger. cloud-init looks for that in each start, until `tune` turns it off.
 fn grow_root() -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    let size = read(DISK)
+    let disk = own_disk()
+    let size = read("/sys/class/block/$disk/size")
     if size == read(DISK_SEEN) { return true }
     // growpart ends with 1 if the partition already has the whole disk.
-    let cmd = std.sys.argv_command(["growpart", "/dev/vda", "1"])
+    let cmd = std.sys.argv_command(["growpart", "/dev/$disk", "1"])
     let grown = match try std.sys.Process.run_status(cmd) {
         .Ok(r) => r.status is .Code { code: 0 } || r.status is .Code { code: 1 },
         .Err(_) => false,
     }
     if !grown { log("cannot give the rest of the disk to the root partition") }
-    grown && repair_step(["resize2fs", "/dev/vda1"]) && keep(DISK_SEEN, size)
+    grown && repair_step(["resize2fs", "/dev/${disk}1"]) && keep(DISK_SEEN, size)
 }
 
 /// `update-grub` writes over the list that GRUB reads, so a power cut at that moment would leave a machine that does not start. This replaces it in one step.

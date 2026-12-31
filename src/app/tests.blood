@@ -166,15 +166,15 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     let cfg = NativeConfig { name: "web", cid: 12, arch: "x86_64", cpu: 4, memory: 8, disk: 60, mounts: ["/work/a b", "/data"] }
     let argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, .Use, .None)
     assert argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")
-    assert argv.contains("file=/tmp/v/disk.img,if=virtio,format=raw,discard=unmap")
-    assert argv.contains("file=/tmp/v/cidata.iso,if=virtio,format=raw,readonly=on")
+    assert argv.contains("file=/tmp/v/disk.img,if=none,id=virtio0,format=raw,discard=unmap") && argv.contains("scsi-hd,drive=virtio0,dpofua=on,bootindex=1")
+    assert argv.contains("file=/tmp/v/cidata.iso,if=none,id=seed,format=raw,readonly=on") && argv.contains("virtio-blk-pci,drive=seed")
     assert argv.contains("-nodefaults") && argv.contains("virtio-net-pci,netdev=net0,addr=02.0,romfile=")
     for console in ["serial", "console"] { assert argv.contains("file,id=$console,path=/tmp/v/serial.log,append=on") }
     let folders = folder_argv(5, cfg.memory, [7, 9])
     assert folders.contains("memory-backend-file,id=ram,size=8G,mem-path=/proc/self/fd/5,share=on,align=2M")
     assert folders.contains("socket,id=folder1,fd=9")
     assert folders.contains("vhost-user-fs-pci,chardev=folder1,tag=vial1,queue-size=1024,num-request-queues=4")
-    assert !argv.contains("-no-reboot")
+    assert !argv.contains("-no-reboot") && argv.contains("virtio-balloon-pci,free-page-reporting=on")
     assert mount_manifest(cfg.mounts.view_of()) == "vial0\t/work/a b\nvial1\t/data\n"
     let base_argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, .Base, .None)
     assert !base_argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")

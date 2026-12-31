@@ -27,7 +27,7 @@ test "fields, pressure, and disk traffic come from kernel text" {
     assert field("usage_usec 42\nuser_usec 7", "user_usec ") == 7
     assert field("", "x") == 0
     assert pressure("some avg10=9.99 avg60=1.00\nfull avg10=14.72 avg60=2.00 total=9") == 14
-    assert traffic(" 253       1 vda1 1 0 99 0 1 0 99 0\n 253       0 vda 10 0 2000 5 20 0 4000 6 0 1 2") == 3072000
+    assert traffic(" 253       1 vda1 1 0 99 0 1 0 99 0\n 253       0 vda 10 0 2000 5 20 0 4000 6 0 1 2", "vda") == 3072000
 }
 
 test "containers of pods are found by the name of their pod" {
@@ -253,7 +253,7 @@ test "faster starts are prepared once, and never with a broken list for GRUB" {
     for (fails, finished, own_script, list, off, done) in cases {
         provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
             put(GRUB_LIST, "old list")?
-            put(DISK, "125829120\n")?
+            put("/sys/class/block/vda/size", "125829120\n")?
             put("/fails", fails)?
             if finished { put(CLOUD_INIT_DONE, "")? }
             if own_script { put("$CLOUD_INIT_SCRIPTS/mine", "")? }
@@ -276,7 +276,7 @@ test "only a machine on a Mac repeats lost lookups" {
         provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
             put("/sys/class/dmi/id/sys_vendor", vendor)?
             put(GRUB_LIST, "old list")?
-            put(DISK, "125829120\n")?
+            put("/sys/class/block/vda/size", "125829120\n")?
             put("/fails", "")?
             put(CLOUD_INIT_DONE, "")?
             put(PACKAGE_LOCK, "")?
@@ -308,12 +308,13 @@ test "Linux hears about Rosetta only on a Mac that shares it" {
 
 test "the root file system grows with the disk" {
     provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
-        for size in ["125829120\n", "167772160\n"] {
-            put(DISK, size)?
+        // Once a new version of Vial starts the machine, its disk has another name, and the one with the settings gets the old name.
+        for (disk, size) in [("vda", "125829120\n"), ("vda", "167772160\n"), ("sda", "209715200\n")] {
+            put("/sys/class/block/$disk/size", size)?
             put("/steps", "")?
             // growpart ends with 1 if there is nothing to do.
             put("/fails", "growpart")?
-            assert grow_root() && read("/steps") == "growpart /dev/vda 1\nresize2fs /dev/vda1\n"
+            assert grow_root() && read("/steps") == "growpart /dev/$disk 1\nresize2fs /dev/${disk}1\n"
             put("/steps", "")?
             assert grow_root() && read("/steps") == ""
         }

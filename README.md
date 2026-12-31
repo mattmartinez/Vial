@@ -103,7 +103,7 @@ On macOS, some things differ:
 
 ## Work with profiles
 
-Each profile has its own disk and Docker socket. A new profile gets 4 processor cores, 8 GiB of memory, and a 60 GiB disk. Pass resource flags to `vial start` to configure a new profile or resize a stopped one. Disks only grow.
+Each profile has its own disk and Docker socket. A new profile gets 4 processor cores, 8 GiB of memory, and a 60 GiB disk. Pass resource flags to `vial start` to configure a new profile or resize a stopped one. Disks only grow. On Linux, a machine gives back the memory that its programs no longer use.
 
 Vial reserves a little over 1% of each disk for the system so a machine still boots after a container fills the rest. Each new container keeps at most 30 MiB of logs by default. To change that limit, edit `/etc/docker/daemon.json` inside the machine and restart it. Vial keeps your changes to that file.
 
