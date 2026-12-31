@@ -26,15 +26,15 @@ The rows where Vial is furthest behind Colima come first.
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
 | First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
-| `docker run -d` with a published port | 0.20 s | 0.18 s | 0.17 s | Try `crun` in place of `runc` |
-| `docker exec` | 57 ms | 52 ms | 54 ms | Time each step |
-| `docker run --rm` of a small image | 0.27 s | 0.25 s | 0.24 s | Try `crun` in place of `runc` |
 | New connection to a published port | 0.90 ms | 0.85 ms | 0.50 ms | Time each step |
+| `docker run -d` with a published port | 0.19 s | 0.18 s | 0.17 s | Time each step |
+| `docker run --rm` of a small image | 0.25 s | 0.25 s | 0.24 s | Time each step |
 | Output of `docker logs` | 28 MB/s | 27 MB/s | 39 MB/s | Keep it there, because Docker itself sets most of the limit |
 | Image build with 2,000 changed files | 3.8 s | 4.1 s | 4.1 s | Keep it there |
 | Image pull, 160 MB | 4.3 s | 4.7 s | 4.8 s | Keep it there |
 | Memory of a new idle machine | 0.98 GiB | 1.11 GiB |  | Remove the snap service from the guest |
 | Output of `docker save` | 92 MB/s | 77 MB/s | 103 MB/s | Keep it there, because Docker itself sets most of the limit |
+| `docker exec` | 43 ms | 52 ms | 54 ms | Try `crun` once Ubuntu ships version 1.32, because its version now ignores `--pid host` |
 | Container disk, large file with one `fsync` | 1,257 MB/s | 913 MB/s | 1,705 MB/s | Keep it there |
 | Shared folder, `git status` with 10,000 files | 0.07 s | 0.10 s | 0.01 s | Time each step |
 | Container disk, 4 KiB writes with `fsync` | 790 per s | 534 per s | 1,062 per s | Time each step |

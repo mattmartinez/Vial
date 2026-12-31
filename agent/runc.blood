@@ -1,0 +1,86 @@
+/// Docker starts containers and commands in them through runc. Each time, runc turns Docker's list of allowed system calls into a filter for the kernel, which takes
+/// half of the time of a `docker exec`. The list also covers processor modes that the machine cannot run at all: x32 on Intel, and 32-bit ARM on Apple silicon. So
+/// this program stands in front of runc, takes such a mode out of the list, and then becomes runc. No program could run in that mode before, and none can now.
+namespace agent
+
+/// Docker looks here first. Someone can have put a runc of their own there, which then stays.
+const RUNC_FRONT: str = "/usr/local/sbin/runc"
+/// The front is this program, but it stays the same when an older Vial, which does not know of it, brings its own agent.
+const FRONT_DIR: str = "/usr/local/lib/vial"
+const FRONT: str = "/usr/local/lib/vial/runc"
+
+const INTEL_MODES: str = r#""architectures":["SCMP_ARCH_X86_64","SCMP_ARCH_X86","SCMP_ARCH_X32"]"#
+const X32: str = r#","SCMP_ARCH_X32""#
+const ARM_MODES: str = r#""architectures":["SCMP_ARCH_AARCH64","SCMP_ARCH_ARM"]"#
+const ARM32: str = r#","SCMP_ARCH_ARM""#
+/// `getpid` in the numbers of x32, which a kernel without that mode does not know.
+const X32_GETPID: i64 = 0x4000_0027
+const ARM_PERSONALITY: i64 = 92
+const PER_LINUX32: i64 = 8
+
+shareable extern service ModeSys {
+    fn call(number: i64, value: i64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+/// Where the description of a container names a mode that may be of no use, and how many bytes that takes. This knows only the modes that Docker names itself.
+fn spare_mode(config: str) -> Option<(u64, str)> {
+    for (modes, last) in [(INTEL_MODES, X32), (ARM_MODES, ARM32)] {
+        if (try config.find(modes)).ok() is .Some(at) { return .Some((at + modes.len() - last.len() - 1, last.clone())) }
+    }
+    .None
+}
+
+fn runs(mode: str) -> bool needs { ModeSys } {
+    if mode == X32 { return (try ModeSys.call(X32_GETPID, 0)).is_ok() }
+    // The kernel refuses this on a processor that has no 32-bit mode.
+    match try ModeSys.call(ARM_PERSONALITY, PER_LINUX32) {
+        .Ok(before) => { let _ = (try ModeSys.call(ARM_PERSONALITY, before)).is_ok(); true },
+        .Err(_) => false,
+    }
+}
+
+/// Spaces keep the size of the file, so that this is one short write.
+fn blank_out(config: str, at: u64, len: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(config, .ReadWrite)?
+    defer std.sys.close_quiet(move file)
+    let _ = std.sys.Fs.write_at(file, at, std.bytes.of_str(" ".repeat(len)))?
+}
+
+/// The folder of the container that runc is to start. Its other commands do not name one.
+fn bundle_of(args: [str]) -> Option<str> {
+    for i in 0..args.len {
+        if (args[i] == "--bundle" || args[i] == "-b") && i + 1 < args.len { return .Some(args[i + 1].clone()) }
+        if (try args[i].strip_prefix("--bundle=")).ok() is .Some(dir) { return .Some(dir) }
+    }
+    .None
+}
+
+fn called_as_runc() -> bool needs { std.sys.Fs } { (std.sys.Fs.read_link("/proc/self/exe") ?? "") == FRONT }
+
+fn become_runc(args: [str]) -> u8 needs { ModeSys, std.sys.Env, std.sys.Fs, std.sys.ProcSys, std.sys.Stdio } {
+    // Without this change, the container starts just as well, only a little later.
+    if bundle_of(args) is .Some(dir) {
+        let config = "$dir/config.json"
+        if spare_mode(read(config)) is .Some((at, mode)) && !runs(mode) { let _ = (try blank_out(config, at, mode.len())).is_ok() }
+    }
+    let argv: Vec<str> = ["runc"]
+    for a in args { argv.push(a.clone()) }
+    // These are the places where Docker would look next. This only goes on to the next one if there is no runc.
+    for path in ["/usr/local/bin/runc", "/usr/sbin/runc", "/usr/bin/runc"] { let _ = (try std.sys.exec_replace(path, argv, std.sys.Env.snapshot())).is_ok() }
+    std.sys.Stdio.eprintln("vial: this machine has no runc")
+    127
+}
+
+/// Puts the front in its place before Docker starts.
+fn stand_before_runc() needs { std.sys.Fs, std.sys.Stdio } {
+    let there = std.sys.Fs.read_link(RUNC_FRONT) ?? ""
+    if there != FRONT && (std.sys.Fs.exists(RUNC_FRONT) ?? true) { return }
+    try {
+        if !(std.sys.Fs.exists(FRONT)?) || std.sys.Fs.read(FRONT)? != std.sys.Fs.read(PROGRAM)? {
+            std.sys.Fs.make_dir_all(FRONT_DIR)?
+            let _ = std.sys.Fs.copy_file_with(PROGRAM, "$FRONT.new", std.sys.CopyOptions {})?
+            std.sys.Fs.rename("$FRONT.new", FRONT)?
+        }
+        if there != FRONT { std.sys.Fs.symlink(FRONT, RUNC_FRONT)? }
+    } catch { std.sys.IoError { kind, path } => log("cannot stand in front of runc: ${std.sys.IoKind.message(kind)} at $path") }
+}
