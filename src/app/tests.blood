@@ -27,6 +27,15 @@ test "new profiles clone the base with defaults and no mount" {
     assert clone_args("qa", cfg) == ["limactl", "clone", "--tty=false", BASE, "vial-qa", "--cpus=2", "--memory=3", "--disk=20", "--mount-only=/work/a b:w"]
 }
 
+test "each command of Vial answers --help, and other programs get theirs" {
+    for line in ["", "help", "--help", "-h", "start --help", "start dev -h", "ui --help", "list --help", "fork dev copy --help", "ssh --help", "ssh dev --help"] {
+        assert asks_for_help([word.clone() for word in line.split(" ") if !word.is_empty()])
+    }
+    for line in ["start dev", "docker --help", "docker --profile dev run --help", "kubectl -h", "ssh -- ls --help", "ssh dev ls --help", "ssh dev -- ls -h", "_panel start dev --help"] {
+        assert !asks_for_help([word.clone() for word in line.split(" ")])
+    }
+}
+
 test "changing a profile touches only the options given" {
     let options: Vec<str> = ["--memory", "6"]
     let cfg = configure(options.view_of()) ?? Config {}
