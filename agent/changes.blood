@@ -1,0 +1,464 @@
+/// Tells the programs in the machine what the computer's programs do in the shared folders, see `vm.Change`. This finds out which files are watched, reports them
+/// to the computer, and repeats for show what comes back.
+namespace agent
+
+const O_WRONLY: i32 = 1
+const O_APPEND: i32 = 0x400
+const O_NONBLOCK: i32 = 0x800
+const O_CLOEXEC: i32 = 0x80000
+const O_PATH: i32 = 0x200000
+const AT_REMOVEDIR: i32 = 0x200
+const RENAME_NOREPLACE: u32 = 1
+const S_IFMT: u32 = 0xf000
+const S_IFDIR: u32 = 0x4000
+const S_IFREG: u32 = 0x8000
+const S_IFLNK: u32 = 0xa000
+
+const PROBE: str = "/sys/kernel/tracing/instances/vial"
+/// In a line of the probe, the name of the program takes this many places, whatever it holds.
+const PROGRAM_PLACES: u64 = 16
+const MOST_WATCHED: u64 = 32_768
+const NEVER: u64 = 0xffff_ffff_ffff_ffff
+/// How long this waits at least before it looks which watches have gone. Without a probe, it looks every second.
+const LOOK_AGAIN_NS: u64 = 10 * SECOND
+/// On a Mac, this hears at once what the machine itself changes, but not more often than this.
+const OWN_REST_NS: u64 = 5_000_000
+/// What the main thread sends about a new line: its descriptor and the number of the folder.
+const ORDER_BYTES: u64 = 8
+
+const TOK_INBOX: u64 = 1
+const TOK_PROBE: u64 = 2
+/// From here on, each folder has two: one for its line, and the next one for what the machine changes.
+const TOK_LINE_BASE: u64 = 10
+
+shareable extern service ShowSys {
+    fn openat(dir: i32, @ptr name: [u8], flags: i32, ...mode: u32) -> i32 fails { std.os.Errno } = "openat"
+    fn open_by_handle_at(mount: i32, @ptr handle: [u8], flags: i32) -> i32 fails { std.os.Errno } = "open_by_handle_at"
+    fn close(fd: i32) -> i32 = "close"
+    fn read(fd: i32, mut to: [u8]) -> i64 fails { std.os.Errno } = "read"
+    fn write(fd: i32, from: [u8]) -> i64 fails { std.os.Errno } = "write"
+    fn utimensat(dir: i32, @ptr name: [u8], @ptr times: [i64], flags: i32) -> i32 fails { std.os.Errno } = "utimensat"
+    fn mknodat(dir: i32, @ptr name: [u8], mode: u32, device: u64) -> i32 fails { std.os.Errno } = "mknodat"
+    fn mkdirat(dir: i32, @ptr name: [u8], mode: u32) -> i32 fails { std.os.Errno } = "mkdirat"
+    fn symlinkat(@ptr target: [u8], dir: i32, @ptr name: [u8]) -> i32 fails { std.os.Errno } = "symlinkat"
+    fn unlinkat(dir: i32, @ptr name: [u8], flags: i32) -> i32 fails { std.os.Errno } = "unlinkat"
+    fn renameat2(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: u32) -> i32 fails { std.os.Errno } = "renameat2"
+    fn setfsgid(group: u32) -> i32 = "setfsgid"
+    fn linkat(from: i32, @ptr old: [u8], to: i32, @ptr new: [u8], flags: i32) -> i32 fails { std.os.Errno } = "linkat"
+    fn fchownat(dir: i32, @ptr name: [u8], uid: u32, gid: u32, flags: i32) -> i32 fails { std.os.Errno } = "fchownat"
+    fn statx(dir: i32, @ptr name: [u8], flags: i32, mask: u32, mut to: std.os.StatxBuf) -> i32 fails { std.os.Errno } = "statx"
+    fn openat2(number: i64, dir: i32, @ptr name: [u8], @ptr how: [u64], size: u64) -> i64 fails { std.os.Errno } = "syscall"
+    fn name_to_handle_at(dir: i32, @ptr name: [u8], @ptr mut handle: [u8], @ptr mut mount: [i32], flags: i32) -> i32 fails { std.os.Errno } = "name_to_handle_at"
+    fn inotify_init1(flags: i32) -> i32 fails { std.os.Errno } = "inotify_init1"
+    fn inotify_add_watch(fd: i32, @ptr path: [u8], mask: u32) -> i32 fails { std.os.Errno } = "inotify_add_watch"
+    fn inotify_rm_watch(fd: i32, watch: i32) -> i32 = "inotify_rm_watch"
+    fn fcntl(fd: i32, command: i32, ...what: i32) -> i32 fails { std.os.Errno } = "fcntl"
+    fn mmap(at: u64, len: u64, prot: i32, flags: i32, fd: i32, offset: i64) -> i64 fails { std.os.Errno } = "mmap"
+    fn uring_setup(number: i64, entries: u32, @ptr mut about: [u32]) -> i64 fails { std.os.Errno } = "syscall"
+    fn uring_enter(number: i64, ring: i32, orders: u32, answers: u32, flags: u32, signals: u64, size: u64) -> i64 fails { std.os.Errno } = "syscall"
+}
+
+/// A file that some program watches: the number of its file system, its own number there, and the handle that opens it.
+struct Found {
+    disk: u64
+    file: u64
+    handle: Vec<u8>
+}
+
+/// A watched file that the computer knows of. A folder stays open, because the kernel opens it by its handle only as long as it remembers the folder's name.
+/// A file has -1 here.
+struct Kept {
+    handle: Vec<u8>
+    folder: i32
+}
+
+/// A shared folder with the line to the computer.
+struct SharedFolder {
+    line: i32
+    mount: i32
+    disk: u64
+    place: str
+    token: u64
+    watched: Map<u64, Kept> = Map.new<u64, Kept>()
+    // On a Mac, Apple's file server gives out this folder, and the rest is in `mac`.
+    apple: bool = false
+    mac: MacSide = MacSide {}
+}
+
+struct Follower {
+    // Where the folders are mounted.
+    places: Vec<str>
+    apple: bool
+    folders: Vec<SharedFolder> = []
+    next_token: u64 = TOK_LINE_BASE
+    probe: i32 = -1
+    // The threads that watch something new, and since when. After an unclear message from the probe, it may be any.
+    fresh: Vec<str> = []
+    fresh_at: u64 = NEVER
+    unclear: bool = false
+    // Whether changes have come since the last look at all processes, so that it is worth to find out which watches have gone.
+    stale: bool = false
+    looked_at: u64
+    // Since when the computer may have had no line to tell of changes.
+    missed_since: u64
+    // A program that starts to watch thousands of files must not keep this busy all the time.
+    rest_until: u64 = 0
+    // On a Mac, this watches folders too. The numbers of its own process and thread tell those watches from the others.
+    me: Vec<str> = []
+    writer: EmptyWriter = EmptyWriter {}
+}
+
+/// Takes a step in the name of a group. The thread is in it only for this step, because it may do other work later.
+fn as_group(group: u32, step: () -> bool) -> bool needs { ShowSys } {
+    let _ = ShowSys.setfsgid(group)
+    let done = step()
+    let _ = ShowSys.setfsgid(0)
+    done
+}
+
+/// Changes the times of a file for show. With only the second time, the kernel reports new content, and with both, new attributes.
+fn touch(dir: i32, name: [u8], what: u32) needs { ShowSys } {
+    let flags = if name.len == 1 { std.os.AT_EMPTY_PATH } else { std.os.AT_SYMLINK_NOFOLLOW }
+    if what & vm.WRITTEN != 0 { let _ = as_group(vm.SHOW, { => (try ShowSys.utimensat(dir, name, [0, std.os.UTIME_OMIT, 0, std.os.UTIME_NOW], flags)).is_ok() }) }
+    if what & vm.RELABELED != 0 { let _ = as_group(vm.SHOW, { => (try ShowSys.utimensat(dir, name, [0, std.os.UTIME_NOW, 0, std.os.UTIME_NOW], flags)).is_ok() }) }
+    if what & vm.CLOSED != 0 { let _ = as_group(vm.SHOW, { => open_and_close(dir, name) }) }
+}
+
+/// Opens a file as if to write to it, and closes it.
+fn open_and_close(dir: i32, name: [u8]) -> bool needs { ShowSys } {
+    let how = O_WRONLY | O_NONBLOCK | O_CLOEXEC
+    let file = if name.len == 1 { try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("/proc/self/fd/$dir\0"), how, 0) } else { try ShowSys.openat(dir, name, how | std.os.o_nofollow(), 0) }
+    file is .Ok(fd) && ShowSys.close(fd) == 0
+}
+
+fn group_for(kind: u32) -> u32 { if kind == S_IFDIR { vm.SHOW_FOLDER } else { vm.SHOW_FILE } }
+
+fn create(dir: i32, name: [u8], kind: u32) -> bool needs { ShowSys } {
+    as_group(group_for(kind)) { =>
+        match kind {
+            S_IFDIR => (try ShowSys.mkdirat(dir, name, 0o700)).is_ok(),
+            S_IFLNK => (try ShowSys.symlinkat(b"x\0", dir, name)).is_ok(),
+            _ => (try ShowSys.mknodat(dir, name, kind | 0o600, 0)).is_ok(),
+        }
+    }
+}
+
+/// Shows a file that may be new. If the machine knows it already, that is no longer possible, but other news of it still are.
+fn appear(dir: i32, name: [u8], kind: u32, what: u32) needs { ShowSys } {
+    let known = what & vm.CREATED != 0 && !create(dir, name, kind)
+    let news = what | if !known { 0 } else if kind == S_IFDIR { vm.RELABELED } else { vm.WRITTEN }
+    touch(dir, name, if kind == S_IFREG { news } else { news & ~vm.CLOSED })
+}
+
+fn remove(dir: i32, name: [u8], kind: u32) needs { ShowSys } {
+    let _ = as_group(group_for(kind), { => (try ShowSys.unlinkat(dir, name, if kind == S_IFDIR { AT_REMOVEDIR } else { 0 })).is_ok() })
+}
+
+fn SharedFolder.open(f: SharedFolder, handle: [u8], how: i32) -> i32 needs { ShowSys } { (try ShowSys.open_by_handle_at(f.mount, handle, how | O_PATH | O_CLOEXEC)).ok() ?? -1 }
+
+/// Runs a step with a watched file, unless nobody watches it any more.
+fn SharedFolder.with_file(f: SharedFolder, file: u64, step: i32 -> ()) needs { ShowSys } {
+    let .Some(kept) = f.watched.get_view(file) else { return }
+    if kept.folder >= 0 { step(kept.folder); return }
+    let fd = f.open(kept.handle, 0)
+    if fd < 0 { return }
+    step(fd)
+    let _ = ShowSys.close(fd)
+}
+
+/// Closes a folder that is gone, so that the kernel tells everyone who watches it. Opening it once more makes the kernel forget its name.
+fn SharedFolder.let_go_if_gone(mut f: SharedFolder, file: u64) needs { std.sys.Fs, ShowSys } {
+    let folder = if f.watched.get_view(file) is .Some(kept) { kept.folder } else { -1 }
+    if folder < 0 { return }
+    let fd = std.os.from_raw(folder)
+    let links = if (try std.sys.Fs.stat_fd(fd)) is .Ok(st) { st.nlink } else { 0 }
+    let _ = std.os.into_raw(move fd)
+    if links > 0 { return }
+    f.release(file)
+    f.with_file(file) { _ => () }
+}
+
+fn SharedFolder.release(mut f: SharedFolder, file: u64) needs { ShowSys } {
+    let .Some(kept) = f.watched.remove(file) else { return }
+    if kept.folder >= 0 { let _ = ShowSys.close(kept.folder) }
+    f.watched.insert(file, Kept { handle: kept.handle.clone(), folder: -1 })
+}
+
+fn SharedFolder.repeat(mut f: SharedFolder, c: vm.Change) needs { std.sys.Fs, ShowSys } {
+    if c.name.len() == 1 {
+        f.with_file(c.place) { file => touch(file, c.name, c.what) }
+        f.let_go_if_gone(c.place)
+        return
+    }
+    f.with_file(c.place) { place =>
+        if c.what & vm.RENAMED == 0 {
+            if c.what & vm.DELETED != 0 { remove(place, c.name, c.kind) }
+            if c.what & ~vm.DELETED != 0 { appear(place, c.name, c.kind, c.what) }
+            return
+        }
+        f.with_file(c.to) { to =>
+            if as_group(vm.SHOW_RENAME + c.turn, { => (try ShowSys.renameat2(place, c.name, to, c.new_name, RENAME_NOREPLACE)).is_ok() }) { return }
+            remove(place, c.name, c.kind)
+            appear(to, c.new_name, c.kind, vm.CREATED | vm.WRITTEN | vm.CLOSED)
+        }
+    }
+}
+
+/// The number of a file system as the kernel lists it, from the one that programs see.
+fn kernel_disk(dev: u64) -> u64 { ((dev >> 8 & 0xfff) | (dev >> 32 & 0xffff_f000)) << 20 | (dev & 0xff) | (dev >> 12 & 0xf_ff00) }
+
+fn number_of(word: str) -> u64 { std.num.parse_u64_radix(word, 16) ?? 0 }
+
+/// Reads a line that the kernel has for each watched file, such as "inotify wd:1 ino:a09ab sdev:34 mask:fee ignored_mask:0 fhandle-bytes:c fhandle-type:81
+/// f_handle:000000000300000000000000". The handle starts with the number that our file server gave the file, in two halves. The numbers of Apple's server mean
+/// nothing to the Mac's programs, so there the file has its own number.
+fn read_watch(line: str, apple: bool) -> Option<Found> {
+    let words = line.split(" ")
+    if words.len() < 9 || !words[3].starts_with("sdev:") || !words[7].starts_with("fhandle-type:") || !words[8].starts_with("f_handle:") { return .None }
+    let handle = std.bytes.Bytes.new()
+    let bytes = (try handle.push_hex_decoded(words[8][9..])).ok() ?? 0
+    if bytes < 8 { return .None }
+    let file = if apple { number_of(words[2][4..]) } else { std.bytes.load_u32_le(handle, 0).to_u64() << 32 | std.bytes.load_u32_le(handle, 4).to_u64() }
+    let whole = std.bytes.Bytes.new()
+    whole.push_u32_le(bytes.to_u32())
+    whole.push_u32_le(number_of(words[7][13..]).to_u32())
+    whole.push_bytes(handle)
+    .Some(Found { disk: number_of(words[3][5..]), file, handle: whole.into_vec() })
+}
+
+/// Finds what a process watches. Answers with false if it is gone.
+fn watches_of(process: str, apple: bool, mut found: Vec<Found>) -> bool needs { std.sys.Fs } {
+    let open = names("/proc/$process/fd")
+    for fd in open {
+        if (std.sys.Fs.read_link("/proc/$process/fd/$fd") ?? "") != "anon_inode:inotify" { continue }
+        for line in read("/proc/$process/fdinfo/$fd").lines() { if read_watch(line, apple) is .Some(w) { found.push(w) } }
+    }
+    !open.is_empty()
+}
+
+fn SharedFolder.tell(f: SharedFolder, list: vm.Watched) needs { std.sys.Net } fails { std.sys.IoError } {
+    let message = vm.new_message()
+    list.put(mut message)
+    let line = std.os.from_raw(f.line)
+    let sent = try vm.send_message(line, mut message)
+    let _ = std.os.into_raw(move line)
+    sent?
+}
+
+/// Tells the computer about new watched files, or about all of them if some have gone. `all` says whether `found` has every watched file.
+fn SharedFolder.report(mut f: SharedFolder, found: [Found], all: bool, age: u64, writer: EmptyWriter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } fails { std.sys.IoError } {
+    let now: Set<u64> = Set.new<u64>()
+    let fresh: Vec<u64> = []
+    for w in found {
+        if w.disk != f.disk || now.contains(w.file) { continue }
+        now.insert(w.file)
+        if f.watched.contains(w.file) || f.watched.len() >= MOST_WATCHED { continue }
+        f.watched.insert(w.file, Kept { handle: w.handle.clone(), folder: if f.apple { -1 } else { f.open(w.handle, std.os.o_directory()) } })
+        fresh.push(w.file)
+    }
+    let gone = [file for file in f.watched.keys() if all && !now.contains(file)]
+    for file in gone { f.release(file); let _ = f.watched.remove(file) }
+    if fresh.is_empty() && gone.is_empty() { return }
+    if f.apple { f.arrange(fresh, gone, std.sys.Clock.wall().ns - age.to_i64() - CLOCKS_DIFFER_NS, writer); return }
+    f.tell(vm.Watched { all: !gone.is_empty(), age, files: if gone.is_empty() { fresh } else { f.watched.keys() } })?
+}
+
+/// Writes to a file of the kernel without clearing what is there.
+fn set(path: str, text: str) needs { ShowSys } {
+    let .Ok(fd) = try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("$path\0"), O_WRONLY | O_APPEND | O_CLOEXEC, 0) else { return }
+    let _ = (try ShowSys.write(fd, std.bytes.of_str(text))).is_ok()
+    let _ = ShowSys.close(fd)
+}
+
+/// Has the kernel say who starts to watch a file. Answers with -1 if it cannot.
+fn open_probe() -> i32 needs { std.sys.Fs, std.sys.Stdio, ShowSys } {
+    // An agent before this one may have left all of this.
+    let _ = (try std.sys.Fs.create_dir_mode(PROBE, 0o700)).is_ok()
+    set("$PROBE/trace_clock", "mono")
+    set("$PROBE/buffer_size_kb", "64")
+    for kind in ["x64", "ia32", "arm64"] { set("/sys/kernel/tracing/kprobe_events", "r:vial/watch __${kind}_sys_inotify_add_watch") }
+    set("$PROBE/events/vial/watch/enable", "1")
+    let probe = if read("$PROBE/events/vial/watch/enable").trim() == "1" { (try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("$PROBE/trace_pipe\0"), O_NONBLOCK | O_CLOEXEC, 0)).ok() ?? -1 } else { -1 }
+    if probe < 0 { log("the kernel does not say who watches a file, so this looks every second") }
+    probe
+}
+
+/// Reads a line such as "            node-1060    [000] .....   960.030372: watch: (x64_sys_call+0x1e3e/0x2390 <- __x64_sys_inotify_add_watch)". Answers with
+/// the process and the time.
+fn read_probe(line: [u8]) -> Option<(str, u64)> {
+    if line.len < PROGRAM_PLACES + 2 || line[PROGRAM_PLACES] != '-' { return .None }
+    let rest = std.text.from_utf8_lossy(line[PROGRAM_PLACES + 1..])
+    let words = [w.clone() for w in rest.split(" ") if !w.is_empty()]
+    if words.len() < 5 || words[4] != "watch:" { return .None }
+    let time = words[3].split(".")
+    if time.len() != 2 || !time[1].ends_with(":") { return .None }
+    .Some((words[0].clone(), number(time[0]) * SECOND + number(time[1][0..time[1].len() - 1]) * 1000))
+}
+
+fn Follower.hear_probe(mut f: Follower) needs { std.sys.Clock, ShowSys } {
+    let text: Vec<u8> = Vec.filled(65536, 0)
+    loop {
+        let got = ((try ShowSys.read(f.probe, mut text.view_of_mut())).ok() ?? 0).to_u64()
+        if got == 0 { return }
+        let start: u64 = 0
+        while start < got {
+            let end = std.bytes.find_byte(text, start, got, '\n')
+            if read_probe(text[start..end]) is .Some((process, at)) {
+                if !f.me.contains(process) {
+                    f.fresh_at = std.num.min(f.fresh_at, at)
+                    if !f.fresh.contains(process) { f.fresh.push(process) }
+                }
+            } else {
+                // The kernel had no room for all lines, for example.
+                f.unclear = true
+                f.fresh_at = std.num.min(f.fresh_at, less(std.sys.Clock.now(), SECOND))
+            }
+            start = end + 1
+        }
+    }
+}
+
+/// Looks which files are watched, by the processes that have something new or by all.
+fn Follower.look(mut f: Follower) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, ShowSys, std.Unsafe } {
+    let started = std.sys.Clock.now()
+    let found: Vec<Found> = []
+    let all = f.unclear || f.probe < 0 || f.stale && started >= f.looked_at + LOOK_AGAIN_NS
+    // Without a process, nothing says any more to which one its thread belonged.
+    if !all { for process in f.fresh { if !watches_of(process, f.apple, mut found) { all = true } } }
+    if all {
+        found = []
+        for name in names("/proc") { if name.byte(0) >= '0' && name.byte(0) <= '9' && !f.me.contains(name) { let _ = watches_of(name, f.apple, mut found) } }
+    }
+    let since = if f.probe < 0 { std.num.min(f.fresh_at, f.looked_at) } else { f.fresh_at }
+    for i in 0..f.folders.len() {
+        // If a line is broken, the poller tells of it.
+        let _ = (try f.folders[i].report(found, all, less(std.sys.Clock.now(), since), f.writer)).is_ok()
+    }
+    f.fresh = []
+    f.fresh_at = NEVER
+    f.unclear = false
+    if all { f.looked_at = started; f.stale = false }
+    let now = std.sys.Clock.now()
+    f.rest_until = now + (now - started) * 4
+}
+
+/// How long until the next look, or none if nothing asks for one.
+fn Follower.next_look(f: Follower, now: u64) -> Option<u64> {
+    if f.folders.is_empty() { return .None }
+    let pressing = f.unclear || !f.fresh.is_empty()
+    if !pressing && f.probe >= 0 && !f.stale { return .None }
+    let due = if pressing { 0 } else if f.probe < 0 { f.looked_at + SECOND } else { f.looked_at + LOOK_AGAIN_NS }
+    .Some(less(std.num.max(due, f.rest_until), now))
+}
+
+/// When a folder has to catch up, or never.
+fn Follower.behind_until(f: Follower) -> u64 {
+    let due = NEVER
+    for folder in f.folders { if folder.mac.behind { due = std.num.min(due, std.num.max(folder.mac.asked_at + SECOND, folder.mac.rest_until)) } }
+    due
+}
+
+/// Takes a new line to the computer from the main thread. Answers with false once that thread has ended.
+fn Follower.welcome(mut f: Follower, mut poller: std.sys.Poller, inbox: std.os.Fd) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Stdio, ShowSys, std.Unsafe } {
+    let order = std.bytes.Bytes.new()
+    if ((try std.sys.Net.recv_upto(inbox, mut order, ORDER_BYTES)).ok() ?? 0) != ORDER_BYTES { return false }
+    let line = std.bytes.load_u32_le(order, 0).to_i32()
+    let place = f.places[std.bytes.load_u32_le(order, 4).to_u64()].clone()
+    let mount = (try ShowSys.openat(std.os.AT_FDCWD, std.bytes.of_str("$place\0"), std.os.o_directory() | O_CLOEXEC, 0)).ok() ?? -1
+    let disk = if (try std.sys.Fs.stat(place)) is .Ok(st) { kernel_disk(st.dev) } else { 0 }
+    if f.folders.is_empty() && f.probe < 0 {
+        f.probe = open_probe()
+        let _ = vm.set_fd_armed(mut poller, f.probe, TOK_PROBE, true)
+    }
+    if f.apple && f.me.is_empty() {
+        f.me = [part.clone() for part in (std.sys.Fs.read_link("/proc/thread-self") ?? "").split("/")]
+        f.writer = EmptyWriter.open()
+        if f.writer.ring < 0 { log("this kernel shows new content of shared files only as new attributes") }
+    }
+    let own = if f.apple { (try ShowSys.inotify_init1(O_NONBLOCK | O_CLOEXEC)).ok() ?? -1 } else { -1 }
+    log("the computer tells of changes in $place")
+    f.folders.push(SharedFolder { line, mount, disk, place, token: f.next_token, apple: f.apple, mac: MacSide { own } })
+    let _ = vm.set_fd_armed(mut poller, line, f.next_token, true)
+    if own >= 0 { let _ = vm.set_fd_armed(mut poller, own, f.next_token + 1, true) }
+    f.next_token += 2
+    // Programs may have watched files in there for a while.
+    f.unclear = true
+    f.fresh_at = std.num.min(f.fresh_at, f.missed_since)
+    true
+}
+
+/// Repeats the changes that the computer reports. Answers with false if the line is broken.
+fn SharedFolder.hear(mut f: SharedFolder, writer: EmptyWriter) -> bool needs { std.sys.Net, std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    let line = std.os.from_raw(f.line)
+    let message = vm.read_message(line)
+    let _ = std.os.into_raw(move line)
+    let .Some(text) = message else { return false }
+    if f.apple {
+        let .Some(list) = vm.read_seen(text) else { return false }
+        f.see(list, writer)
+    } else {
+        let .Some(changes) = vm.read_changes(text) else { return false }
+        for c in changes { f.repeat(c) }
+    }
+    (try f.tell(vm.Watched { done: true })).is_ok()
+}
+
+fn Follower.hear_computer(mut f: Follower, mut poller: std.sys.Poller, token: u64) needs { std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Poll, std.sys.Stdio, ShowSys, std.Unsafe } {
+    let i: u64 = 0
+    while i < f.folders.len() && token != f.folders[i].token && token != f.folders[i].token + 1 { i += 1 }
+    if i == f.folders.len() { return }
+    if token != f.folders[i].token {
+        f.folders[i].hear_own()
+        std.sys.Clock.sleep(std.time.nanos(OWN_REST_NS))
+        return
+    }
+    f.stale = true
+    if f.apple {
+        // Whoever started to watch before the change has to hear of it. On Linux, the computer sees to that.
+        f.hear_probe()
+        if f.unclear || !f.fresh.is_empty() {
+            std.sys.Clock.sleep(std.time.nanos(less(f.rest_until, std.sys.Clock.now())))
+            f.look()
+        }
+    }
+    if f.folders[i].hear(f.writer) { return }
+    let .Ok(gone) = try f.folders.remove(i) else { return }
+    log("the computer no longer tells of changes in ${gone.place}")
+    f.missed_since = std.sys.Clock.now()
+    let _ = vm.set_fd_armed(mut poller, gone.line, token, false)
+    if gone.mac.own >= 0 { let _ = vm.set_fd_armed(mut poller, gone.mac.own, token + 1, false) }
+    for file in gone.watched.keys() { gone.release(file) }
+    gone.mac.close()
+    let _ = ShowSys.close(gone.line)
+    let _ = ShowSys.close(gone.mount)
+}
+
+fn Follower.run(mut f: Follower, inbox: std.os.Fd) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, ShowSys, std.Unsafe } fails { std.sys.IoError } {
+    let poller = std.sys.Poll.open()?
+    defer std.sys.Poll.close(mut poller)?
+    std.sys.Poll.register_fd(mut poller, inbox.borrow(), std.sys.Token { raw: TOK_INBOX }, std.sys.Interest.of(.Readable))?
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        let now = std.sys.Clock.now()
+        let wait = f.next_look(now)
+        let due = f.behind_until()
+        if due != NEVER { wait = .Some(std.num.min(wait ?? NEVER, less(due, now))) }
+        let n = std.sys.Poll.wait(mut poller, mut events, wait)?
+        for i in 0..n {
+            let token = events[i].token.raw
+            if token == TOK_INBOX { if !f.welcome(mut poller, inbox) { return } }
+            else if token == TOK_PROBE { f.hear_probe() }
+            else { f.hear_computer(mut poller, token) }
+        }
+        if f.next_look(std.sys.Clock.now()) == .Some(0) { f.look() }
+        if f.behind_until() <= std.sys.Clock.now() { for i in 0..f.folders.len() { if f.folders[i].mac.behind { f.folders[i].catch_up(f.writer) } } }
+    }
+}
+
+/// Follows the watched files in the shared folders until the main thread closes its end of `inbox`.
+fn follow_folders(inbox: std.os.Fd, places: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Stdio, ShowSys, std.Unsafe } {
+    let now = std.sys.Clock.now()
+    // If an agent ran before this one, it has ended a moment ago.
+    let f = Follower { places: places.clone(), apple: on_apple(), looked_at: now, missed_since: less(now, SECOND) }
+    if (try f.run(inbox)) is .Err(e) { log("cannot follow the shared folders: ${std.sys.IoKind.message(e.kind)}") }
+}

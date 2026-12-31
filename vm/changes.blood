@@ -1,0 +1,157 @@
+/// How the computer tells the machine what its programs do in a shared folder. The kernel of the machine learns of a change only when someone asks for the file
+/// again, so a program that waits for news of the file gets none. That is why the agent reports which files are watched in the machine, and the computer
+/// sends what happens to them. The agent does the same to its view of the files, only for show, and the kernel tells everyone who watches.
+namespace vm
+
+/// The group that the agent takes for the show. Our file server knows it and plays along, so nothing changes on the disk. No real group has such a high number.
+/// For the next two groups, a new name is still missing and an old name is still there, as a file or as a folder.
+pub const SHOW: u32 = 0xf11e_0000
+pub const SHOW_FILE: u32 = SHOW + 1
+pub const SHOW_FOLDER: u32 = SHOW + 2
+/// Each group from here on stands for one of the last renames.
+pub const SHOW_RENAME: u32 = SHOW + 1024
+pub const RENAMES: u32 = 1024
+
+// What has happened to a file. Linux uses the same numbers.
+pub const WRITTEN: u32 = 0x2
+pub const RELABELED: u32 = 0x4
+pub const CLOSED: u32 = 0x8
+pub const CREATED: u32 = 0x100
+pub const DELETED: u32 = 0x200
+pub const RENAMED: u32 = 0x1000_0000
+
+const LENGTH_BYTES: u64 = 4
+const CHANGE_BYTES: u64 = 32
+const SEEN_BYTES: u64 = 16
+const WATCHED_BYTES: u64 = 16
+const MOST_MESSAGE: u64 = 64 << 20
+
+/// One change. A name ends with a zero byte, as the calls to Linux want it.
+pub struct Change {
+    // The sum of all that has happened.
+    pub what: u32
+    // The kind of file, as in its mode.
+    pub kind: u32 = 0
+    // The watched folder with the name. If the name is empty, this is the watched file itself.
+    pub place: u64
+    pub name: Vec<u8> = [0]
+    // For a rename, the watched folder and the name where the file is now, and which of the last renames this is.
+    pub to: u64 = 0
+    pub new_name: Vec<u8> = [0]
+    pub turn: u32 = 0
+}
+
+/// A file that may have changed on a Mac. Nothing there knows which files are watched in the machine, so the agent hears of every change, and looks at the file
+/// itself.
+pub struct Seen {
+    pub folder: bool = false
+    // When the file or its attributes changed last, in the time of the files, or 0 if it is gone.
+    pub changed: i64
+    // Its place in the shared folder. A zero ends it, as the calls to Linux want it. If this is the shared folder itself, anything in it may have changed.
+    pub path: Vec<u8> = [0]
+}
+
+/// What the machine reports about its watched files.
+pub struct Watched {
+    // Whether these are all of them, or only the ones that have come since the last report.
+    pub all: bool = false
+    // Whether the machine has worked through the changes that it got.
+    pub done: bool = false
+    // How many nanoseconds ago the first of the new ones came.
+    pub age: u64 = 0
+    pub files: Vec<u64> = []
+}
+
+/// An empty message. Its length goes in front when it is sent.
+pub fn new_message() -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(0)
+    b
+}
+
+pub fn is_empty_message(b: std.bytes.Bytes) -> bool { b.len() == LENGTH_BYTES }
+
+pub fn send_message(line: std.os.Fd, mut b: std.bytes.Bytes) needs { std.sys.Net } fails { std.sys.IoError } {
+    b.put_u32_le(0, (b.len() - LENGTH_BYTES).to_u32())
+    std.sys.Net.send(line, b.view_of())?
+}
+
+fn read_part(line: std.os.Fd, mut to: std.bytes.Bytes, size: u64) -> bool needs { std.sys.Net } {
+    while to.len() < size {
+        if ((try std.sys.Net.recv_upto(line, mut to, size - to.len())).ok() ?? 0) == 0 { return false }
+    }
+    true
+}
+
+/// Waits for a message. Answers with none once the other side has gone.
+pub fn read_message(line: std.os.Fd) -> Option<std.bytes.Bytes> needs { std.sys.Net } {
+    let b = std.bytes.Bytes.new()
+    if !read_part(line, mut b, LENGTH_BYTES) { return .None }
+    let size = std.bytes.load_u32_le(b, 0).to_u64()
+    b.clear()
+    if size > MOST_MESSAGE || !read_part(line, mut b, size) { return .None }
+    .Some(b)
+}
+
+pub fn Change.put(c: Change, mut out: std.bytes.Bytes) {
+    for n in [c.what, c.kind, c.turn, c.name.len().to_u32() | c.new_name.len().to_u32() << 16] { out.push_u32_le(n) }
+    out.push_u64_le(c.place)
+    out.push_u64_le(c.to)
+    out.push_bytes(c.name)
+    out.push_bytes(c.new_name)
+}
+
+/// The changes in a message, or none if it makes no sense.
+pub fn read_changes(message: [u8]) -> Option<Vec<Change>> {
+    let all: Vec<Change> = []
+    let at: u64 = 0
+    while at + CHANGE_BYTES <= message.len {
+        let lengths = std.bytes.load_u32_le(message, at + 12)
+        let middle = at + CHANGE_BYTES + (lengths & 0xffff).to_u64()
+        let end = middle + (lengths >> 16).to_u64()
+        if end > message.len || middle == at + CHANGE_BYTES || end == middle || message[middle - 1] != 0 || message[end - 1] != 0 { return .None }
+        all.push(Change {
+            what: std.bytes.load_u32_le(message, at), kind: std.bytes.load_u32_le(message, at + 4), turn: std.bytes.load_u32_le(message, at + 8)
+            place: std.bytes.load_u64_le(message, at + 16), to: std.bytes.load_u64_le(message, at + 24)
+            name: message[at + CHANGE_BYTES..middle].to_vec(), new_name: message[middle..end].to_vec()
+        })
+        at = end
+    }
+    if at == message.len { .Some(all) } else { .None }
+}
+
+pub fn Seen.put(s: Seen, mut out: std.bytes.Bytes) {
+    out.push_u32_le(if s.folder { 1 } else { 0 })
+    out.push_u32_le(s.path.len().to_u32())
+    out.push_u64_le(s.changed.to_u64())
+    out.push_bytes(s.path)
+}
+
+/// The files in a message from a Mac, or none if it makes no sense.
+pub fn read_seen(message: [u8]) -> Option<Vec<Seen>> {
+    let all: Vec<Seen> = []
+    let at: u64 = 0
+    while at + SEEN_BYTES <= message.len {
+        let start = at + SEEN_BYTES
+        let end = start + std.bytes.load_u32_le(message, at + 4).to_u64()
+        if end > message.len || end == start || message[end - 1] != 0 { return .None }
+        all.push(Seen { folder: std.bytes.load_u32_le(message, at) == 1, changed: std.bytes.load_i64_le(message, at + 8), path: message[start..end].to_vec() })
+        at = end
+    }
+    if at == message.len { .Some(all) } else { .None }
+}
+
+pub fn Watched.put(w: Watched, mut out: std.bytes.Bytes) {
+    out.push_u32_le(if w.all { 1 } else { 0 })
+    out.push_u32_le(if w.done { 1 } else { 0 })
+    out.push_u64_le(w.age)
+    for file in w.files { out.push_u64_le(file) }
+}
+
+pub fn read_watched(message: [u8]) -> Option<Watched> {
+    if message.len < WATCHED_BYTES || message.len % 8 != 0 { return .None }
+    .Some(Watched {
+        all: std.bytes.load_u32_le(message, 0) == 1, done: std.bytes.load_u32_le(message, 4) == 1, age: std.bytes.load_u64_le(message, 8)
+        files: [std.bytes.load_u64_le(message, WATCHED_BYTES + i * 8) for i in 0..(message.len - WATCHED_BYTES) / 8]
+    })
+}

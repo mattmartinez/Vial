@@ -1,5 +1,5 @@
-/// The processes of a machine: the machine itself, and on Linux a file server for each of its shared folders. A file server
-/// is this program again, so that a slow disk behind a folder, or a server that fails, cannot hold up the daemon.
+/// The processes of a machine: the machine itself, on Linux a file server for each of its shared folders, and on macOS one that tells of
+/// changes in them. These are this program again, so that a slow disk behind a folder, or one that fails, cannot hold up the daemon.
 namespace vial
 
 const F_SETFD: i32 = 2
@@ -9,6 +9,8 @@ const SERVER_END_NS: u64 = 2_000_000_000
 struct FileServer {
     folder: str
     process: std.sys.IoChild
+    // Whether the machine loses its files if this one ends.
+    vital: bool = true
 }
 
 struct Running {
@@ -25,19 +27,22 @@ fn close_raw(files: [i32]) needs { std.sys.Fs } {
     for raw in files { if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) } }
 }
 
-/// Starts the server for a folder. Answers with the end of its socket that is for QEMU.
-fn serve_folder(folder: str, mut servers: Vec<FileServer>) -> i32 needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
+/// Starts the server for one of the machine's shared folders. Answers with the end of its socket that is for QEMU.
+fn serve_folder(dir: str, cfg: NativeConfig, place: u64, mut servers: Vec<FileServer>) -> i32 needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
     let (for_qemu, for_server) = std.sys.Unix.pair()?
     defer std.sys.close_quiet(move for_server)
     errdefer std.sys.close_quiet(move for_qemu)
     let raw = for_server.borrow().raw_fd()
     pass_on(raw)
-    let command = std.sys.argv_command([this_program(), "_share", "$raw", folder.clone()])
-    let process = std.sys.spawn_io(command, std.sys.SpawnOptions {
-        stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true
-    })?
-    servers.push(FileServer { folder: folder.clone(), process })
+    servers.push(FileServer { folder: cfg.mounts[place].clone(), process: start_part(["_share", "$raw", dir.clone(), "$place"])? })
     std.os.into_raw(move for_qemu)
+}
+
+/// Starts this program again for a part of the work.
+fn start_part(move args: Vec<str>) -> std.sys.IoChild needs { std.sys.Fs, std.sys.Process } fails { std.sys.IoError } {
+    let argv: Vec<str> = [this_program()]
+    argv.append_move(move args)
+    std.sys.spawn_io(std.sys.argv_command(argv), std.sys.SpawnOptions { stdin: .Null, stdout: .Inherit, stderr: .Inherit, own_group: true, reset_sigpipe: true })?
 }
 
 /// Makes the file that holds the memory of a machine with shared folders.
@@ -70,11 +75,14 @@ fn start_machine(dir: str, cfg: NativeConfig, fw: Option<str>, qemu_log: str) ->
     defer close_raw(files)
     let memory: i32 = -1
     if std.os.target() is .Linux && !cfg.mounts.is_empty() {
-        for folder in cfg.mounts { files.push(serve_folder(folder, mut servers)?) }
+        for place in 0..cfg.mounts.len() { files.push(serve_folder(dir, cfg, place, mut servers)?) }
         memory = memory_file()?
         argv.append_move(folder_argv(memory, cfg.memory, files))
         pass_on(memory)
         for raw in files { pass_on(raw) }
+    }
+    if std.os.target() is .MacOs && !cfg.mounts.is_empty() {
+        servers.push(FileServer { folder: "all shared folders", process: start_part(["_changes", dir.clone()])?, vital: false })
     }
     let command = std.sys.argv_command(argv)
     let machine = std.sys.spawn_io(command, std.sys.SpawnOptions {
@@ -102,7 +110,7 @@ fn Running.ended(mut r: Running) -> Option<u8> needs { std.sys.Stdio } {
     }
     // A server that ends well has only seen before this daemon that the machine is off.
     for i in 0..r.servers.len() {
-        if (try r.servers[i].process.try_wait()).ok() is .Some(.Some(end)) && !(end is .Code { code: 0 }) {
+        if r.servers[i].vital && (try r.servers[i].process.try_wait()).ok() is .Some(.Some(end)) && !(end is .Code { code: 0 }) {
             daemon_log("the file server for ${r.servers[i].folder} failed (${exit_text(end)}), so the machine has to shut down")
             return .Some(1)
         }
@@ -112,7 +120,7 @@ fn Running.ended(mut r: Running) -> Option<u8> needs { std.sys.Stdio } {
 
 fn end_servers(move servers: Vec<FileServer>) needs { std.sys.Process } {
     servers.drain_with { move s =>
-        let FileServer { process, .. } = move s
-        if (try process.wait_within(SERVER_END_NS)).ok() is .Some(.Some(_)) { let _ = (try process.wait()).is_ok() } else { process.abort() }
+        let FileServer { process, vital, .. } = move s
+        if vital && (try process.wait_within(SERVER_END_NS)).ok() is .Some(.Some(_)) { let _ = (try process.wait()).is_ok() } else { process.abort() }
     }
 }

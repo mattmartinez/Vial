@@ -1,0 +1,128 @@
+/// Tells the machine what changes in the shared folders, see `vm.Seen`. macOS reports each change in a folder, also those that the machine has made. This is a
+/// process of its own, so that a slow folder cannot hold up the daemon.
+namespace vial
+
+const CALL_AGAIN_MS: i32 = 500
+/// How often this looks at least whether the daemon is still there.
+const IDLE_MS: i32 = 10_000
+/// While the machine works on a message, this takes over the next changes this often. The library holds only a few thousand of them.
+const TAKE_OVER_NS: u64 = 20_000_000
+const ANSWER_NS: u64 = 30_000_000_000
+const MOST_CHANGED: u64 = 65_536
+const MOST_IN_MESSAGE: u64 = 1024
+
+// What macOS says about a change: that it is a folder, that others have been lost, or that the shared folder itself has another name now.
+const FSEVENTS_FOLDER: u32 = 0x2_0000
+const FSEVENTS_UNSURE: u32 = 0x1 | 0x2 | 0x4 | 0x20
+
+/// A shared folder with the line to the agent, and with what has changed since the last message.
+struct Reporter {
+    stream: std.sys.DarwinWatchCtx
+    root: str
+    tag: str
+    line: i32 = -1
+    // The places in the folder, and whether each one is a folder. An empty place stands for all of them.
+    changed: Map<Vec<u8>, bool> = Map.new<Vec<u8>, bool>()
+    // When this has sent the message that the machine works on, or 0.
+    sent_at: u64 = 0
+}
+
+/// Has the machine compare all files that are watched there, because something may have happened that this does not know.
+fn Reporter.start_over(mut r: Reporter) {
+    r.changed.clear()
+    r.changed.insert([], true)
+}
+
+fn Reporter.hang_up(mut r: Reporter) needs { std.sys.Fs } {
+    close_raw([r.line])
+    r.line = -1
+    r.sent_at = 0
+    r.start_over()
+}
+
+/// Takes over what macOS has reported.
+fn Reporter.take_over(mut r: Reporter, mut path: std.bytes.Bytes) needs { std.sys.Fs } {
+    let start = r.root.len() + 1
+    while std.sys.pal_watch_darwin_next(r.stream, mut path) is .Some(news) {
+        if news.flags & FSEVENTS_UNSURE != 0 { r.start_over() }
+        else if path.len() > start {
+            let place = path.view_range(start, path.len()).to_vec()
+            let folder = news.flags & FSEVENTS_FOLDER != 0 || r.changed.lookup(place) is .Some(true)
+            r.changed.insert(place, folder)
+        }
+    }
+    if std.sys.pal_watch_darwin_take_overrun(r.stream) > 0 || r.changed.len() > MOST_CHANGED { r.start_over() }
+}
+
+fn Reporter.call(mut r: Reporter, dir: str, token: str) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let .Ok(line) = try mac_connect(dir, vm.PORT_TCP) else { return }
+    let greeted = try {
+        std.sys.Net.send(line, std.bytes.of_str("$token files ${r.tag}\n"))?
+        std.sys.Net.set_nonblocking(line, true)?
+        let answer = vm.read_line_timeout(line, 3, SESSION_TIMEOUT_NS)
+        std.sys.Net.set_nonblocking(line, false)?
+        answer is .Some(_)
+    }
+    if greeted is .Ok(true) { r.line = std.os.into_raw(move line) } else { std.sys.close_quiet(move line) }
+}
+
+/// Sends the next changes, unless the machine still works on the last ones.
+fn Reporter.send(mut r: Reporter) needs { std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    if r.line < 0 || r.sent_at != 0 || r.changed.is_empty() { return }
+    let out = vm.new_message()
+    let rest: Map<Vec<u8>, bool> = Map.new<Vec<u8>, bool>()
+    let count: u64 = 0
+    for (place, folder) in r.changed.entries() {
+        count += 1
+        if count > MOST_IN_MESSAGE { rest.insert(place.clone(), folder); continue }
+        let changed = if (try std.sys.Fs.lstat("${r.root}/${std.text.from_utf8_lossy(place)}")) is .Ok(st) { st.changed.ns } else { 0 }
+        let path = place.clone()
+        path.push(0)
+        vm.Seen { folder, changed, path }.put(mut out)
+    }
+    r.changed = rest
+    r.sent_at = std.sys.Clock.now()
+    let line = std.os.from_raw(r.line)
+    let sent = (try vm.send_message(line, mut out)).is_ok()
+    let _ = std.os.into_raw(move line)
+    if !sent { r.hang_up() }
+}
+
+/// Waits a moment for the machine to finish the last changes.
+fn Reporter.wait(mut r: Reporter) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    let line = std.os.from_raw(r.line)
+    let ready = vm.wait_readable(line, std.sys.Clock.now() + TAKE_OVER_NS)
+    let done = ready && vm.read_message(line) is .Some(message) && vm.read_watched(message) is .Some(_)
+    let _ = std.os.into_raw(move line)
+    if done { r.sent_at = 0 } else if ready || std.sys.Clock.now() > r.sent_at + ANSWER_NS { r.hang_up() }
+}
+
+/// Reports the changes in the shared folders of a machine as long as the daemon runs that has started this.
+fn report_changes(dir: str) -> u8 needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let .Some(cfg) = read_native_config(dir) else { return error("Invalid machine") }
+    let .Ok(news) = try std.sys.pal_watch_darwin_open() else { return error("macOS does not tell of changes in shared folders") }
+    let folders: Vec<Reporter> = []
+    for i in 0..cfg.mounts.len() {
+        let root = std.sys.pal_watch_darwin_canonical(cfg.mounts[i]) ?? cfg.mounts[i].clone()
+        let .Some(stream) = std.sys.pal_watch_darwin_stream_open(news, root) else { daemon_log("macOS does not tell of changes in ${cfg.mounts[i]}"); continue }
+        folders.push(Reporter { stream, root, tag: "vial$i" })
+    }
+    for i in 0..folders.len() { folders[i].start_over() }
+    let path = std.bytes.Bytes.new()
+    while VsockConnectSys.getppid() != 1 {
+        let busy = false
+        let alone = false
+        for i in 0..folders.len() {
+            if folders[i].line < 0 { folders[i].call(dir, cfg.token) }
+            folders[i].send()
+            if folders[i].sent_at != 0 { folders[i].wait() }
+            if folders[i].sent_at != 0 || !folders[i].changed.is_empty() { busy = true }
+            if folders[i].line < 0 { alone = true }
+        }
+        let pause = if alone { CALL_AGAIN_MS } else if busy { 0 } else { IDLE_MS }
+        let _ = (try std.sys.pal_watch_darwin_wait(news, pause)).is_ok()
+        for i in 0..folders.len() { folders[i].take_over(mut path) }
+    }
+    std.sys.pal_watch_darwin_close(move news)
+    0
+}

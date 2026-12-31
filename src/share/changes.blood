@@ -1,0 +1,346 @@
+/// Tells the machine what other programs on this computer do to the files that are watched in the machine, see `vm.Change`. Linux watches the same files for
+/// this program. It also says when this program itself has made a change. That one came from the machine, whose own kernel has told of it already.
+namespace share
+
+// The events name the folder, the name in it, and the file. This needs no rights of an administrator.
+const WATCH_FLAGS: u32 = 0x1 | 0x2 | 0x200 | 0x400 | 0x800 | 0x1000
+const MARK_ADD: u32 = 1
+const MARK_REMOVE: u32 = 2
+const FILE_MOVED: u64 = 0x800
+const LOST_EVENTS: u64 = 0x4000
+const ON_CHILD: u64 = 0x0800_0000
+const ON_FOLDER: u64 = 0x4000_0000
+const FILE_EVENTS: u64 = 0x2 | 0x4 | 0x8 | FILE_MOVED
+/// What happens to a file, but not to its content.
+const OTHER_NEWS: u64 = 0x4 | 0x200 | 0x1000_0000 | FILE_MOVED
+const FOLDER_EVENTS: u64 = 0x2 | 0x4 | 0x8 | 0x100 | 0x200 | 0x1000_0000 | ON_CHILD | ON_FOLDER
+/// A folder itself has no event for its own end, only the folder around it.
+const PARENT_EVENTS: u64 = 0x200 | 0x1000_0000 | ON_FOLDER
+
+const EVENT_HEAD: u64 = 24
+const EVENT_BYTES: u64 = 65536
+const NAMED: u8 = 2
+const OLD_NAMED: u8 = 10
+const NEW_NAMED: u8 = 12
+const ONLY_FILE: u8 = 1
+const ONLY_FOLDER: u8 = 3
+const AT_HANDLE_FID: i32 = 0x200
+const MOST_HANDLE: u64 = 128
+
+const MOST_WATCHED: u64 = 32_768
+const CALL_AGAIN_MS: i32 = 500
+/// The machine's own changes come in long rows, and waking up for each of them would slow it down.
+const REST_MS: i32 = 5
+/// The times of files move on in steps of up to 10 ms.
+const TIME_STEP_NS: i64 = 10_000_000
+/// The machine may say anything, also an age that no time can hold.
+const MOST_AGE_NS: u64 = 1 << 60
+
+/// How to reach the agent in the machine, and the name of the folder there.
+pub struct Agent {
+    pub cid: u32
+    pub token: str
+    pub tag: str
+}
+
+/// A rename that the agent repeats. The file has its new name already, but the machine still knows the old one.
+struct Rename {
+    from: u64
+    old: Vec<u8>
+    to: u64
+    new: Vec<u8>
+    file: Option<FileId>
+    kind: u32
+}
+
+/// A file that is watched. Its node stays held, and with it the descriptor. `key` is how the events name the file.
+struct Watch {
+    fd: i32
+    folder: bool
+    key: Vec<u8>
+}
+
+struct Watcher {
+    events: i32
+    me: i32
+    watches: Map<u64, Watch> = Map.new<u64, Watch>()
+    nodes: Map<Vec<u8>, u64> = Map.new<Vec<u8>, u64>()
+    renames: u32 = 0
+    // When all events had been read last, in the time of the files.
+    heard_at: i64 = 0
+    complained: bool = false
+}
+
+/// What an event is about. The numbers are those of the watched files, or 0.
+struct Heard {
+    what: u64
+    from: u64 = 0
+    old: Vec<u8> = []
+    to: u64 = 0
+    new: Vec<u8> = []
+    file: u64 = 0
+}
+
+/// Waits until one of the descriptors has something, or for that many milliseconds. Answers for each one whether it has.
+fn wait_for(fds: [i32; 3], ms: i32) -> [bool; 3] needs { Os } {
+    let asked: Vec<std.os.PollFd> = [std.os.PollFd { fd, events: POLLIN, revents: 0 } for fd in fds]
+    let _ = (try Os.poll_all(mut asked.view_of_mut(), 3, ms)).is_ok()
+    [asked[0].revents != 0, asked[1].revents != 0, asked[2].revents != 0]
+}
+
+/// Connects to the agent. Answers with none if it does not answer or does not know this folder.
+fn call_agent(agent: Agent) -> Option<std.os.Fd> needs { Os, std.sys.Net, std.sys.Fs } {
+    let .Ok(raw) = try Os.socket(vm.AF_VSOCK, vm.SOCK_STREAM | vm.SOCK_CLOEXEC, 0) else { return .None }
+    let line = std.os.from_raw(raw)
+    if (try Os.connect(raw, vm.vm_addr(agent.cid, vm.PORT_TCP), vm.SOCKADDR_VM_LEN)).is_ok() && (try std.sys.Net.send(line, std.bytes.of_str("${agent.token} files ${agent.tag}\n"))).is_ok() {
+        let answer = std.bytes.Bytes.new()
+        let _ = (try std.sys.Net.recv_upto(line, mut answer, 3)).is_ok()
+        if answer.view_of() == b"ok\n" { return .Some(line) }
+    }
+    std.sys.close_quiet(move line)
+    .None
+}
+
+/// How the events name a file: its file system, and a handle.
+fn key_of(fd: i32) -> Vec<u8> needs { Os } fails { std.os.Errno } {
+    let system: [u64; 16] = [0; 16]
+    let _ = Os.fstatfs(fd, mut system)?
+    let key = std.bytes.Bytes.new()
+    key.push_u64_le(system[7])
+    key.push_u32_le(MOST_HANDLE.to_u32())
+    key.resize(16 + MOST_HANDLE, 0)
+    let mount: [i32; 1] = [0]
+    let _ = Os.name_to_handle_at(fd, b"\0", mut key.slice_mut(8, 16 + MOST_HANDLE), mut mount, std.os.AT_EMPTY_PATH | AT_HANDLE_FID)?
+    key.view_range(0, 16 + std.bytes.load_u32_le(key, 8).to_u64()).to_vec()
+}
+
+fn Watcher.node(w: Watcher, key: [u8]) -> u64 {
+    if w.nodes.index_of_slice_opt(key) is .Some(i) { w.nodes.values_view()[i] } else { 0 }
+}
+
+/// Takes an event apart. The names and the files in it follow one after another.
+fn Watcher.read_event(w: Watcher, event: [u8]) -> Heard {
+    let h = Heard { what: std.bytes.load_u64_le(event, 8) }
+    let at = EVENT_HEAD
+    while at + 20 <= event.len {
+        let end = at + std.bytes.load_u16_le(event, at + 2).to_u64()
+        let middle = at + 20 + std.bytes.load_u32_le(event, at + 12).to_u64()
+        if end > event.len || middle > end { return h }
+        let node = w.node(event[at + 4..middle])
+        let name = if middle < end { event[middle..std.num.min(std.bytes.find_byte(event, middle, end, 0) + 1, end)].to_vec() } else { [] }
+        match event[at] {
+            OLD_NAMED => { h.from = node; h.old = move name },
+            NAMED | NEW_NAMED => { h.to = node; h.new = move name },
+            ONLY_FILE | ONLY_FOLDER => h.file = node,
+            _ => (),
+        }
+        at = end
+    }
+    h
+}
+
+/// Turns an event into changes for the machine.
+fn Watcher.report(mut w: Watcher, f: Folder, event: [u8], mut out: std.bytes.Bytes) needs { Os } {
+    let h = w.read_event(event)
+    let kind = if h.what & ON_FOLDER != 0 { S_IFDIR } else { S_IFREG }
+    if h.what & vm.RENAMED.to_u64() != 0 && h.from | h.to != 0 { w.report_rename(f, h, kind, mut out); return }
+    let what = h.what.to_u32() & (vm.WRITTEN | vm.RELABELED | vm.CLOSED | vm.CREATED | vm.DELETED)
+    if h.to != 0 && h.new != b".\0" {
+        vm.Change { what, kind: w.kind_at(h.to, h.new) ?? kind, place: h.to, name: h.new.clone() }.put(mut out)
+        // A watched folder is gone itself.
+        if what & vm.DELETED != 0 && h.file != 0 { vm.Change { what: vm.RELABELED, place: h.file }.put(mut out) }
+        return
+    }
+    let place = if h.file != 0 { h.file } else { h.to }
+    if place == 0 { return }
+    let itself = what & (vm.WRITTEN | vm.CLOSED) | (if h.what & OTHER_NEWS != 0 { vm.RELABELED } else { 0 })
+    vm.Change { what: itself, place }.put(mut out)
+}
+
+fn Watcher.look_at(w: Watcher, node: u64, name: [u8]) -> Option<std.os.StatxBuf> needs { Os } {
+    let .Some(watch) = w.watches.get_view(node) else { return .None }
+    (try describe(watch.fd, name)).ok()
+}
+
+fn Watcher.kind_at(w: Watcher, node: u64, name: [u8]) -> Option<u32> needs { Os } {
+    if w.look_at(node, name) is .Some(st) { .Some(kind_of(st)) } else { .None }
+}
+
+fn Watcher.report_rename(mut w: Watcher, f: Folder, h: Heard, kind: u32, mut out: std.bytes.Bytes) needs { Os } {
+    if h.to == 0 {
+        if h.from != 0 { vm.Change { what: vm.DELETED, kind, place: h.from, name: h.old.clone() }.put(mut out) }
+        return
+    }
+    let now = w.look_at(h.to, h.new)
+    let kind_now = if now is .Some(st) { kind_of(st) } else { kind }
+    if h.from == 0 {
+        // For the machine, this is a new file with all that is in it.
+        vm.Change { what: vm.CREATED | vm.WRITTEN | vm.CLOSED, kind: kind_now, place: h.to, name: h.new.clone() }.put(mut out)
+        return
+    }
+    let turn = w.renames % vm.RENAMES
+    w.renames += 1
+    let file: Option<FileId> = if now is .Some(st) { .Some(file_id(st)) } else { .None }
+    let rename = Rename { from: h.from, old: h.old.clone(), to: h.to, new: h.new.clone(), file, kind }
+    f.files.with_mutex { mut t => t.renames.insert(turn, rename.clone()) }
+    vm.Change { what: vm.RENAMED, kind: kind_now, place: h.from, name: h.old.clone(), to: h.to, new_name: h.new.clone(), turn }.put(mut out)
+}
+
+/// Reads the events that wait. If the kernel had no room for all of them, this looks for the changes itself. Answers with false if all of them are about the
+/// machine's own changes.
+fn Watcher.hear(mut w: Watcher, f: Folder, mut events: Vec<u8>, mut out: std.bytes.Bytes) -> bool needs { Os, std.sys.Clock, std.sys.Stdio } {
+    let now = std.time.wall_ns()
+    let got = ((try Os.read(w.events, mut events.view_of_mut())).ok() ?? 0).to_u64()
+    let at: u64 = 0
+    let lost = false
+    let news = false
+    while at + EVENT_HEAD <= got {
+        let end = at + std.bytes.load_u32_le(events, at).to_u64()
+        if std.bytes.load_u64_le(events, at + 8) & LOST_EVENTS != 0 { lost = true }
+        else if std.bytes.load_i32_le(events, at + 20) != w.me { news = true; w.report(f, events[at..end], mut out) }
+        at = end
+    }
+    if lost {
+        log("too many files changed at once, so Vial looks for the changes")
+        for node in w.watches.keys() { w.catch_up(f, node, w.heard_at, mut out) }
+    }
+    if got + 4096 < EVENT_BYTES { w.heard_at = now }
+    news || lost
+}
+
+/// Watches the folder around a folder. This stays until the line ends, and it does not matter if it fails.
+fn Watcher.watch_parent(w: Watcher, folder: i32) needs { Os } { let _ = (try Os.fanotify_mark(w.events, MARK_ADD, PARENT_EVENTS, folder, b"..\0")).is_ok() }
+
+/// Watches a file as long as the machine does. Answers with false if that is not possible.
+fn Watcher.add(mut w: Watcher, f: Folder, node: u64) -> bool needs { Os, std.sys.Stdio } {
+    let most = std.num.min(MOST_WATCHED, f.files.with_mutex { t => t.most } / 2)
+    if w.watches.len() >= most { w.complain("more than $most files are watched, so some changes stay unknown"); return false }
+    let .Ok(fd) = try f.hold(node) else { return false }
+    let folder = f.files.with_mutex { t => t.nodes[node].kind } == S_IFDIR
+    let result = try {
+        let _ = Os.fanotify_mark(w.events, MARK_ADD, if folder { FOLDER_EVENTS } else { FILE_EVENTS }, std.os.AT_FDCWD, std.bytes.of_str(path_of(fd)))?
+        if folder { w.watch_parent(fd) }
+        key_of(fd)?
+    }
+    match result {
+        .Ok(key) => { w.nodes.insert(key.clone(), node); w.watches.insert(node, Watch { fd, folder, key }); true },
+        .Err(e) => { f.let_go(node); w.complain("cannot watch a file: ${e.message()}"); false },
+    }
+}
+
+fn Watcher.complain(mut w: Watcher, text: str) needs { std.sys.Stdio } {
+    if !w.complained { log(text) }
+    w.complained = true
+}
+
+fn Watcher.remove(mut w: Watcher, f: Folder, node: u64) needs { Os } {
+    let .Some(watch) = w.watches.remove(node) else { return }
+    let _ = (try Os.fanotify_mark(w.events, MARK_REMOVE, if watch.folder { FOLDER_EVENTS } else { FILE_EVENTS }, std.os.AT_FDCWD, std.bytes.of_str(path_of(watch.fd)))).is_ok()
+    let _ = w.nodes.remove(watch.key)
+    f.let_go(node)
+}
+
+/// Watches what the machine watches now, and reports what has happened to the new files before that.
+fn Watcher.update(mut w: Watcher, f: Folder, list: vm.Watched, mut out: std.bytes.Bytes) needs { Os, std.sys.Clock, std.sys.Stdio } {
+    if list.all {
+        let wanted: Set<u64> = Set.new<u64>()
+        for node in list.files { wanted.insert(node) }
+        for node in w.watches.keys() { if !wanted.contains(node) { w.remove(f, node) } }
+        // Some of those may have been around folders that are still watched.
+        for watch in w.watches.values_view() { if watch.folder { w.watch_parent(watch.fd) } }
+    }
+    let fresh = [node for node in list.files if !w.watches.contains(node) && w.add(f, node)]
+    let since = std.time.wall_ns() - std.num.min(list.age, MOST_AGE_NS).to_i64()
+    for node in fresh { w.catch_up(f, node, since, mut out) }
+}
+
+/// Reports what has changed in a watched file or folder since then. The first milliseconds before that count too, because the times of files are not
+/// exact. But if the machine itself has changed something there, a program that ends by writing files and then watches them would start over forever.
+fn Watcher.catch_up(w: Watcher, f: Folder, node: u64, since: i64, mut out: std.bytes.Bytes) needs { Os, std.sys.Clock } {
+    let .Some(watch) = w.watches.get_view(node) else { return }
+    let .Ok(st) = try describe(watch.fd, b"\0") else { return }
+    let from = if f.changed_at() >= since - TIME_STEP_NS { since } else { since - TIME_STEP_NS }
+    if !watch.folder {
+        if changed_since(st, from) { vm.Change { what: what_changed(st, from), place: node }.put(mut out) }
+        return
+    }
+    for name in names_in(watch.fd) {
+        let .Ok(st) = try describe(watch.fd, name) else { continue }
+        if !changed_since(st, from) { continue }
+        let new = if written_since(st, from) && born_at(st) < from { 0 } else { vm.CREATED }
+        vm.Change { what: what_changed(st, from) | new, kind: kind_of(st), place: node, name: name.clone() }.put(mut out)
+    }
+    // A name may be gone too, but nothing tells which one. Programs that look through the folder again find out.
+    if written_since(st, from) { vm.Change { what: vm.RELABELED, place: node }.put(mut out) }
+}
+
+fn born_at(st: std.os.StatxBuf) -> i64 { st.btime_sec * 1_000_000_000 + st.btime_nsec.to_i64() }
+
+fn written_since(st: std.os.StatxBuf, from: i64) -> bool { st.mtime_sec * 1_000_000_000 + st.mtime_nsec.to_i64() >= from }
+
+fn changed_since(st: std.os.StatxBuf, from: i64) -> bool { st.ctime_sec * 1_000_000_000 + st.ctime_nsec.to_i64() >= from }
+
+fn what_changed(st: std.os.StatxBuf, from: i64) -> u32 { if written_since(st, from) { vm.WRITTEN | vm.CLOSED } else { vm.RELABELED } }
+
+/// The names in a folder, each with a zero byte at its end.
+fn names_in(folder: i32) -> Vec<Vec<u8>> needs { Os } {
+    let all: Vec<Vec<u8>> = []
+    let .Ok(fd) = try open_path(folder, std.os.o_directory()) else { return all }
+    defer close_all([fd])
+    let list: Vec<u8> = Vec.filled(EVENT_BYTES, 0)
+    loop {
+        let got = ((try Os.getdents64(fd, mut list.view_of_mut())).ok() ?? 0).to_u64()
+        if got == 0 { return all }
+        let at: u64 = 0
+        while at < got {
+            let name = list[at + 19..std.bytes.find_byte(list, at + 19, got, 0) + 1].to_vec()
+            if name != b".\0" && name != b"..\0" { all.push(name) }
+            at += std.bytes.load_u16_le(list, at + 16).to_u64()
+        }
+    }
+}
+
+/// Reports changes over the line until it breaks or the bell rings. The machine gets the next ones only when it is through with the last ones, so what comes
+/// meanwhile waits in the kernel, where several changes of one file become one.
+fn Watcher.serve(mut w: Watcher, f: Folder, line: std.os.Fd, bell: i32) needs { Os, std.sys.Net, std.sys.Clock, std.sys.Stdio } {
+    let events: Vec<u8> = Vec.filled(EVENT_BYTES, 0)
+    let out = vm.new_message()
+    let busy = false
+    let rest = false
+    w.heard_at = std.time.wall_ns()
+    loop {
+        if !busy && !vm.is_empty_message(out) {
+            if (try vm.send_message(line, mut out)).is_err() { return }
+            out = vm.new_message()
+            busy = true
+        }
+        let ready = wait_for([bell, line.borrow().raw_fd(), if busy || rest { -1 } else { w.events }], if rest { REST_MS } else { -1 })
+        if ready[0] { return }
+        if ready[1] {
+            let .Some(message) = vm.read_message(line) else { return }
+            let .Some(list) = vm.read_watched(message) else { return }
+            if list.done { busy = false }
+            w.update(f, list, mut out)
+        }
+        rest = ready[2] && !w.hear(f, mut events, mut out)
+    }
+}
+
+/// Keeps the machine informed about its watched files until the bell rings.
+fn inform(agent: Agent, move f: Folder, bell: i32) needs { Os, std.sys.Net, std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    defer f.release()
+    let events = match try Os.fanotify_init(WATCH_FLAGS, 0) {
+        .Ok(fd) => fd,
+        .Err(e) => { log("the machine does not hear of changes, because this kernel does not report them: ${e.message()}"); return },
+    }
+    defer close_all([events])
+    while !wait_for([bell, -1, -1], CALL_AGAIN_MS)[0] {
+        let .Some(line) = call_agent(agent) else { continue }
+        log("reporting changes to the machine")
+        let w = Watcher { events, me: std.os.current_pid().to_i32() }
+        w.serve(f, line, bell)
+        std.sys.close_quiet(move line)
+        for node in w.watches.keys() { w.remove(f, node) }
+        log("no longer reporting changes")
+    }
+}

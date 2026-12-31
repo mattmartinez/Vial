@@ -1,0 +1,525 @@
+/// Tells the programs in a machine on a Mac what the Mac's programs do in the shared folders. Apple's file server does not play along as ours does on Linux. So
+/// this remembers what the machine has heard of the files that somebody watches, and compares it with what is there. For each difference, it does something to
+/// the file that changes nothing on the Mac, but that the kernel tells everyone who watches.
+namespace agent
+
+const FORCE_SYNC: i32 = 0x2000
+const DONT_SYNC: i32 = 0x4000
+/// The kind, rights, owner, number, how many names there are, and both times of a change. Not the time of the last read: the kernel forgets that one with each
+/// read, and would ask the Mac again. So this gets what the machine's programs have seen last.
+const STATX_SEEN: u32 = 0x1df
+const SYS_OPENAT2: i64 = 437
+/// Neither a link nor another mount on the way counts, and nothing leads out of the folder.
+const RESOLVE_INSIDE: u64 = 1 | 4 | 8
+const RESOLVE_CACHED: u64 = 0x20
+const HANDLE_HEAD: u64 = 8
+const MOST_HANDLE: u64 = 128
+
+/// Written, new attributes, closed after writing, moved, created, and deleted.
+const IN_CHANGES: u32 = 0x2 | 0x4 | 0x8 | 0x40 | 0x80 | 0x100 | 0x200
+/// Moved to a name, or created.
+const IN_BROUGHT: u32 = 0x80 | 0x100
+/// Moved away from a name, or deleted.
+const IN_TAKEN: u32 = 0x40 | 0x200
+const IN_ONLYDIR: u32 = 0x0100_0000
+const IN_HEAD: u64 = 16
+
+const F_SETSIG: i32 = 10
+const F_SETLEASE: i32 = 1024
+const F_RDLCK: i32 = 0
+const SIGURG: i32 = 23
+const EAGAIN: i32 = 11
+
+const SYS_URING_SETUP: i64 = 425
+const SYS_URING_ENTER: i64 = 426
+const URING_ENTRIES: i64 = 0x1000_0000
+const URING_WRITE: u32 = 23
+const RING_BYTES: u64 = 4096
+const PROT_READ_WRITE: i32 = 3
+const MAP_SHARED: i32 = 1
+
+/// How many files this remembers, for all watched folders together.
+const MOST_REMEMBERED: u64 = 32_768
+const MOST_PLACES: u64 = 4096
+/// How often in a second this asks the Mac which folder is at a place. After that, it compares all watched files once instead.
+const MOST_ASKED: u32 = 2000
+/// How often in a second this asks the Mac about files that nobody watches. The machine forgets old news of them after a second anyway.
+const MOST_UNWATCHED: u32 = 100
+/// In place of a time, for a file that the Mac says nothing about.
+const UNKNOWN: i64 = 0x7fff_ffff_ffff_ffff
+/// In place of a time, for a file that has lost its name. The Mac never reports this one.
+const NAMELESS: i64 = -1
+/// The machine's clock may be this much off from the Mac's. Right after a start, it is.
+const CLOCKS_DIFFER_NS: i64 = 1_000_000_000
+
+/// Writes nothing into a file through `io_uring`. The kernel tells of that as of any other write, but not of an empty write in the usual way.
+@derive(Copy)
+struct EmptyWriter {
+    ring: i32 = -1
+    // Where the parts of the ring are in memory: the counters of both queues, the first result, and the only order.
+    asked: u64 = 0
+    answered: u64 = 0
+    last: u32 = 0
+    results: u64 = 0
+    order: u64 = 0
+}
+
+fn EmptyWriter.open() -> EmptyWriter needs { ShowSys, std.Unsafe } {
+    let about: [u32; 30] = [0; 30]
+    try {
+        let ring = ShowSys.uring_setup(SYS_URING_SETUP, 1, mut about)?.to_i32()
+        let at = ShowSys.mmap(0, RING_BYTES, PROT_READ_WRITE, MAP_SHARED, ring, 0)?.to_u64()
+        let order = ShowSys.mmap(0, RING_BYTES, PROT_READ_WRITE, MAP_SHARED, ring, URING_ENTRIES)?.to_u64()
+        store32(at + about[16].to_u64(), 0)
+        store32(order, URING_WRITE)
+        EmptyWriter { ring, asked: at + about[11].to_u64(), answered: at + about[20].to_u64(), last: about[23] - 1, results: at + about[25].to_u64(), order }
+    } catch { std.os.Errno { .. } => EmptyWriter {} }
+}
+
+@inline fn load32(at: u64) -> u32 needs { std.Unsafe } { std.ffi.Ptr.from_raw<u32>(at).read() }
+@inline fn store32(at: u64, v: u32) needs { std.Unsafe } { std.ffi.MutPtr.from_raw<u32>(at).write(v) }
+
+/// Answers whether the kernel has told of a write.
+fn EmptyWriter.write(w: EmptyWriter, fd: i32) -> bool needs { ShowSys, std.Unsafe } {
+    if w.ring < 0 { return false }
+    store32(w.order + 4, fd.to_u32())
+    store32(w.asked, load32(w.asked).wrapping_add(1))
+    if (try ShowSys.uring_enter(SYS_URING_ENTER, w.ring, 1, 1, 1, 0, 0)).is_err() { return false }
+    let turn = load32(w.answered)
+    let result = load32(w.results + (turn & w.last).to_u64() * 16 + 8)
+    store32(w.answered, turn.wrapping_add(1))
+    result == 0
+}
+
+/// What the machine has heard of a file last.
+struct Heard {
+    number: u64
+    // This opens the file even after it has lost its name, as long as the kernel remembers it.
+    handle: Vec<u8>
+    // When the file changed. `written` counts only its content.
+    changed: i64
+    written: i64
+    // Until then, the machine may have missed the last change of the file. 0 means that its kernel has told of it.
+    sure_at: u64 = 0
+    // How many names the file had.
+    names: u32 = 1
+}
+
+/// A folder that somebody in the machine watches, or that holds a file that somebody watches.
+struct Near {
+    fd: i32
+    // The agent's own watch. It tells what the machine itself changes here.
+    watch: i32
+    // The watched files, or all files of a watched folder. The names end with a zero, as the kernel wants them.
+    files: Map<Vec<u8>, Heard> = Map.new<Vec<u8>, Heard>()
+    // Whether there were too many files to remember all of them.
+    partial: bool = false
+    // Until then, somebody may know a file here that was gone before this looked.
+    sure_at: u64 = 0
+}
+
+/// What this knows of a folder that a Mac shares.
+struct MacSide {
+    own: i32 = -1
+    near: Map<u64, Near> = Map.new<u64, Near>()
+    // The numbers of those folders by the agent's own watches, and by their places in the shared folder. Here, 0 stands for a folder that nobody cares about.
+    watches: Map<i32, u64> = Map.new<i32, u64>()
+    places: Map<Vec<u8>, u64> = Map.new<Vec<u8>, u64>()
+    remembered: u64 = 0
+    // What this has just told, so that its own doing does not count as a change by the machine.
+    told: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    asked_at: u64 = 0
+    asked: u32 = 0
+    // When this last left out a question to the Mac because there were too many.
+    left_out_at: u64 = 0
+    // Whether so much has changed at once that some of it may be untold, and until when that has to wait.
+    behind: bool = false
+    rest_until: u64 = 0
+}
+
+fn state_of(dir: i32, name: [u8], how: i32) -> Option<std.os.StatxBuf> needs { ShowSys } {
+    let st = std.os.zero_statx()
+    if (try ShowSys.statx(dir, name, how | std.os.AT_EMPTY_PATH | std.os.AT_SYMLINK_NOFOLLOW, STATX_SEEN, mut st)).is_err() { return .None }
+    .Some(st)
+}
+
+fn number_in(st: Option<std.os.StatxBuf>) -> u64 { if st is .Some(s) { s.ino } else { 0 } }
+
+fn kind_in(st: std.os.StatxBuf) -> u32 { st.mode.to_u32() & S_IFMT }
+
+fn at_time(s: i64, ns: u32) -> i64 { s * 1_000_000_000 + ns.to_i64() }
+
+/// The same file as in `st`, to be remembered.
+fn heard_of(dir: i32, name: [u8], st: std.os.StatxBuf) -> Heard needs { ShowSys } {
+    let handle: Vec<u8> = Vec.filled(HANDLE_HEAD + MOST_HANDLE, 0)
+    handle[0] = MOST_HANDLE.to_u8()
+    let mount: [i32; 1] = [0]
+    let known = (try ShowSys.name_to_handle_at(dir, name, mut handle.view_of_mut(), mut mount, 0)).is_ok()
+    let end = if known { HANDLE_HEAD + std.bytes.load_u32_le(handle, 0).to_u64() } else { 0 }
+    Heard { number: st.ino, handle: handle[0..end].to_vec(), changed: at_time(st.ctime_sec, st.ctime_nsec), written: at_time(st.mtime_sec, st.mtime_nsec), names: st.nlink }
+}
+
+/// Has the kernel look for a name again. A folder can never get a second name, so nothing comes into being.
+fn look_again(dir: i32, name: [u8]) needs { ShowSys } { let _ = (try ShowSys.linkat(std.os.AT_FDCWD, b"/\0", dir, name, 0)).is_ok() }
+
+fn open_inside(dir: i32, name: [u8], flags: i32, how: u64) -> i32 needs { ShowSys } {
+    let wish = [(flags | O_PATH | O_CLOEXEC).to_u64(), 0, RESOLVE_INSIDE | how]
+    ((try ShowSys.openat2(SYS_OPENAT2, dir, name, wish, 24)).ok() ?? -1).to_i32()
+}
+
+/// Whether the machine would answer from memory if somebody asked for this file.
+fn is_cached(dir: i32, name: [u8]) -> bool needs { ShowSys } {
+    // The kernel also says no if it only has to ask for the folder's rights again. So this has it do that first.
+    let _ = state_of(dir, b"\0", 0)
+    let fd = open_inside(dir, name, std.os.o_nofollow(), RESOLVE_CACHED)
+    fd >= 0 && ShowSys.close(fd) == 0
+}
+
+/// Gives a file the owner that it has. Apple's server does nothing then, but the kernel tells of new attributes.
+fn give_same_owner(dir: i32, name: [u8]) needs { ShowSys } {
+    if state_of(dir, name, 0) is .Some(st) { let _ = (try ShowSys.fchownat(dir, name, st.uid, st.gid, std.os.AT_EMPTY_PATH | std.os.AT_SYMLINK_NOFOLLOW)).is_ok() }
+}
+
+/// Whether a program in the machine still has this file open for writing. The kernel gives nobody a lease on such a file.
+fn is_being_written(dir: i32, name: [u8]) -> bool needs { ShowSys } {
+    let .Ok(fd) = try ShowSys.openat(dir, name, O_NONBLOCK | O_CLOEXEC | std.os.o_nofollow(), 0) else { return false }
+    // If a program opens the file for writing in this moment, it waits until the lease is gone, and the kernel sends a signal here. The usual one would end the
+    // agent, and this one does nothing.
+    let quiet = (try ShowSys.fcntl(fd, F_SETSIG, SIGURG)).is_ok()
+    let busy = quiet && match try ShowSys.fcntl(fd, F_SETLEASE, F_RDLCK) { .Ok(_) => false, .Err(e) => e.code == EAGAIN }
+    let _ = ShowSys.close(fd)
+    busy
+}
+
+/// Tells of a file that is new or different. The kernel cannot tell of a new file as such, so that one shows as written.
+fn raise(dir: i32, name: [u8], written: bool, w: EmptyWriter) needs { ShowSys, std.Unsafe } {
+    if written && (try ShowSys.openat(dir, name, O_WRONLY | O_NONBLOCK | O_CLOEXEC | std.os.o_nofollow(), 0)) is .Ok(fd) {
+        let told = w.write(fd)
+        let _ = ShowSys.close(fd)
+        if told { return }
+    }
+    give_same_owner(dir, name)
+}
+
+/// Splits a place in the shared folder: where its folder ends, and where its name starts.
+fn split_place(place: [u8]) -> (u64, u64) {
+    for i in 0..place.len { if place[place.len - 1 - i] == '/' { return (place.len - 1 - i, place.len - i) } }
+    (0, 0)
+}
+
+fn with_zero(name: [u8]) -> Vec<u8> {
+    let b = name.to_vec()
+    b.push(0)
+    b
+}
+
+/// The place of a folder as the calls to Linux want it.
+fn folder_at(place: [u8]) -> Vec<u8> { if place.len == 0 { std.bytes.of_str(".\0") } else { with_zero(place) } }
+
+fn key_of(folder: u64, name: [u8]) -> Vec<u8> {
+    let key = std.bytes.Bytes.new()
+    key.push_u64_le(folder)
+    key.push_bytes(name)
+    key.into_vec()
+}
+
+/// Whether this place is one of these folders, or in one of them. An empty place is the shared folder itself.
+fn is_within(place: [u8], folders: Set<Vec<u8>>) -> bool {
+    if folders.contains([]) { return true }
+    for i in 0..place.len + 1 { if (i == place.len || place[i] == '/') && folders.contains(place[0..i].to_vec()) { return true } }
+    false
+}
+
+/// Whether this may ask the Mac once more, if it may do so this often in a second.
+fn MacSide.may_ask(mut m: MacSide, most: u32) -> bool needs { std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now >= m.asked_at + SECOND { m.asked_at = now; m.asked = 0 }
+    if m.asked >= most { m.left_out_at = now; return false }
+    m.asked += 1
+    true
+}
+
+fn MacSide.folder(m: MacSide, number: u64) -> i32 { if m.near.get_view(number) is .Some(near) { near.fd } else { -1 } }
+
+fn MacSide.heard(m: MacSide, folder: u64, name: [u8]) -> Option<Heard> {
+    let .Some(near) = m.near.get_view(folder) else { return .None }
+    let .Some(i) = near.files.index_of_slice_opt(name) else { return .None }
+    let h = near.files.values_view()[i]
+    .Some(Heard { number: h.number, handle: h.handle.clone(), changed: h.changed, written: h.written, sure_at: h.sure_at, names: h.names })
+}
+
+fn MacSide.remember(mut m: MacSide, folder: u64, name: [u8], h: Heard) {
+    let .Some(i) = m.near.index_of_opt(folder) else { return }
+    let known = m.near.values_view()[i].files.index_of_slice_opt(name) is .Some(_)
+    let room = known || m.remembered < MOST_REMEMBERED
+    if room && !known { m.remembered += 1 }
+    let _ = m.near.modify(folder) { near => if room { near.files.insert(name.to_vec(), h.clone()) } else { near.partial = true } }
+}
+
+fn MacSide.forget(mut m: MacSide, folder: u64, name: [u8]) {
+    let .Some(i) = m.near.index_of_opt(folder) else { return }
+    let all = m.near.values_view_mut()
+    if all[i].files.remove(name.to_vec()) is .Some(_) { m.remembered -= 1 }
+}
+
+/// Forgets where some folders are, because the Mac reports something about them or about a folder around them.
+fn MacSide.forget_places(mut m: MacSide, list: [vm.Seen]) {
+    let folders: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    for s in list { if s.folder { folders.insert(s.path[0..s.path.len() - 1].to_vec()) } }
+    if !folders.is_empty() { m.places.retain { place, _ => !is_within(place, folders) } }
+}
+
+/// Follows a folder from now on.
+fn MacSide.follow(mut m: MacSide, number: u64, folder: i32) needs { ShowSys } {
+    if m.near.contains(number) { return }
+    let .Ok(fd) = try ShowSys.openat(folder, b".\0", O_PATH | O_CLOEXEC | std.os.o_directory(), 0) else { return }
+    let watch = (try ShowSys.inotify_add_watch(m.own, std.bytes.of_str("/proc/self/fd/$fd\0"), IN_CHANGES | IN_ONLYDIR)).ok() ?? -1
+    m.near.insert(number, Near { fd, watch })
+    m.watches.insert(watch, number)
+}
+
+fn MacSide.leave(mut m: MacSide, number: u64) needs { ShowSys } {
+    let .Some(near) = m.near.remove(number) else { return }
+    m.remembered -= near.files.len()
+    let _ = ShowSys.inotify_rm_watch(m.own, near.watch)
+    let _ = m.watches.remove(near.watch)
+    let _ = ShowSys.close(near.fd)
+}
+
+fn MacSide.close(mut m: MacSide) needs { ShowSys } {
+    for number in m.near.keys() { m.leave(number) }
+    if m.own >= 0 { let _ = ShowSys.close(m.own) }
+}
+
+/// Takes in which files are watched now and which no longer are. The machine may have missed what has changed since `since`.
+fn SharedFolder.arrange(mut f: SharedFolder, fresh: [u64], gone: [u64], since: i64, w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    for file in fresh { f.locate(file, since, w) }
+    if !fresh.is_empty() { f.mac.places.retain { _, number => number != 0 } }
+    if gone.is_empty() { return }
+    for folder in f.mac.near.keys() {
+        if f.watched.contains(folder) { continue }
+        let .Some(near) = f.mac.near.get_view(folder) else { continue }
+        for name in [name.clone() for (name, h) in near.files.entries() if !f.watched.contains(h.number)] { f.mac.forget(folder, name) }
+        if f.mac.near.get_view(folder) is .Some(rest) && rest.files.is_empty() { f.mac.leave(folder) }
+    }
+}
+
+/// Finds out where a file is that somebody watches, and follows the folder around it. If it is a folder, this follows it too, with everything in it.
+fn SharedFolder.locate(mut f: SharedFolder, file: u64, since: i64, w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    let handle: Vec<u8> = if f.watched.get_view(file) is .Some(kept) { kept.handle.clone() } else { [] }
+    let fd = f.open(handle, 0)
+    if fd < 0 { return }
+    defer { let _ = ShowSys.close(fd) }
+    let path = std.sys.Fs.read_link("/proc/self/fd/$fd") ?? ""
+    if state_of(fd, b"\0", DONT_SYNC) is .Some(st) && kind_in(st) == S_IFDIR {
+        f.mac.follow(file, fd)
+        for name in names("/proc/self/fd/$fd/") { f.take_in(file, fd, with_zero(std.bytes.of_str(name)), since, w) }
+        let sure_at = std.sys.Clock.now() + SECOND
+        let _ = f.mac.near.modify(file) { near => near.sure_at = sure_at }
+        if path == f.place { f.mac.places.insert([], file) }
+    }
+    // The shared folder itself has nothing around it. Any other file without a place has lost its name since the watch began.
+    if !path.starts_with("${f.place}/") { if path != f.place { let _ = farewell(fd, fd, b"\0") }; return }
+    let place = std.bytes.of_str(path[f.place.len() + 1..])
+    if f.mac.near.contains(file) { f.mac.places.insert(place.clone(), file) }
+    let (end, start) = split_place(place)
+    let around = open_inside(f.mount, folder_at(place[0..end]), std.os.o_directory(), 0)
+    if around < 0 { return }
+    defer { let _ = ShowSys.close(around) }
+    let folder = number_in(state_of(around, b"\0", DONT_SYNC))
+    f.mac.follow(folder, around)
+    f.mac.places.insert(place[0..end].to_vec(), folder)
+    let name = with_zero(place[start..place.len()])
+    // The Mac may have put this file in the place of another one just now, and its report of that is yet to come.
+    if f.mac.heard(folder, name) is .Some(h) && h.number != file { let _ = f.show(folder, name, UNKNOWN, w) } else { f.take_in(folder, around, name, since, w) }
+    // The Mac may have put another file in this place since the watch began. Its report is about that one, so whoever watches the old one hears of it only here.
+    if number_in(state_of(around, name, 0)) != file { let _ = farewell(fd, around, name) }
+}
+
+fn SharedFolder.take_in(mut f: SharedFolder, folder: u64, dir: i32, name: [u8], since: i64, w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    if f.mac.heard(folder, name) is .Some(_) { return }
+    let .Some(st) = state_of(dir, name, 0) else { return }
+    let h = heard_of(dir, name, st)
+    let now = std.sys.Clock.now()
+    if h.changed >= since { h.sure_at = now + SECOND }
+    f.mac.remember(folder, name, h)
+    // The Mac may have reported a change of this file that was left out, and the kernel remembers the old state for up to a second.
+    if now < f.mac.left_out_at + 2 * SECOND { let _ = f.show(folder, name, UNKNOWN, w) }
+}
+
+/// The number of the folder at this place if somebody watches something in it, or 0.
+fn SharedFolder.near_at(mut f: SharedFolder, place: [u8]) -> u64 needs { std.sys.Clock, ShowSys } {
+    let known = f.mac.places.index_of_slice_opt(place)
+    if known is .Some(i) { let number = f.mac.places.values_view()[i]; return if f.mac.near.contains(number) { number } else { 0 } }
+    if f.mac.near.is_empty() { return 0 }
+    if !f.mac.may_ask(MOST_ASKED) { f.mac.behind = true; return 0 }
+    let fd = open_inside(f.mount, folder_at(place), std.os.o_directory(), 0)
+    let number = number_in(state_of(fd, b"\0", DONT_SYNC))
+    if fd >= 0 { let _ = ShowSys.close(fd) }
+    let found = if f.mac.near.contains(number) { number } else { 0 }
+    if f.mac.places.len() >= MOST_PLACES { f.mac.places.clear() }
+    f.mac.places.insert(place.to_vec(), found)
+    found
+}
+
+/// Whether a file has fewer names than when the machine last heard of it. A folder counts its entries there instead.
+fn has_lost_a_name(st: std.os.StatxBuf, known: Option<Heard>) -> bool {
+    let names = if known is .Some(h) && h.number == st.ino { h.names } else { 1 }
+    kind_in(st) == S_IFREG && st.nlink < names
+}
+
+/// Reads what the machine itself has changed in the followed folders. Its kernel has told of that already, but the Mac reports it too.
+fn SharedFolder.hear_own(mut f: SharedFolder) needs { std.sys.Clock, ShowSys } {
+    let text: Vec<u8> = Vec.filled(65536, 0)
+    let changed: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let brought: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    let taken: Set<Vec<u8>> = Set.new<Vec<u8>>()
+    loop {
+        let got = ((try ShowSys.read(f.mac.own, mut text.view_of_mut())).ok() ?? 0).to_u64()
+        if got == 0 { break }
+        let at: u64 = 0
+        while at + IN_HEAD <= got {
+            let name = at + IN_HEAD
+            let end = name + std.bytes.load_u32_le(text, at + 12).to_u64()
+            if end > name && f.mac.watches.lookup(std.bytes.load_u32_le(text, at).to_i32()) is .Some(folder) {
+                let key = key_of(folder, text[name..std.bytes.find_byte(text, name, end, 0) + 1])
+                let what = std.bytes.load_u32_le(text, at + 4)
+                if what & IN_BROUGHT != 0 { brought.insert(key.clone()); let _ = taken.remove(key) }
+                if what & IN_TAKEN != 0 { taken.insert(key.clone()); let _ = brought.remove(key) }
+                changed.insert(key)
+            }
+            at = end
+        }
+    }
+    for key in changed.items() {
+        if f.mac.told.contains(key) { continue }
+        let folder = std.bytes.load_u64_le(key, 0)
+        let name = key[8..key.len()]
+        let dir = f.mac.folder(folder)
+        let known = f.mac.heard(folder, name)
+        if !f.watched.contains(folder) && known is .None { continue }
+        let .Some(st) = state_of(dir, name, 0) else {
+            // If the Mac has taken it away, whoever watches has yet to hear of that.
+            if taken.contains(key) { f.mac.forget(folder, name) }
+            else if known is .None { let sure_at = std.sys.Clock.now() + SECOND; let _ = f.mac.near.modify(folder) { near => near.sure_at = sure_at } }
+            continue
+        }
+        // The Mac has put another file in this place. Whoever watches may not know that one yet, so the Mac's report of it still has to count.
+        if known is .Some(h) && h.number != st.ino && !brought.contains(key) { continue }
+        let own = heard_of(dir, name, st)
+        // The Mac has already taken a name away. If that was this one, and another file has it now, both can carry the very same time.
+        if has_lost_a_name(st, known) { own.changed = NAMELESS }
+        f.mac.remember(folder, name, own)
+    }
+    f.mac.told.clear()
+}
+
+/// Tells those who watch a file that it has lost its name. Answers whether those who watch this folder heard that name too.
+fn farewell(file: i32, dir: i32, name: [u8]) -> bool needs { std.sys.Fs, ShowSys } {
+    // With this, the kernel learns how many names the file has left. If that was the last one, it soon tells of the file's end too.
+    let _ = state_of(file, b"\0", FORCE_SYNC)
+    give_same_owner(file, b"\0")
+    let path = (std.sys.Fs.read_link("/proc/self/fd/$file") ?? "").split(" (deleted)")[0].clone()
+    let around = std.sys.Fs.read_link("/proc/self/fd/$dir") ?? ""
+    path.starts_with("$around/") && std.bytes.of_str("$path\0")[around.len() + 1..] == name
+}
+
+/// Tells everyone who watches this file that it is new or different. A program in the machine that still writes the file, or has finished it in this moment, says so by
+/// itself, and that has to count as the machine's own doing. Answers with false if nothing is left to tell after that.
+fn SharedFolder.announce(mut f: SharedFolder, folder: u64, name: [u8], fresh: Heard, written: bool, w: EmptyWriter) -> bool needs { std.sys.Clock, ShowSys, std.Unsafe } {
+    let dir = f.mac.folder(folder)
+    let key = key_of(folder, name)
+    let busy = written && is_being_written(dir, name)
+    if written {
+        let _ = f.mac.told.remove(key)
+        f.hear_own()
+        if f.mac.heard(folder, name) is .Some(h) && h.sure_at == 0 && h.number == fresh.number && fresh.changed <= h.changed { return false }
+        if !busy { f.mac.told.insert(key) }
+    }
+    raise(dir, name, written && !busy, w)
+    true
+}
+
+/// Opens a file as the machine knew it, even if it has lost its name since then. The handle of a watched file stays valid. Any other one can stand for a new file by now.
+fn SharedFolder.open_known(f: SharedFolder, h: Heard) -> i32 needs { ShowSys } {
+    f.open(if f.watched.get_view(h.number) is .Some(kept) { kept.handle.clone() } else { h.handle.clone() }, 0)
+}
+
+/// Compares a file in a followed folder with what the machine has heard of it, and tells everyone who watches if that is no longer true. The Mac says that the
+/// file changed at `changed`, or 0 if it is gone. Answers with false if a name is gone from the folder and nobody could be told which one.
+fn SharedFolder.show(mut f: SharedFolder, folder: u64, name: [u8], changed: i64, w: EmptyWriter) -> bool needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    let dir = f.mac.folder(folder)
+    let whole = f.watched.contains(folder)
+    let heard = f.mac.heard(folder, name)
+    let clock = std.sys.Clock.now()
+    let sure = heard is .Some(h) && clock >= h.sure_at
+    // A program in the machine can find a new file by itself, before the Mac reports it.
+    let found = heard is .None && is_cached(dir, name)
+    let maybe_known = whole && (found || (f.mac.near.get_view(folder) is .Some(near) && (near.partial || clock < near.sure_at)))
+    if heard is .Some(h) { if sure && changed == h.changed { return true } }
+    else if changed == 0 { if found { look_again(dir, name) }; return !maybe_known }
+    else if !whole && !f.mac.may_ask(MOST_UNWATCHED) { return true }
+    // Whoever hears of a change may look at once. So the kernel has to forget the old file by then, and only this still holds on to it.
+    let old = if heard is .Some(h) { f.open_known(h) } else { -1 }
+    defer { if old >= 0 { let _ = ShowSys.close(old) } }
+    look_again(dir, name)
+    let now = state_of(dir, name, 0)
+    // The file has changed once more since then, and that is known. But if the machine did it, it may have changed an old file whose place another one has taken.
+    if sure && changed != 0 && heard is .Some(h) && changed < h.changed && number_in(now) == h.number { return true }
+    f.mac.told.insert(key_of(folder, name))
+    let told = heard is .Some(h) && old >= 0 && number_in(now) != h.number && (now is .None || f.watched.contains(h.number)) && farewell(old, dir, name)
+    let .Some(st) = now else { f.mac.forget(folder, name); return told || heard is .None && !maybe_known }
+    let fresh = heard_of(dir, name, st)
+    let known = heard is .Some(h) && sure && h.number == fresh.number
+    let written = kind_in(st) == S_IFREG && !(known && heard is .Some(h) && h.written == fresh.written)
+    let same = known && heard is .Some(h) && fresh.changed <= h.changed
+    // Somebody may watch the file by another name, for example with other capital letters, or by the one that it had before.
+    if !whole && heard is .None && !f.watched.contains(fresh.number) { return true }
+    if same || f.announce(folder, name, fresh, written, w) { f.mac.remember(folder, name, fresh) }
+    true
+}
+
+/// Compares everything in the followed folders, because news of the Mac got lost.
+fn SharedFolder.search(mut f: SharedFolder, w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    for folder in f.mac.near.keys() {
+        let dir = f.mac.folder(folder)
+        let known = if f.mac.near.get_view(folder) is .Some(near) { near.files.keys() } else { [] }
+        let here: Set<Vec<u8>> = Set.new<Vec<u8>>()
+        if f.watched.contains(folder) { for name in names("/proc/self/fd/$dir/") { here.insert(with_zero(std.bytes.of_str(name))) } }
+        else { for name in known { here.insert(name.clone()) } }
+        let sure = true
+        for name in known { if !here.contains(name) { sure = f.show(folder, name, 0, w) && sure } }
+        for name in here.items() { sure = f.show(folder, name, UNKNOWN, w) && sure }
+        if !sure { give_same_owner(dir, b"\0") }
+    }
+}
+
+/// Catches up on what was too much at once. The more there is to compare, the longer this rests afterwards.
+fn SharedFolder.catch_up(mut f: SharedFolder, w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    let started = std.sys.Clock.now()
+    f.mac.behind = false
+    f.search(w)
+    let now = std.sys.Clock.now()
+    f.mac.rest_until = now + (now - started) * 10
+}
+
+/// Repeats what a Mac reports.
+fn SharedFolder.see(mut f: SharedFolder, list: [vm.Seen], w: EmptyWriter) needs { std.sys.Fs, std.sys.Clock, ShowSys, std.Unsafe } {
+    f.hear_own()
+    let unsure: Set<u64> = Set.new<u64>()
+    // What is gone comes first. A file that was renamed has both names for a moment, and the kernel tells only the one that it has learned last.
+    for gone in [true, false] {
+        if !gone { f.mac.forget_places(list) }
+        for s in list {
+            if (s.changed == 0) != gone { continue }
+            let place = s.path[0..s.path.len() - 1]
+            if place.len == 0 { f.search(w); continue }
+            let (end, start) = split_place(place)
+            let folder = f.near_at(place[0..end])
+            if folder > 0 { if !f.show(folder, s.path[start..s.path.len()], s.changed, w) { unsure.insert(folder) } }
+            else if is_cached(f.mount, s.path) || f.mac.may_ask(MOST_UNWATCHED) { look_again(f.mount, s.path) }
+        }
+    }
+    for folder in unsure.items() { give_same_owner(f.mac.folder(folder), b"\0") }
+    f.hear_own()
+}

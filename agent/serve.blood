@@ -71,6 +71,9 @@ struct ServeState {
     known_err: str = ""
     // When something needed this machine last.
     needed_at: u64 = 0
+    // The shared folders, and the socket to the thread that follows them.
+    tags: Vec<str> = []
+    follower: i32 = -1
 }
 
 fn sync_agent_budgets(mut st: ServeState) needs { std.sys.Fs } {
@@ -279,10 +282,31 @@ fn open_session(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, kind: 
     finish_dial(mut st, mut poller, .Some(vm.Dialed { asker: raw, target: std.os.into_raw(move outer), tail: tail }))
 }
 
+/// Hands a connection over to the thread that follows the shared folders. The computer tells of changes in one of them there.
+fn hand_over(st: ServeState, raw: i32, tag: str) needs { std.sys.Net, std.sys.Fs } {
+    let folder: u64 = 0
+    while folder < st.tags.len() && st.tags[folder] != tag { folder += 1 }
+    let line = std.os.from_raw(raw)
+    if folder == st.tags.len() { send_text_and_close(move line, "err\n"); return }
+    let order = std.bytes.Bytes.new()
+    order.push_u32_le(raw.to_u32())
+    order.push_u32_le(folder.to_u32())
+    let follower = std.os.from_raw(st.follower)
+    let told = try {
+        std.sys.Net.set_nonblocking(line, false)?
+        std.sys.Net.send(line, std.bytes.of_str("ok\n").view_of())?
+        std.sys.Net.send(follower, order.view_of())?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move follower)
+    if told { let _ = std.os.into_raw(move line) } else { std.sys.close_quiet(move line) }
+}
+
 /// Connects the computer to the TCP port that it asks for, or to this agent itself.
 fn dispatch_port(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, want: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
     if want == "udp" || want == "exec" || want == "control" { open_session(mut st, mut poller, raw, want, move tail, now); return }
     if want == "docker" { connect_quietly(mut st, mut poller, raw, move tail); return }
+    if want.starts_with("files ") { hand_over(st, raw, want[6..]); return }
     let port = std.num.parse_u64(want) ?? 0
     if port < 1 || port > 65535 { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
     let done = st.dialer.start(mut poller, raw, port.to_u16(), tail, now)
@@ -475,8 +499,10 @@ fn serve_loop(
     hist_q: std.sync.Channel<HistJob>,
     exec_q: std.sync.Channel<ExecJob>,
     permits: std.sync.Channel<u8>,
+    tags: Vec<str>,
+    follower: std.os.Fd,
 ) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, DiskSys, VsockListenSys } fails { std.sys.IoError } {
-    let st = ServeState { token: token.clone(), before: count(Counters {}), needed_at: std.sys.Clock.now() }
+    let st = ServeState { token: token.clone(), before: count(Counters {}), needed_at: std.sys.Clock.now(), tags: tags.clone(), follower: follower.borrow().raw_fd() }
     st.last = .Some(compare(st.before, st.before))
     sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)
@@ -508,8 +534,12 @@ fn serve_loop(
     }
 }
 
-fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys } {
-    let _ = setup_guest_runtime(read_seed())
+fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys, ShowSys, std.Unsafe } {
+    let seed = read_seed()
+    let _ = setup_guest_runtime(seed)
+    let folders = parse_mount_specs(seed.mounts)
+    let tags = [tag.clone() for (tag, _) in folders]
+    let places = [place.clone() for (_, place) in folders]
     let token = read_agent_token()
     if token.is_empty() {
         log("missing agent token at $TOKEN_FILE")
@@ -548,12 +578,15 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
         let permits: std.sync.Channel<u8> = std.sync.Channel.new(EXEC_WORKERS)
         defer std.sync.Channel.release(move permits)
         for _ in 0..EXEC_WORKERS { let _ = std.sync.Channel.try_send(permits, 1) }
+        let (follower, inbox) = std.sys.Unix.pair()?
+        defer std.sys.close_quiet(move inbox)
 
         let _ = std.sync.Channel.try_send(record_q, Line { text: "\n", flush: true })
         log("serving vsock ports 2375-2378 and recording to $RECORD")
 
         let end = scope {
             let writer = fork { store(record_q) }
+            let watcher = fork { follow_folders(inbox, places) }
             let h1 = fork { hist_worker(hist_q) }
             let h2 = fork { hist_worker(hist_q) }
             let e1 = fork { exec_worker(exec_q, permits, base_env) }
@@ -572,7 +605,8 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
             let e14 = fork { exec_worker(exec_q, permits, base_env) }
             let e15 = fork { exec_worker(exec_q, permits, base_env) }
             let e16 = fork { exec_worker(exec_q, permits, base_env) }
-            let end = try serve_loop(token, watch, mut poller, docker_ln, control_ln, tcp_ln, exec_ln, record_q, hist_q, exec_q, permits)
+            let end = try serve_loop(token, watch, mut poller, docker_ln, control_ln, tcp_ln, exec_ln, record_q, hist_q, exec_q, permits, tags, follower)
+            std.sys.close_quiet(move follower)
             std.sync.Channel.close(exec_q)
             std.sync.Channel.close(hist_q)
             std.sync.Channel.close(record_q)
@@ -594,6 +628,7 @@ fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, 
             std.tasks.Task.join_ok(move e16)
             std.tasks.Task.join_ok(move h1)
             std.tasks.Task.join_ok(move h2)
+            std.tasks.Task.join_ok(move watcher)
             std.tasks.Task.join_ok(move writer)
             end
         }

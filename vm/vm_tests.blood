@@ -439,3 +439,40 @@ test "a lock is free once its holder lets go, and nobody waits for it for ever" 
         }?
     }
 }
+
+test "changes and watched files come out of a message as they went in" {
+    let changes = [
+        Change { what: WRITTEN | CLOSED, kind: 0x8000, place: 7, name: std.bytes.of_str("a.js\0") }
+        Change { what: RELABELED, place: 1 << 40 }
+        Change { what: RENAMED, kind: 0x4000, place: 7, name: std.bytes.of_str("old\0"), to: 9, new_name: std.bytes.of_str("new\0"), turn: 1023 }
+    ]
+    let message = new_message()
+    assert is_empty_message(message)
+    for c in changes { c.put(mut message) }
+    assert !is_empty_message(message)
+    let body = message.view_range(4, message.len()).to_vec()
+    let .Some(got) = read_changes(body) else { assert false; return }
+    assert got.len() == 3 && got[0].name.view_of() == b"a.js\0" && got[0].what == WRITTEN | CLOSED && got[1].place == 1 << 40 && got[1].name.view_of() == b"\0"
+    assert got[2].to == 9 && got[2].new_name.view_of() == b"new\0" && got[2].turn == 1023 && got[2].kind == 0x4000
+    // A message that was cut off, or a name without its end, counts for nothing.
+    for cut in [1u64, 5, 40, body.len() - 1] { assert read_changes(body[0..cut]) is .None }
+    body[CHANGE_BYTES + 4] = 'x'
+    assert read_changes(body) is .None
+
+    let list = new_message()
+    Watched { all: true, age: 5_000_000_000, files: [1, 1 << 40] }.put(mut list)
+    let .Some(back) = read_watched(list.view_range(4, list.len())) else { assert false; return }
+    assert back.all && !back.done && back.age == 5_000_000_000 && back.files == [1, 1 << 40]
+    assert read_watched(list.view_range(4, list.len() - 1)) is .None && read_watched([]) is .None
+
+    let files = new_message()
+    let all = [Seen { changed: 1_700_000_000_123_456_789, path: std.bytes.of_str("src/a.js\0") }, Seen { folder: true, changed: 0, path: std.bytes.of_str("old\0") }, Seen { changed: 5 }]
+    for s in all { s.put(mut files) }
+    let text = files.view_range(4, files.len()).to_vec()
+    let .Some(seen) = read_seen(text) else { assert false; return }
+    assert seen.len() == 3 && !seen[0].folder && seen[0].changed == 1_700_000_000_123_456_789 && seen[0].path.view_of() == b"src/a.js\0"
+    assert seen[1].folder && seen[1].changed == 0 && seen[2].path.view_of() == b"\0"
+    for cut in [1u64, 8, 20, text.len() - 1] { assert read_seen(text[0..cut]) is .None }
+    text[SEEN_BYTES + 8] = 'x'
+    assert read_seen(text) is .None
+}

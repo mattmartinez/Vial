@@ -103,6 +103,20 @@ fn Bench.error(mut b: Bench, f: Folder, op: u32, node: u64, args: [u32], text: [
     match try b.ask(f, op, node, args, text) { .Ok(_) => 0, .Err(e) => e.code }
 }
 
+/// Asks in the name of a group, as the agent does when it repeats a change for show.
+fn Bench.show(mut b: Bench, f: Folder, group: u32, op: u32, node: u64, args: [u32], text: [u8]) -> Vec<u8> needs { Os, std.Unsafe } fails { std.os.Errno } {
+    let ask = request(op, node, args, text)
+    ask.put_u32_le(28, group)
+    b.guest.offer(ask)
+    b.ring.step(mut b.desk, f)
+    b.guest.answer()?
+}
+
+/// The number that a lookup for show answers with, or the error below zero.
+fn Bench.find(mut b: Bench, f: Folder, group: u32, node: u64, name: [u8]) -> i64 needs { Os, std.Unsafe } {
+    match try b.show(f, group, FUSE_LOOKUP, node, [], name) { .Ok(answer) => std.bytes.load_u64_le(answer, 0).to_i64(), .Err(e) => 0 - e.code.to_i64() }
+}
+
 /// Runs a test with a new folder of which at most `most` files stay open.
 fn with_bench(most: u64, test_it: (str, mut Bench, Folder) -> () fails E) needs { std.sys.Env, std.sys.Fs, Os } fails { std.sys.IoError, std.os.Errno, E } {
     std.test.with_temp_dir("vial-share") { dir =>
@@ -111,7 +125,7 @@ fn with_bench(most: u64, test_it: (str, mut Bench, Folder) -> () fails E) needs 
         let guest = Guest.new(here)
         let .Some(ring) = Ring.new(1, 8, [QEMU, QEMU + ASKED, QEMU + DONE], 0, -1, -1, [guest.region()]) else { assert false; return }
         let bench = Bench { guest, ring }
-        let folder = Folder.new(std.sync.Shared.new_mutex(open_folder(dir)?))
+        let folder = Folder.new(std.sync.Shared.new_mutex(open_folder(dir)?), std.sync.Shared.new_atomic(0u64))
         defer folder.release()
         folder.files.with_mutex { mut t => t.most = most }
         test_it(dir, mut bench, folder)?
@@ -294,8 +308,10 @@ fn start_twice() needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio, s
         let door = std.os.into_raw(move server_end)
         let files = std.sync.Shared.new_mutex(open_folder(dir)?)
         defer std.sync.Shared.release_mutex(move files)
+        let changed = std.sync.Shared.new_atomic(0u64)
+        defer std.sync.Shared.release_atomic(move changed)
         scope {
-            let served = fork { (try answer_all(door, files)).is_ok() }
+            let served = fork { (try answer_all(door, files, changed)).is_ok() }
             let played = try play(qemu, memory)
             close_all([qemu])
             assert std.tasks.Task.join_ok(move served) && played.is_ok()
@@ -306,4 +322,123 @@ fn start_twice() needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Stdio, s
 
 test "the server follows QEMU while a machine starts twice, and ends with it" {
     assert if std.os.target() is .Linux { provide { std.sys.Host, Os, Qemu, std.Unsafe, std.tasks.PoolTasks } { start_twice()?; true } } else { true }
+}
+
+fn show_changes() needs { std.sys.Env, std.sys.Fs, Os, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    with_bench(100) { dir, mut b, f =>
+        std.sys.Fs.write("$dir/a", std.bytes.of_str("text"))?
+        // A file that is new on the disk was missing before, and creating it for show gives the machine the real one.
+        assert b.find(f, vm.SHOW_FILE, ROOT, b"a\0") == 0 - std.os.ENOENT.to_i64()
+        let a = std.bytes.load_u64_le(b.show(f, vm.SHOW_FILE, FUSE_MKNOD, ROOT, [0o100600, 0, 0, 0], b"a\0")?, 0)
+        assert a > ROOT && a < GONE
+        // From then on it must not look as if it were missing, and nobody can delete it.
+        assert b.find(f, vm.SHOW_FILE, ROOT, b"a\0") == 0 - std.os.EINTR.to_i64() && b.find(f, vm.SHOW, ROOT, b"a\0") == a.to_i64()
+        for op in [FUSE_UNLINK, FUSE_RMDIR] { assert (try b.show(f, vm.SHOW_FILE, op, ROOT, [], b"a\0")).err() is .Some(e) && e.code == std.os.EBUSY }
+        // New times, another mode, and another size change nothing.
+        let before = std.sys.Fs.stat("$dir/a")?
+        let _ = b.show(f, vm.SHOW, FUSE_SETATTR, a, [1 | 8 | 32 | 256, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [])?
+        let after = std.sys.Fs.stat("$dir/a")?
+        assert after.len == 4 && after.mode == before.mode && after.changed == before.changed
+
+        // Another name for the same file is found by the rename that led to it.
+        std.sys.Fs.rename("$dir/a", "$dir/b")?
+        let file = file_id(describe(f.hold(ROOT)?, b"b\0")?)
+        f.let_go(ROOT)
+        f.files.with_mutex { mut t => t.renames.insert(5, Rename { from: ROOT, old: b"a\0".to_vec(), to: ROOT, new: b"b\0".to_vec(), file: .Some(file), kind: S_IFREG }) }
+        assert b.find(f, vm.SHOW_RENAME + 5, ROOT, b"a\0") == a.to_i64() && b.find(f, vm.SHOW_RENAME + 5, ROOT, b"b\0") == 0 - std.os.ENOENT.to_i64()
+        assert b.show(f, vm.SHOW_RENAME + 5, FUSE_RENAME2, ROOT, [1, 0, 1, 0], b"a\0b\0")?.is_empty()
+
+        // A file that is gone was there before, and deleting it for show works.
+        std.sys.Fs.remove("$dir/b")?
+        let gone = b.find(f, vm.SHOW_FILE, ROOT, b"b\0").to_u64()
+        assert gone >= GONE && b.show(f, vm.SHOW_FILE, FUSE_GETATTR, gone, [0, 0, 0, 0], [])?.len() == 104
+        assert b.show(f, vm.SHOW_FILE, FUSE_UNLINK, ROOT, [], b"b\0")?.is_empty()
+        assert std.sys.Fs.list(dir)?.is_empty()
+        // Only the machine's own changes count as such.
+        assert f.changed.with { t => t.load(.Acquire) } == 0
+        let _ = b.ask(f, FUSE_MKDIR, ROOT, [0o755, 0], b"own\0")?
+        assert f.changed.with { t => t.load(.Acquire) } != 0
+    }?
+}
+
+test "the machine can repeat for show what has happened on the computer, and nothing changes there" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, std.Unsafe } { show_changes()?; true } } else { true }
+}
+
+/// Reads what the watcher has to report now.
+fn Watcher.news(mut w: Watcher, f: Folder) -> Vec<vm.Change> needs { Os, std.sys.Clock, std.sys.Stdio } {
+    let events: Vec<u8> = Vec.filled(EVENT_BYTES, 0)
+    let out = vm.new_message()
+    let _ = w.hear(f, mut events, mut out)
+    vm.read_changes(out.view_range(4, out.len())) ?? []
+}
+
+fn append(path: str, text: [u8]) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = std.sys.Fs.open(path, .Append)?
+    defer std.sys.close_quiet(move file)
+    std.sys.Fs.write_all(file, text)?
+}
+
+fn hear_changes() needs { std.sys.Env, std.sys.Fs, std.sys.Clock, std.sys.Stdio, Os, std.Unsafe } fails { std.sys.IoError, std.os.Errno } {
+    with_bench(100) { dir, mut b, f =>
+        // A container may forbid this.
+        let .Ok(events) = try Os.fanotify_init(WATCH_FLAGS, 0) else { return }
+        defer close_all([events])
+        std.sys.Fs.write("$dir/a", [])?
+        std.sys.Fs.create_dir_mode("$dir/sub", 0o700)?
+        let sub = b.number(f, FUSE_LOOKUP, ROOT, [], b"sub\0", 0)
+        // This process makes the changes of this test itself, and they count.
+        let w = Watcher { events, me: -1 }
+        let out = vm.new_message()
+        w.update(f, vm.Watched { files: [ROOT, sub] }, mut out)
+        let _ = w.news(f)
+
+        append("$dir/a", b"text")?
+        let news = w.news(f)
+        assert news.len() == 1 && news[0].what == vm.WRITTEN | vm.CLOSED && news[0].kind == S_IFREG && news[0].place == ROOT && news[0].name.view_of() == b"a\0"
+        std.sys.Fs.rename("$dir/a", "$dir/sub/b")?
+        std.sys.Fs.create_dir_mode("$dir/new", 0o700)?
+        news = w.news(f)
+        assert news.len() == 2 && news[0].what == vm.RENAMED && news[0].name.view_of() == b"a\0" && news[0].to == sub && news[0].new_name.view_of() == b"b\0"
+        assert news[1].what & vm.CREATED != 0 && news[1].kind == S_IFDIR && news[1].name.view_of() == b"new\0"
+        assert b.find(f, vm.SHOW_RENAME + news[0].turn, sub, b"b\0") == 0 - std.os.ENOENT.to_i64()
+        std.sys.Fs.remove_tree("$dir/sub")?
+        news = w.news(f)
+        // The folder is gone from the one around it, and it is gone itself.
+        assert news.len() == 3 && news[0].what & vm.DELETED != 0 && news[0].place == sub && news[1].what == vm.DELETED && news[1].name.view_of() == b"sub\0"
+        assert news[2].what == vm.RELABELED && news[2].place == sub && news[2].name.len() == 1
+
+        // The machine watches another folder, in which something has happened before.
+        std.sys.Fs.write("$dir/new/x", std.bytes.of_str("1"))?
+        let new = b.number(f, FUSE_LOOKUP, ROOT, [], b"new\0", 0)
+        let before = vm.new_message()
+        w.update(f, vm.Watched { all: true, age: 1_000_000_000, files: [new] }, mut before)
+        let missed = vm.read_changes(before.view_range(4, before.len())) ?? []
+        assert missed.len() == 2 && missed[0].what == vm.CREATED | vm.WRITTEN | vm.CLOSED && missed[0].place == new && missed[0].name.view_of() == b"x\0"
+        assert w.watches.len() == 1 && w.nodes.len() == 1
+
+        // The last milliseconds before that count too, unless the machine itself has changed something.
+        let written = std.sys.Fs.stat("$dir/new/x")?.modified.ns
+        for (machine_changed, reported) in [(false, true), (true, false)] {
+            if machine_changed { f.changed.with { t => t.store(std.perf.now_ns(), .Release) } }
+            let late = vm.new_message()
+            w.catch_up(f, new, written + TIME_STEP_NS / 2, mut late)
+            assert vm.is_empty_message(late) != reported
+        }
+        // What this process does itself counts as the machine's own.
+        w.me = std.os.current_pid().to_i32()
+        append("$dir/new/x", b"2")?
+        let nothing = vm.new_message()
+        let buffer: Vec<u8> = Vec.filled(EVENT_BYTES, 0)
+        assert !w.hear(f, mut buffer, mut nothing) && vm.is_empty_message(nothing)
+        w.remove(f, new)
+        w.update(f, vm.Watched { age: 1 << 63, files: [new] }, mut nothing)
+        assert !vm.is_empty_message(nothing)
+        w.remove(f, new)
+        assert w.watches.is_empty() && w.nodes.is_empty()
+    }?
+}
+
+test "the computer reports what happens to watched files, once and with the right names" {
+    assert if std.os.target() is .Linux { provide { std.sys.Host, Os, std.Unsafe } { hear_changes()?; true } } else { true }
 }
