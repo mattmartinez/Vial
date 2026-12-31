@@ -162,10 +162,7 @@ pub fn pop_frame(mut buf: std.bytes.Bytes) -> FramePop {
         | buf.byte(4).to_u64()
     if len > MAX_FRAME { return .Invalid }
     if buf.len() < 5 + len { return .NeedMore }
-    let data: Vec<u8> = []
-    if len > 0 {
-        for b in buf.view_range(5, 5 + len) { data.push(b) }
-    }
+    let data = buf.view_range(5, 5 + len).to_vec()
     buf.consume(5 + len)
     .Ready { frame: Frame { tag: tag, data: data } }
 }
