@@ -141,8 +141,15 @@ fn keep(m: AppleMachine, console: str, mut turn: i32, mut poller: std.sys.Poller
     }
 }
 
+/// Answers with 0 if this Mac has Rosetta for Linux, with 1 if it could have it, and with 2 if not.
+fn rosetta_code() -> u8 needs { Vz, Darwin } {
+    let state = translator_state()
+    if state == VZ_INSTALLED { 0 } else if state == VZ_NOT_SUPPORTED { 2 } else { 1 }
+}
+
 fn run(args: Vec<str>) -> u8 needs { Vz, Darwin, objc.BlockSys, std.sys.Env, std.sys.Clock, std.sys.Fs, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Signals, std.sys.Stdio } {
-    if args.len() < 4 { log("usage: vial-machine DIRECTORY CPUS MEMORY_GIB ADDRESS|none [SHARE ...]"); return 2 }
+    if args.len() == 1 && args[0] == "rosetta" { return rosetta_code() }
+    if args.len() < 4 { log("usage: vial-machine rosetta | DIRECTORY CPUS MEMORY_GIB ADDRESS|none [SHARE ...]"); return 2 }
     let dir = args[0]
     // No two processes may write to one disk.
     let .Some(lock) = vm.take_lock("$dir/machine.lock") else { log("another process runs the machine in $dir"); return 1 }

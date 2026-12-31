@@ -83,12 +83,6 @@ fn fixed_ports() -> Vec<str> needs { std.sys.Fs } {
     ports
 }
 
-fn tell_console(text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
-    let console = std.sys.Fs.open(CONSOLE, .WriteOnly)?
-    defer std.sys.close_quiet(move console)
-    std.sys.Fs.write_all(console, std.bytes.of_str("\nvial-agent: $text\n"))?
-}
-
 /// Makes a copied machine a machine of its own and turns it off.
 fn settle_copy(text: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
     log("giving this copy an identity of its own")
@@ -99,7 +93,7 @@ fn settle_copy(text: str) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Std
         std.sys.IoError { kind, path } => "${std.sys.IoKind.message(kind)} at $path",
         std.json.Bad { .. } => "the order is not readable",
     }
-    if (try tell_console(said)).is_err() { log("cannot write to $CONSOLE") }
+    if (try write_into(CONSOLE, "\nvial-agent: $said\n")).is_err() { log("cannot write to $CONSOLE") }
     // Everything is on the disk. The services that are starting right now would hold up a normal shutdown for 20 seconds.
     if repair_step(["systemctl", "poweroff", "--force", "--force"]) { 0 } else { 1 }
 }

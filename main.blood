@@ -65,6 +65,13 @@ fn check_internet() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sy
     code
 }
 
+/// Says whether containers on Apple silicon can run images for Intel processors.
+fn check_rosetta() needs { std.sys.Stdio, std.sys.Process, std.sys.Fs } {
+    let code = run([beside(MAC_MACHINE), "rosetta"], false).code
+    if code == 0 { say("Rosetta ok, so containers can also run images for linux/amd64") }
+    if code == 1 { say("Containers cannot run images for linux/amd64. For that, run softwareupdate --install-rosetta and restart your machines.") }
+}
+
 fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, VsockConnectSys } {
     let code: u8 = 0
     let native = use_native()
@@ -82,6 +89,7 @@ fn doctor() -> u8 needs { std.sys.Stdio, std.sys.Process, std.sys.Env, std.sys.F
     if native {
         if native_problem(arch) is .Some(msg) { code = error(msg) }
         else { say(if std.os.target() is .MacOs { "Apple virtualization ok" } else { "/dev/kvm and /dev/vhost-vsock ok" }) }
+        if std.os.target() is .MacOs { check_rosetta() }
         if check_internet() != 0 { code = 1 }
         check_names()
     }

@@ -11,7 +11,10 @@ Package {
             "setSocketDevices:", "setDirectorySharingDevices:", "validateWithError:", "initCreatingVariableStoreAtURL:options:error:",
             "setVariableStore:", "initWithURL:readOnly:cachingMode:synchronizationMode:error:", "initWithAttachment:", "setAttachment:",
             "initWithString:", "setMACAddress:", "initWithURL:append:error:", "initWithTag:", "initWithURL:readOnly:", "initWithDirectory:",
-            "setShare:", "initWithConfiguration:queue:", "socketDevices", "state", "startWithCompletionHandler:", "canRequestStop",
+            "setShare:",
+            // bandage-ignore-next-line new-access -- Asks macOS whether it has Rosetta for Linux, and opens it for the guest.
+            "availability", "initWithError:", "objc_getClass",
+            "initWithConfiguration:queue:", "socketDevices", "state", "startWithCompletionHandler:", "canRequestStop",
             "requestStopWithError:", "connectToPort:completionHandler:", "fileDescriptor", "_Block_copy", "dispatch_queue_create",
             "dispatch_async", "objc_autoreleasePoolPush", "objc_autoreleasePoolPop", "write", "dup", "malloc", "free", "memcpy", "sendmsg",
             "getrlimit", "setrlimit",
