@@ -92,7 +92,7 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
     // Time Machine would copy a whole disk after each change in it.
     if std.os.target() is .MacOs { let _ = run(["tmutil", "addexclusion", native_root()], false) }
     say("Building the native base disk from official Ubuntu 26.04 and Docker packages. This happens once.")
-    let cfg = NativeConfig { name: "base", cid: 0, arch: arch.clone(), cpu: 2, memory: 2, disk: 10 }
+    let cfg = NativeConfig { name: "base", cid: 0, arch: arch.clone(), cpu: 4, memory: 2, disk: 10 }
     let built = run_to_end(draft, cfg, .Base, firmware, "VIAL_BASE_OK")
     if built.code != 0 { return base_problem("Could not build the native base disk. ${built.err}") }
     let base_disk = native_base_disk()
