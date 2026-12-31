@@ -28,13 +28,13 @@ fn usage() -> str {
   vial skill             Print the directory of the skill for coding agents
   vial doctor            Check the local toolchain
 
-The default profile is default. A new one gets 4 CPUs, 8 GiB of memory and a
-60 GiB disk. Pass options to vial start on a stopped profile to change it. Disks
-only grow. By default no host directory is mounted. --mount shares a writable
-directory. Repeat it to share more. The new list replaces the old one, and
---mount none shares nothing. --sleep turns the VM off after that many minutes
-without use, and the next docker command turns it on again. --sleep off keeps
-it on."#
+The default profile is default. A new one gets 4 CPUs, a 60 GiB disk, and 8 GiB
+of memory, but at most half of the computer's. Pass options to vial start on a
+stopped profile to change it. Disks only grow. By default no host directory is
+mounted. --mount shares a writable directory. Repeat it to share more. The new
+list replaces the old one, and --mount none shares nothing. --sleep turns the VM
+off after that many minutes without use, and the next docker command turns it on
+again. --sleep off keeps it on."#
 }
 
 fn say(s: str) needs { std.sys.Stdio } {

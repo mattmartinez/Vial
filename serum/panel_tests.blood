@@ -48,6 +48,7 @@ test "the dialog refuses bad values and creates a machine from good ones" {
     provide { std.sys.Host } {
         let s = canvas()?
         let p = opened([])
+        p.memory = 6
         assert p.click(mut s, .First) == .Nothing
         assert p.form.fields[0].text == "default"
         p.write("My box")
@@ -66,7 +67,7 @@ test "the dialog refuses bad values and creates a machine from good ones" {
         p.tap(0xff08)
         p.tap(0xff52)
         let _ = p.click(mut s, .Create)
-        assert p.sent() == [["create", "web", "3", "8", "60"]]
+        assert p.sent() == [["create", "web", "3", "6", "60"]]
         assert !p.form.open && p.busy && p.notice == "Creating web…"
         let _ = p.click(mut s, .New)
         assert !p.form.open

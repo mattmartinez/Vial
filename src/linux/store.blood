@@ -558,6 +558,19 @@ fn write_profile_seed(dir: str, name: str, cfg: NativeConfig, move agent_bytes: 
     write_cidata_iso(seed, move agent_bytes)
 }
 
+/// The memory of this computer in MiB, or 0 if it does not say.
+fn own_memory() -> u64 needs { std.sys.Fs, std.sys.Process } {
+    if std.os.target() is .MacOs { return number(run(["sysctl", "-n", "hw.memsize"], false).out) >> 20 }
+    for line in (std.sys.Fs.read_text("/proc/meminfo") ?? "").lines() {
+        let words = line.split_whitespace()
+        if words.len() == 3 && words[0] == "MemTotal:" { return number(words[1]) / 1024 }
+    }
+    0
+}
+
+/// The memory in GiB that a new machine gets if nobody asks for another size: 8, but at most half of the computer's. Linux gives no program all of it.
+fn usual_memory(own: u64) -> u64 { if own == 0 { 8 } else { std.num.min(std.num.max((own + 1024) / 2048, 2), 8) } }
+
 /// The name of the program that runs a machine on macOS, and of the file with what it logs.
 const MAC_MACHINE: str = "vial-machine"
 

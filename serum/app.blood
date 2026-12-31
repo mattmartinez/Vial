@@ -300,6 +300,7 @@ pub fn App.serve(mut a: App, watcher: std.sys.SignalWatcher, control: std.os.Fd,
     let jobs = std.sync.Channel.unbounded<Vec<str>>()
     let answers = std.sync.Channel.unbounded<Answer>()
     let errands = Errands { vial: vial.clone(), path: std.sys.Env.var("PATH") ?? "" }
+    a.panel.memory = errands.usual_memory()
     let result = scope {
         let done = answers.sink()
         let todo = std.sync.Channel.with_receiver(jobs) { r => r.share() }
