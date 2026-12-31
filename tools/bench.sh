@@ -243,7 +243,8 @@ choose() {
 command_for() {
 	local private=(env -u DOCKER_CONFIG -u XDG_CACHE_HOME -u XDG_CONFIG_HOME -u XDG_DATA_HOME "HOME=$home")
 	case $tool.$1 in
-		vial.new) command=(env "VIAL_NATIVE_HOME=$home" "$vial" start "$2" --cpu $cpu --memory $memory --disk $disk --mount "$share") ;;
+		# With a cache of its own, a first start downloads the Ubuntu image too, even where Vial is in use already.
+		vial.new) command=(env "VIAL_NATIVE_HOME=$home" "XDG_CACHE_HOME=$home/_cache" "$vial" start "$2" --cpu $cpu --memory $memory --disk $disk --mount "$share") ;;
 		vial.delete) command=(env "VIAL_NATIVE_HOME=$home" "$vial" delete "$2" --force) ;;
 		vial.kill) command=(env "VIAL_NATIVE_HOME=$home" "$vial" stop "$2") ;;
 		vial.kubectl) command=(env "VIAL_NATIVE_HOME=$home" "$vial" kubectl --profile "$2") ;;

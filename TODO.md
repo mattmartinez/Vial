@@ -19,7 +19,7 @@ The rows where Vial is furthest behind Colima come first.
 
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
-| First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
+| First start, with every download | 52 s | 36 s |  | Time each step, then run the downloads at the same time |
 | New connection to a published port | 0.90 ms | 0.85 ms | 0.50 ms | Time each step |
 | `docker run -d` with a published port | 0.19 s | 0.18 s | 0.17 s | Time each step |
 | `docker run --rm` of a small image | 0.25 s | 0.25 s | 0.24 s | Time each step |
