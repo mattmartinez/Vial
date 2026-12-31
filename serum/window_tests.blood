@@ -657,7 +657,7 @@ test "a panel that quits lets the last command finish and leaves the socket of t
     provide { std.sys.Host, std.tasks.PoolTasks, WireOs, std.Unsafe } {
         let path = std.test.TempDir.keep(std.test.TempDir.new()?)
         // This command takes its time and then stands in for a new panel that listens on the same path.
-        std.sys.Fs.write("$path/vial", std.bytes.of_str("#!/bin/sh\necho \"$$*\" >> $path/calls\ntest \"$$2\" = snapshot && exit\nsleep 0.2\necho late >&2\necho \"$$*\" >> $path/done\ntouch $path/socket\n"))?
+        std.sys.Fs.write("$path/vial", std.bytes.of_str("#!/bin/sh\necho \"$$*\" >> $path/calls\ncase $$2 in snapshot|memory) exit ;; esac\nsleep 0.2\necho late >&2\necho \"$$*\" >> $path/done\ntouch $path/socket\n"))?
         let _ = std.sys.Process.run_status(std.sys.argv_command(["/bin/chmod", "700", "$path/vial"]))?
         for behind_a_list in [false, true] {
             let p = Panel {}
@@ -665,7 +665,7 @@ test "a panel that quits lets the last command finish and leaves the socket of t
             p.act(["stop", "web"])
             quit_at_once(p, path)?
             assert std.sys.Fs.read_text("$path/done")? == "_panel stop web\n"
-            assert std.sys.Fs.read_text("$path/calls")? == if behind_a_list { "_panel snapshot\n_panel stop web\n" } else { "_panel stop web\n" }
+            assert std.sys.Fs.read_text("$path/calls")? == if behind_a_list { "_panel memory\n_panel snapshot\n_panel stop web\n" } else { "_panel memory\n_panel stop web\n" }
             for file in ["done", "calls", "socket"] { std.sys.Fs.remove("$path/$file")? }
         }
         std.sys.Fs.remove_tree(path)?

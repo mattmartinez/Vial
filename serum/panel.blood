@@ -106,6 +106,8 @@ pub struct Panel {
     pub disk: Disk = Disk {}
     disk_at: Option<f64> = .None
     pub form: Form = Form {}
+    /// The memory in GiB that the form offers for a new machine.
+    pub memory: u64 = 8
     pub focus: Target = .Nothing
     /// Only the keyboard shows where the focus is.
     pub ring: bool = false
@@ -160,7 +162,7 @@ priv fn Panel.find(p: Panel, name: str) -> Option<u64> {
 }
 
 /// Whether a command only reads. The panel sends such a one by itself.
-fn is_question(args: Vec<str>) -> bool { args[0] == "snapshot" || args[0] == "logs" || args[0] == "disk" }
+fn is_question(args: Vec<str>) -> bool { args[0] == "snapshot" || args[0] == "logs" || args[0] == "disk" || args[0] == "memory" }
 
 priv fn Panel.send(mut p: Panel, move args: Vec<str>) {
     p.pending = args.clone()
@@ -738,7 +740,7 @@ priv fn Panel.page_log(mut p: Panel, sym: u32) -> bool {
 
 priv fn Panel.open_form(mut p: Panel) {
     let first = if p.profiles.is_empty() { "default" } else { "" }
-    let fields: Vec<Field> = [Field.of(first, 32), Field.of("4", 5), Field.of("8", 5), Field.of("60", 5)]
+    let fields: Vec<Field> = [Field.of(first, 32), Field.of("4", 5), Field.of("${p.memory}", 5), Field.of("60", 5)]
     p.form = Form { open: true, fields }
     p.focus = .Input { index: 0 }
     p.ring = false

@@ -208,7 +208,7 @@ fn native_create_locked(name: str, c: Config) -> Reply needs { std.sys.Env, std.
         cid: allocate_cid(native_root())
         arch: arch
         cpu: if c.cpu > 0 { c.cpu } else { 4 }
-        memory: if c.memory > 0 { c.memory } else { 8 }
+        memory: if c.memory > 0 { c.memory } else { usual_memory(own_memory()) }
         disk: disk_gb
         mounts: c.mounts.clone() ?? []
         token: tok
@@ -341,7 +341,7 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
     let root = native_root()
     let dir = std.path.join(root, name)
     if check_socket_path(dir) is .Some(msg) { return Reply { code: 1, err: msg } }
-    let .Some(_) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
+    let .Some(cfg) = read_native_config(dir) else { return Reply { code: 1, err: "No native profile $name." } }
     let log_hint = std.path.join(dir, "daemon.log")
     let joined = is_daemon_locked(dir)
     let client = ask_to_wake(dir)
@@ -369,6 +369,11 @@ fn native_boot(name: str) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Proc
             continue
         }
         if attempt >= grace && !is_native_running(dir) {
+            // QEMU's words for it, and Apple's name for the limit.
+            let said = std.sys.Fs.read_text(qlog) ?? ""
+            if said.contains("cannot set up guest memory") || said.contains("maximumAllowedMemorySize") {
+                return Reply { code: 1, err: "This computer cannot give $name ${cfg.memory} GiB of memory. Try vial start $name --memory ${usual_memory(own_memory())}." }
+            }
             return Reply { code: 1, err: "Native VM $name exited during boot. Check $qlog, $dir/serial.log, and $log_hint." }
         }
         if native_ready(dir) { return Reply { code: 0 } }

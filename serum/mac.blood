@@ -559,6 +559,7 @@ priv fn MacApp.serve(mut a: MacApp, vial: str) needs { MacDesktop, std.tasks.Tas
     let answers = std.sync.Channel.unbounded<Answer>()
     let path = "${std.sys.Env.var("PATH") ?? "/usr/bin:/bin:/usr/sbin:/sbin"}:/opt/homebrew/bin:/usr/local/bin"
     let errands = Errands { vial: vial.clone(), path: path.clone(), env: .Some(command_env(path)) }
+    a.panel.memory = errands.usual_memory()
     scope {
         let done = answers.sink()
         let todo = std.sync.Channel.with_receiver(jobs) { r => r.share() }

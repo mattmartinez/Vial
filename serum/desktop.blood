@@ -130,6 +130,9 @@ pub fn Errands.run(e: Errands, args: Vec<str>) -> Answer needs { std.sys.Process
     answer
 }
 
+/// The memory in GiB that a new machine gets if nobody asks for another size.
+pub fn Errands.usual_memory(e: Errands) -> u64 needs { std.sys.Process, std.sys.Fs, std.sys.Stdio } { std.num.parse_u64(e.run(["memory"]).out.trim()) ?? 8 }
+
 /// The end of a long error, which says what went wrong.
 priv fn tail(text: str) -> str {
     let said = text.trim()

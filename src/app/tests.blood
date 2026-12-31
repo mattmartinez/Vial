@@ -516,6 +516,18 @@ fn small_qcow2() -> Vec<u8> {
     b
 }
 
+test "a new machine gets 8 GiB, but at most half of the computer's memory" {
+    for (own, gib) in [(0u64, 8u64), (1_900, 2), (3_800, 2), (7_700, 4), (11_700, 6), (15_600, 8), (16_384, 8), (64_000, 8)] { assert usual_memory(own) == gib }
+    if std.os.target() is .Linux {
+        provide { std.sys.MemFs, std.sys.SystemProcess } {
+            assert own_memory() == 0
+            std.sys.Fs.make_dir_all("/proc")?
+            std.sys.write_text("/proc/meminfo", "MemTotal:        8000000 kB\nMemFree:          500000 kB\n")?
+            assert own_memory() == 7_812
+        }
+    }
+}
+
 test "a disk image unpacks to the same bytes with holes for zeros" {
     provide { std.sys.Host, std.tasks.PoolTasks } {
         std.test.with_temp_dir("vial-qcow2") { dir =>
