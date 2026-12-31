@@ -98,7 +98,7 @@ On macOS, some things differ:
 - Vial keeps its machines out of Time Machine, because each backup would copy whole disks.
 - Machines reach the internet through IP forwarding on the Mac. Some VPN clients, such as the AWS VPN Client, turn it off until you disconnect. Meanwhile, Vial opens the connections of a machine itself. They work like those of any other program on the Mac, so they also reach what is behind the VPN. `ping` does not work, and connections that were open before break.
 - Ports below 1024 work without root. macOS opens them on all network addresses, and Vial turns other computers away.
-- On Apple silicon, containers run images for `arm64` only.
+- On Apple silicon, containers also run images for `linux/amd64`. Rosetta translates their programs, so most of them take about twice as long as programs for `linux/arm64`. macOS 27 includes Rosetta for Linux. On macOS 15 and 26, run `softwareupdate --install-rosetta` once and restart the machine. To build such an image, install `docker-buildx`. Kubernetes runs one only after `docker pull --platform linux/amd64` has fetched it.
 - macOS guards Desktop, Documents, Downloads, iCloud Drive, and other disks. If `vial`, its profiles, or a shared directory is in one of these places, or you share your whole home directory, the machine stays a part of the program that started it, because it needs that program's permission. T3 Code, for example, ends such a machine after the turn of the Claude agent that started it. This does not apply to a machine that starts at login.
 
 ## Work with profiles

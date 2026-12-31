@@ -63,6 +63,8 @@ shareable extern service Vz {
     @objc("initWithURL:readOnly:") fn directory(o: Apple, url: Apple, read_only: bool) -> Apple;
     @objc("initWithDirectory:") fn single(o: Apple, directory: Apple) -> Apple;
     @objc("setShare:") fn set_share(device: Apple, share: Apple);
+    @objc("availability") fn availability(cls: Apple) -> i64;
+    @objc("initWithError:") fn open_translator(o: Apple, mut error: Option<Apple>) -> Option<Apple>;
 
     @objc("initWithConfiguration:queue:") fn machine(o: Apple, plan: Apple, queue: Apple) -> Apple;
     @objc("socketDevices") fn sockets(machine: Apple) -> Apple;
@@ -81,6 +83,7 @@ shareable extern service Vz {
 shareable extern service Darwin {
     fn make_queue(label: std.ffi.CStr, kind: u64) -> Apple = "dispatch_queue_create";
     fn run(queue: Apple, work: objc.OnceBlock<fn() -> ()>) = "dispatch_async";
+    fn class_named(name: std.ffi.CStr) -> u64 = "objc_getClass";
     fn push_pool() -> u64 = "objc_autoreleasePoolPush";
     fn pop_pool(pool: u64) = "objc_autoreleasePoolPop";
     fn write(fd: i32, @ptr data: [u64], len: u64) -> i64 = "write";
@@ -96,6 +99,10 @@ shareable extern service Darwin {
 const VZ_CACHED: i64 = 2
 const VZ_FSYNC: i64 = 2
 const VZ_OVERWRITE: u64 = 1
+
+/// What Apple says about its translator for Intel programs.
+const VZ_NOT_SUPPORTED: i64 = 0
+const VZ_INSTALLED: i64 = 2
 
 const VZ_STOPPED: u64 = 0
 const VZ_RUNNING: u64 = 1
@@ -177,11 +184,33 @@ fn apple_share(tag: str, path: str, read_only: bool) -> Apple needs { Vz } {
 /// Apple's process has a file open for each connection to the guest, and the machine dies when it needs more than 256. It
 /// raises that limit only for a machine that shares a folder. So a machine without one shares an empty folder, which the
 /// guest does not mount.
-fn apple_shares(paths: [str], empty: str) -> Apple needs { Vz } {
+fn apple_shares(paths: [str], empty: str) -> Apple needs { Vz, Darwin, std.sys.Stdio } {
     let all = Vz.array(Vz.array_class())
     if paths.len == 0 { Vz.add(all, apple_share("empty", empty, true)) }
     for i in 0..paths.len { Vz.add(all, apple_share("vial$i", paths[i], false)) }
+    if apple_translator() is .Some(device) { Vz.add(all, device) }
     all
+}
+
+/// Apple's class for Rosetta in Linux. An Intel Mac may not have it, so this asks for it by name.
+fn translator_class() -> Apple needs { Darwin } { Apple { raw: Darwin.class_named(c"VZLinuxRosettaDirectoryShare") } }
+
+fn translator_state() -> i64 needs { Vz, Darwin } {
+    let cls = translator_class()
+    if cls.raw == 0 { VZ_NOT_SUPPORTED } else { Vz.availability(cls) }
+}
+
+/// Shares Rosetta with the guest, which can run Intel programs with it. The agent mounts it.
+fn apple_translator() -> Option<Apple> needs { Vz, Darwin, std.sys.Stdio } {
+    if translator_state() != VZ_INSTALLED { return .None }
+    let error: Option<Apple> = .None
+    let .Some(share) = Vz.open_translator(Vz.alloc(translator_class()), mut error) else {
+        log("the machine starts without Rosetta. ${reason(error)}")
+        return .None
+    }
+    let device = Vz.with_tag(Vz.alloc(Vz.share_class()), ns(vm.ROSETTA_TAG))
+    Vz.set_share(device, share)
+    .Some(device)
 }
 
 fn apple_network(address: str) -> Apple needs { Vz } fails { AppleRefused } {
@@ -194,7 +223,7 @@ fn apple_network(address: str) -> Apple needs { Vz } fails { AppleRefused } {
     network
 }
 
-fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz } fails { AppleRefused } {
+fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz, Darwin, std.sys.Stdio } fails { AppleRefused } {
     let disks = ns_list(apple_disk(p.disk, false)?)
     Vz.add(disks, apple_disk(p.seed, true)?)
     Vz.set_disks(plan, disks)
@@ -215,7 +244,7 @@ fn apple_devices(plan: Apple, p: ApplePlan) needs { Vz } fails { AppleRefused } 
 }
 
 /// Puts a machine together. `answers` is the socket on which its callbacks report to the main loop.
-fn apple_machine(p: ApplePlan, answers: i32) -> AppleMachine needs { Vz, Darwin } fails { AppleRefused } {
+fn apple_machine(p: ApplePlan, answers: i32) -> AppleMachine needs { Vz, Darwin, std.sys.Stdio } fails { AppleRefused } {
     let pool = Darwin.push_pool()
     defer Darwin.pop_pool(pool)
     let plan = Vz.new_obj(Vz.plan_class())

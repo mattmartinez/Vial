@@ -4,6 +4,8 @@
 namespace vm
 
 pub const DOOR: str = "vm.sock"
+/// The tag of the share with Rosetta, which `vial-machine` offers to the guest on Apple silicon.
+pub const ROSETTA_TAG: str = "rosetta"
 pub const PORT_BYTES: u64 = 4
 pub const MESSAGE_BYTES: u64 = 48
 

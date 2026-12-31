@@ -189,6 +189,13 @@ test "a command in the guest does not see what systemd tells the agent alone" {
     assert command_env(own.view_of(), true) == ["PATH=/usr/bin", "LANG=C.UTF-8", "TERM=xterm-256color", "HOME=/root"]
 }
 
+test "Linux knows an Intel program by its first 20 bytes" {
+    let parts = INTEL_FORMAT.split(":")
+    assert parts.len() == 8
+    assert parts[4].replace("ELF", r"\x45\x4c\x46").len() == 20 * r"\x00".len() && parts[5].len() == 20 * r"\x00".len()
+    assert parts[6] == "$ROSETTA_DIR/rosetta" && parts[7] == "PCF"
+}
+
 test "a package that has to be unpacked again is found" {
     let half = "install reinstreq half-installed linux-modules-7.0.0-56-generic\ninstall ok half-installed linux-image-7.0.0-56-generic\n"
     let rest = "install ok installed adduser\ninstall ok unpacked bpftool\ndeinstall ok half-installed vim\nhold ok half-installed curl\n"
@@ -219,12 +226,12 @@ test "the repair sees that apt or dpkg is running" {
     assert !is_locked(locks, 885) && !is_locked(locks, 10088) && !is_locked("", 100885)
 }
 
-/// Writes down each program that would run, and lets those fail whose name stands in /fails.
+/// Writes down each program that would run, and lets those fail whose names stand in /fails.
 layer Steps: std.sys.Process needs { std.sys.Process, std.sys.Fs } {
     fn run_status(cmd: std.sys.Command) -> std.sys.Output fails { std.sys.IoError } {
         std.sys.write_text("/steps", "${read("/steps")}${cmd.program} ${std.text.join(cmd.args, " ")}\n")?
         if cmd.program == "grub-mkconfig" { std.sys.write_text(cmd.args[1], "new list")? }
-        std.sys.Output { status: .Code { code: if read("/fails").contains(cmd.program) { 1 } else { 0 } }, stdout: "", stderr: "" }
+        std.sys.Output { status: .Code { code: if read("/fails").split(" ").contains(cmd.program) { 1 } else { 0 } }, stdout: "", stderr: "" }
     }
     ..
 }
@@ -274,6 +281,25 @@ test "only a machine on a Mac repeats lost lookups" {
             assert tune() == 0
             assert read(LOOKUPS_FILE) == (if repeats { LOOKUPS_BODY } else { "" })
             assert read("/steps").contains("systemctl --quiet enable vial-lookups") == repeats
+        }
+    }
+}
+
+test "Linux hears about Rosetta only on a Mac that shares it" {
+    // Who made the machine, what fails, and whether Linux takes new formats. A failing mountpoint means that nothing is mounted yet.
+    let cases = [("Apple Inc.\n", "mountpoint", true), ("Apple Inc.\n", "mountpoint", false), ("Apple Inc.\n", "mountpoint mount", true), ("Apple Inc.\n", "", true), ("QEMU\n", "mountpoint", true)]
+    for (vendor, fails, takes) in cases {
+        provide { std.sys.MemFs, std.sys.Stdio.Null, std.sys.SystemProcess, Steps } {
+            put("/sys/class/dmi/id/sys_vendor", vendor)?
+            put("/fails", fails)?
+            std.sys.Fs.make_dir_all("/proc/sys/fs/binfmt_misc")?
+            if takes { put(NEW_FORMAT, "")? }
+            offer_rosetta()
+            let shared = vendor.starts_with("Apple") && fails == "mountpoint"
+            assert read("$FORMATS_DIR/vial.conf") == (if shared { "$INTEL_FORMAT\n" } else { "" })
+            assert read(NEW_FORMAT) == (if shared && takes { INTEL_FORMAT } else { "" })
+            // The kernel refuses new files in that folder, so the agent must not depend on one.
+            assert std.sys.Fs.exists(NEW_FORMAT)? == takes
         }
     }
 }
