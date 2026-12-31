@@ -609,10 +609,6 @@ fn qemu_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose, firmwa
         argv.push("-bios")
         argv.push(fw.clone())
     }
-    argv.append_move([
-        "-drive", "file=$dir/disk.img,if=virtio,format=raw,discard=unmap",
-        "-drive", "file=$dir/cidata.iso,if=virtio,format=raw,readonly=on",
-    ])
     // The guest names its network card after its place on the bus. The PC's graphics card, now gone, had the first one.
     // No machine boots from the network, and Debian only recommends the package with that boot code, so the card goes without it.
     let card = if arm { "virtio-net-pci,netdev=net0,romfile=" } else { "virtio-net-pci,netdev=net0,addr=02.0,romfile=" }
@@ -632,6 +628,16 @@ fn qemu_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose, firmwa
     ] {
         argv.push(extra.clone())
     }
+    // A SCSI disk can make one small write safe by itself. With virtio's own kind of disk, Linux has to ask for that in a second step.
+    // The disk has the name that QEMU gave it in older versions of Vial, because copies of a running machine ask for it. The disks come after the network card,
+    // which would get another place on the bus, and so another name in the guest.
+    argv.append_move([
+        "-drive", "file=$dir/disk.img,if=none,id=virtio0,format=raw,discard=unmap",
+        "-device", "virtio-scsi-pci",
+        "-device", "scsi-hd,drive=virtio0,dpofua=on,bootindex=1",
+        "-drive", "file=$dir/cidata.iso,if=none,id=seed,format=raw,readonly=on",
+        "-device", "virtio-blk-pci,drive=seed",
+    ])
     if !(purpose is .Use) { argv.push("-no-reboot") }
     argv
 }
