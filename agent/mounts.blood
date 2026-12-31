@@ -159,6 +159,7 @@ fn setup_guest_runtime(seed: Seed) -> bool needs { std.sys.Fs, std.sys.Process, 
     adjust_ubuntu()
     save_agent_token(seed.token)
     offer_rosetta()
+    stand_before_runc()
     let all_ok = true
     for (tag, target) in parse_mount_specs(seed.mounts) {
         if !mount_share(tag, target) { all_ok = false }

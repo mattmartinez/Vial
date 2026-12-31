@@ -22,6 +22,8 @@ Vial tells the programs in a machine when a file in a shared directory changes o
 
 `vial-machine` runs one machine on Apple's Virtualization framework. It is the only program with an entitlement, `com.apple.security.virtualization`. On Apple silicon, it also shares Apple's Rosetta with the machine. The agent registers Rosetta with the guest's kernel, which then runs every program for Intel processors through it, in containers too.
 
+Docker starts containers through `runc`. In a machine, a small program of Vial's stands in front of it as `/usr/local/sbin/runc`. It takes a processor mode that the machine cannot run out of Docker's list of allowed system calls, so that `runc` is done sooner, and then it becomes `runc`. It changes nothing else.
+
 Vial runs guest commands over an authenticated `AF_VSOCK` channel. Each virtual machine uses a 256-bit random token stored in a `0700` directory and `0600` seed files, and `vial-agent` accepts vsock peers only from host context identifier `2`. On macOS, `vial-machine` and the background process of the machine take requests for connections on `0600` sockets in the same directory. With `VIAL_ENGINE=lima`, every guest shell script goes through one of four `SHELL_WRAPPER` uses. The fifth one holds back the writes of a machine while `vial fork` copies its disk. All guest scripts have fixed text. A sixth `SHELL_WRAPPER` use fails the check, but editing an existing script does not. Review changes to all scripts even when the badge is green.
 
 A copy that `vial fork` makes gets its own token, SSH host keys, and machine identity. Its disk holds every other secret of the source, such as passwords and registry logins. If the source runs Kubernetes, the two clusters trust the same keys.

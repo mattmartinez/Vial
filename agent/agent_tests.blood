@@ -656,3 +656,43 @@ test "an answer about servers can come in pieces, and an error is not an empty l
     let _ = wrong.push_hex_decoded("14000000020000000000000000000000feffffff")?
     assert read_listeners(wrong.view_of(), mut found) is .None
 }
+
+test "the front leaves out the mode that Docker names last" {
+    let intel = r#"{"args":["SCMP_ARCH_X86","SCMP_ARCH_X32"],"seccomp":{"architectures":["SCMP_ARCH_X86_64","SCMP_ARCH_X86","SCMP_ARCH_X32"],"syscalls":[]}}"#
+    let arm = r#"{"seccomp":{"architectures":["SCMP_ARCH_AARCH64","SCMP_ARCH_ARM"],"syscalls":[]}}"#
+    let own = r#"{"seccomp":{"architectures":["SCMP_ARCH_X86_64","SCMP_ARCH_X32"]}}"#
+    provide { std.sys.MemFs } {
+        for (config, mode, left) in [
+            (intel, X32, r#"{"args":["SCMP_ARCH_X86","SCMP_ARCH_X32"],"seccomp":{"architectures":["SCMP_ARCH_X86_64","SCMP_ARCH_X86"                ],"syscalls":[]}}"#),
+            (arm, ARM32, r#"{"seccomp":{"architectures":["SCMP_ARCH_AARCH64"                ],"syscalls":[]}}"#),
+        ] {
+            put("/run/c/config.json", config)?
+            assert spare_mode(config) is .Some((at, found)) && found == mode && (try blank_out("/run/c/config.json", at, found.len())).is_ok()
+            assert read("/run/c/config.json") == left
+        }
+    }
+    assert spare_mode(own) == .None && spare_mode("") == .None
+}
+
+test "the front finds the container that runc is to start" {
+    assert bundle_of(["--root", "/r", "--log-format", "json", "create", "--bundle", "/run/c", "--pid-file", "/p", "a1"]) == .Some("/run/c")
+    assert bundle_of(["run", "--bundle=/run/d", "a1"]) == .Some("/run/d") && bundle_of(["run", "-b", "/run/e", "a1"]) == .Some("/run/e")
+    assert bundle_of(["--root", "/r", "exec", "--process", "/p", "a1"]) == .None && bundle_of(["run", "--bundle"]) == .None
+}
+
+test "the front leaves a runc of someone else alone" {
+    provide { std.sys.MemFs, std.sys.Stdio.Null } {
+        put(PROGRAM, "agent 1")?
+        std.sys.Fs.make_dir_all("/usr/local/sbin")?
+        for version in ["agent 1", "agent 2"] {
+            std.sys.write_text(PROGRAM, version)?
+            stand_before_runc()
+            assert std.sys.Fs.read_link(RUNC_FRONT)? == FRONT && read(RUNC_FRONT) == version
+        }
+        std.sys.Fs.remove(RUNC_FRONT)?
+        put(RUNC_FRONT, "own runc")?
+        std.sys.write_text(PROGRAM, "agent 3")?
+        stand_before_runc()
+        assert read(RUNC_FRONT) == "own runc" && read(FRONT) == "agent 2"
+    }
+}
