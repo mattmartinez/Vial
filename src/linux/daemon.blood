@@ -296,13 +296,15 @@ fn notice_boot(mut st: DaemonState, mut poller: std.sys.Poller, guest: vm.AgentS
     st.boot = guest.boot.clone()
 }
 
-fn sync_guest_clock(m: Machine, guest_at: u64) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
-    if guest_at == 0 { return }
+/// Sets the guest's clock after each of its starts, and when it is off by seconds, for example because this computer has slept. At a start, the guest reads only
+/// whole seconds from its hardware. Its own time service corrects the rest by letting the clock run up to 8% too fast or too slow for several seconds.
+fn sync_guest_clock(m: Machine, guest: vm.AgentStatus, mut set_in: str) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+    if guest.at == 0 { return }
     let host_at = std.sys.Clock.wall().ns.to_u64() / 1_000_000_000
-    let diff = if host_at > guest_at { host_at - guest_at } else { guest_at - host_at }
-    if diff > 3 {
-        let _ = native_control_query(m, "time $host_at", 2_000_000_000)
-    }
+    let diff = if host_at > guest.at { host_at - guest.at } else { guest.at - host_at }
+    if guest.boot == set_in && diff <= 3 { return }
+    let answer = native_control_query(m, "time ${std.sys.Clock.wall().ns}", 2_000_000_000) ?? ""
+    if answer.trim() == "ok" { set_in = guest.boot.clone() }
 }
 
 struct GuestNews {
@@ -335,6 +337,7 @@ fn may_sleep(m: Machine, cfg: NativeConfig, idle: u64) -> Option<u64> needs { st
 fn guest_poller_worker(m: Machine, cfg: NativeConfig, look_ch: std.sync.Channel<u8>, news_ch: std.sync.Channel<GuestNews>, bell: std.sys.Waker) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
     let steering = Steering {}
     let pause = FIRST_LOOK_NS
+    let set_in = ""
     loop {
         if std.sync.Channel.recv_timeout(look_ch, pause) is .Err(.Closed) { return }
         steer_guest(m, mut steering)
@@ -342,7 +345,7 @@ fn guest_poller_worker(m: Machine, cfg: NativeConfig, look_ch: std.sync.Channel<
         let .Some(raw_json) = native_control_query(m, "status", 2_000_000_000) else { continue }
         let .Some(status) = (try std.json.decode<vm.AgentStatus>(raw_json.trim())).ok() else { continue }
         pause = 1_000_000_000
-        sync_guest_clock(m, status.at)
+        sync_guest_clock(m, status, mut set_in)
         let ports = status.ports.clone()
         if port_keeper((try std.path.parent(m.dir)).ok() ?? "", cfg) is .Some(_) {
             status.ports = [port for port in status.ports if !cfg.their_ports.contains(port)]

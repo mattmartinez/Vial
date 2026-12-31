@@ -9,7 +9,6 @@
 
 ## After v0.5.1
 
-- [ ] Set the machine's clock as soon as it starts. Today it can be a second off, and it runs up to 8% too fast or too slow until it is right.
 - [ ] Let `vial ssh` wait for output without waking the agent 500 times a second.
 
 ## Speed

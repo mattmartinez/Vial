@@ -21,6 +21,11 @@ test "control replies answer ping, ports, latest, and status" {
     }
 }
 
+test "the computer sets the clock to the nanosecond" {
+    assert date_in("time 1798672060000000123") == .Some("@1798672060.000000123") && date_in("time 1798672060999999999\n") == .Some("@1798672060.999999999")
+    for wrong in ["time", "time 1798672060", "time -1", "time x", "date 1798672060000000123", "time 1798672060000000123 1"] { assert date_in(wrong) == .None }
+}
+
 test "exec handler streams stdin, stdout, stderr, and exit code" {
     provide { std.sys.Host, PtySys, std.tasks.PoolTasks } {
         let (client, server) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
