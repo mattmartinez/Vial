@@ -30,6 +30,13 @@ fn ignored_port(port: u16) -> bool {
         || port == 10010 || (port >= 10248 && port <= 10259)
 }
 
+/// Whether the computer should pass a port on whose server listens at the address `at`, 4 or 16 bytes long. systemd-resolved answers at 127.0.0.53 and 127.0.0.54.
+pub fn is_offered(at: [u8], port: u16) -> bool {
+    let last = at.len - 4
+    let stub = at[last] == 127 && at[last + 1] == 0 && at[last + 2] == 0 && (at[last + 3] == 53 || at[last + 3] == 54)
+    !ignored_port(port) && !stub
+}
+
 fn collect_proc_tcp(text: str, mut found: Vec<u16>) {
     let first = true
     for line in text.lines() {

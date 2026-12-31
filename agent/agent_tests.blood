@@ -605,3 +605,53 @@ test "a published port leads straight to its container while Docker's own proces
         assert way(mut proxies, 8081, 12 * SECOND) == "172.17.0.2:81"
     }
 }
+
+fn has_server(port: u16) -> bool needs { std.sys.Net, std.sys.Fs, VsockListenSys } { (ask_listeners() ?? []).contains(port) }
+
+/// Connects to a port for a moment, and answers with the port on the client's side.
+fn call_port(port: u16) -> u16 needs { std.sys.Net, std.sys.Fs } fails { std.sys.IoError } {
+    let caller = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.close_quiet(move caller)
+    std.sys.Net.local_port(caller)?
+}
+
+test "the kernel names the ports with a server, and no connection" {
+    provide { std.sys.Host, VsockListenSys } {
+        if !(std.os.target() is .Linux) { return }
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+        let port = (try std.sys.Net.local_port(door)).ok() ?? 0
+        let from = (try call_port(port)).ok() ?? 0
+        let (open, other) = (has_server(port), has_server(from))
+        std.sys.close_quiet(move door)
+        assert port > 0 && from > 0 && open && !other && !has_server(port)
+    }
+}
+
+/// One server in the kernel's answer.
+fn server_entry(family: u8, port: u16, address: [u8]) -> std.bytes.Bytes {
+    let b = std.bytes.Bytes.new()
+    b.push_u32_le(88)
+    b.push_u16_le(20)
+    b.push_bytes([2, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    b.push_bytes([family, 10, 0, 0])
+    b.push_u16_be(port)
+    b.push_u16_be(0)
+    b.push_bytes(address)
+    while b.len() < 88 { b.push_byte(0) }
+    b
+}
+
+test "an answer about servers can come in pieces, and an error is not an empty list" {
+    let piece = server_entry(2, 8080, [0, 0, 0, 0])
+    piece.push_bytes(server_entry(10, 3000, [0; 16]).view_of())
+    // systemd-resolved
+    piece.push_bytes(server_entry(2, 80, [127, 0, 0, 53]).view_of())
+    let found: Vec<u16> = []
+    assert read_listeners(piece.view_of(), mut found) == .Some(false) && found == [8080, 3000]
+    let over = std.bytes.Bytes.new()
+    let _ = over.push_hex_decoded("1400000003000200000000000000000000000000")?
+    assert read_listeners(over.view_of(), mut found) == .Some(true)
+    let wrong = std.bytes.Bytes.new()
+    let _ = wrong.push_hex_decoded("14000000020000000000000000000000feffffff")?
+    assert read_listeners(wrong.view_of(), mut found) is .None
+}

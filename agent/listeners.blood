@@ -1,0 +1,62 @@
+/// Asks the kernel which TCP ports have a server. `/proc/net/tcp` tells that too, but it also lists each connection. After thousands of short connections, that
+/// takes many milliseconds, and all connections of the computer wait meanwhile.
+namespace agent
+
+const NETLINK_SOCK_DIAG: i32 = 4
+const SOCK_DIAG_BY_FAMILY: u16 = 20
+const NLMSG_DONE: u16 = 3
+const LISTEN: u8 = 10
+/// The head of a message, and the head with one socket after it.
+const DIAG_HEAD: u64 = 16
+const DIAG_SOCKET: u64 = 88
+
+/// A question for all sockets of a family that listen.
+fn listeners_question(family: u8) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.new()
+    out.push_u32_le(72)
+    out.push_u16_le(SOCK_DIAG_BY_FAMILY)
+    // A request for the whole list.
+    out.push_u16_le(0x301)
+    out.push_bytes([0, 0, 0, 0, 0, 0, 0, 0])
+    out.push_bytes([family, std.os.IPPROTO_TCP.to_u8(), 0, 0])
+    out.push_u32_le(1 << LISTEN.to_u32())
+    out.push_bytes([0; 48])
+    out
+}
+
+/// Adds the ports in one piece of the answer. Tells whether the list is over, or none if the kernel cannot answer.
+fn read_listeners(data: [u8], mut found: Vec<u16>) -> Option<bool> {
+    let at: u64 = 0
+    while at + DIAG_HEAD <= data.len {
+        let size = std.bytes.load_u32_le(data, at).to_u64()
+        let kind = std.bytes.load_u16_le(data, at + 4)
+        if size < DIAG_HEAD || at + size > data.len || kind == NLMSG_ERROR { return .None }
+        if kind == NLMSG_DONE { return .Some(true) }
+        if kind == SOCK_DIAG_BY_FAMILY && size >= DIAG_SOCKET && data[at + 17] == LISTEN {
+            let port = std.bytes.load_u16_be(data, at + 20)
+            let address = data[at + 24..at + 24 + if data[at + 16].to_i32() == std.os.AF_INET { 4 } else { 16 }]
+            if vm.is_offered(address, port) && !found.contains(port) { found.push(port) }
+        }
+        at += (size + 3) / 4 * 4
+    }
+    .Some(false)
+}
+
+/// The ports of all TCP servers in the guest, or none if the kernel does not answer this way.
+fn ask_listeners() -> Option<Vec<u16>> needs { VsockListenSys, std.sys.Net, std.sys.Fs } {
+    let raw = try { VsockListenSys.socket(AF_NETLINK, SOCK_RAW | vm.SOCK_CLOEXEC, NETLINK_SOCK_DIAG)? } catch { std.os.Errno { .. } => return .None }
+    let line = std.os.from_raw(raw)
+    defer std.sys.close_quiet(move line)
+    let found: Vec<u16> = []
+    for family in [std.os.AF_INET, std.os.AF_INET6] {
+        if (try std.sys.Net.send(line, listeners_question(family.to_u8()).view_of())).is_err() { return .None }
+        let over = false
+        while !over {
+            let data = std.bytes.Bytes.new()
+            if ((try std.sys.Net.recv_upto(line, mut data, 65_536)).ok() ?? 0) == 0 { return .None }
+            over = read_listeners(data.view_of(), mut found)?
+        }
+    }
+    found.sort_by { a, b => a.cmp(b) }
+    .Some(found)
+}
