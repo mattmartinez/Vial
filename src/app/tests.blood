@@ -174,7 +174,7 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     assert folders.contains("memory-backend-file,id=ram,size=8G,mem-path=/proc/self/fd/5,share=on,align=2M")
     assert folders.contains("socket,id=folder1,fd=9")
     assert folders.contains("vhost-user-fs-pci,chardev=folder1,tag=vial1,queue-size=1024,num-request-queues=4")
-    assert !argv.contains("-no-reboot")
+    assert !argv.contains("-no-reboot") && argv.contains("virtio-balloon-pci,free-page-reporting=on")
     assert mount_manifest(cfg.mounts.view_of()) == "vial0\t/work/a b\nvial1\t/data\n"
     let base_argv = qemu_argv("/bin/qemu", "/tmp/v", cfg, .Base, .None)
     assert !base_argv.contains("vhost-vsock-pci,id=vsock0,guest-cid=12")

@@ -638,6 +638,7 @@ fn qemu_argv(program: str, dir: str, cfg: NativeConfig, purpose: Purpose, firmwa
         "-drive", "file=$dir/cidata.iso,if=none,id=seed,format=raw,readonly=on",
         "-device", "virtio-blk-pci,drive=seed",
     ])
-    if !(purpose is .Use) { argv.push("-no-reboot") }
+    // The guest says which memory is free, and QEMU gives it back to this computer.
+    if purpose is .Use { argv.append_move(["-device", "virtio-balloon-pci,free-page-reporting=on"]) } else { argv.push("-no-reboot") }
     argv
 }
