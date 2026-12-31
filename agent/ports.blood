@@ -48,5 +48,8 @@ fn look_at_ports(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs
     let (tcp, udp) = open_ports(st)
     let changed = tcp != st.ports.tcp || udp != st.ports.udp
     st.ports = PortWatch { probe: st.ports.probe, tcp, udp, rest_until: now + PORT_REST_NS }
-    if changed { tell_of_ports(mut st.udp, mut poller) }
+    if changed {
+        st.proxies.look_at = 0
+        tell_of_ports(mut st.udp, mut poller)
+    }
 }

@@ -577,3 +577,31 @@ test "a place in a shared folder of a Mac splits into its folder and its name" {
     folders.insert([])
     assert is_within(std.bytes.of_str("deep"), folders) && is_within([], folders)
 }
+
+fn docker_proxy(proto: str, host: str, port: u64, inner: str) -> str {
+    "/usr/bin/docker-proxy\0-proto\0$proto\0-host-ip\0$host\0-host-port\0$port\0-container-ip\0172.17.0.2\0-container-port\0$inner\0-use-listen-fd\0"
+}
+
+fn way(mut proxies: Proxies, port: u64, now: u64) -> str needs { std.sys.Fs } {
+    if proxies.behind(port, now) is .Some((to, inner)) { "$to:$inner" } else { "none" }
+}
+
+test "a published port leads straight to its container while Docker's own process for it lives" {
+    provide { std.sys.MemFs } {
+        put("/run/docker.pid", "70\n")?
+        put("/proc/70/task/70/children", "")?
+        put("/proc/70/task/75/children", "80 81 82 83 ")?
+        put("/proc/80/cmdline", docker_proxy("tcp", "0.0.0.0", 8080, "80"))?
+        put("/proc/81/cmdline", docker_proxy("udp", "0.0.0.0", 5353, "53"))?
+        put("/proc/82/cmdline", docker_proxy("tcp", "10.0.2.15", 9000, "90"))?
+        put("/proc/83/cmdline", "/usr/bin/containerd\0--config\0x\0")?
+        let proxies = Proxies {}
+        assert way(mut proxies, 8080, SECOND) == "172.17.0.2:80"
+        assert way(mut proxies, 5353, 9 * SECOND) == "none"
+        assert way(mut proxies, 9000, 11 * SECOND) == "none"
+        put("/proc/80/cmdline", docker_proxy("tcp", "0.0.0.0", 8081, "81"))?
+        assert way(mut proxies, 8080, 11 * SECOND) == "none"
+        assert way(mut proxies, 8081, 11 * SECOND) == "none"
+        assert way(mut proxies, 8081, 12 * SECOND) == "172.17.0.2:81"
+    }
+}

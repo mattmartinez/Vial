@@ -143,7 +143,7 @@ test "the computer hears of each port that opens or closes in the guest, but onl
 }
 
 test "UDP servers in the guest answer each client of the computer over one framed line" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, VsockListenSys } {
         if !(std.os.target() is .Linux) { return }
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }

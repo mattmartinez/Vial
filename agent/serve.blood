@@ -67,6 +67,7 @@ struct ServeState {
     nat_udp: Vec<u16> = []
     udp_before: Vec<vm.UdpSocket> = []
     ports: PortWatch = PortWatch {}
+    proxies: Proxies = Proxies {}
     turn: u64 = 0
     apps: WebApps = WebApps {}
     known_err: str = ""
@@ -226,6 +227,11 @@ fn finish_dial(mut st: ServeState, mut poller: std.sys.Poller, done: Option<vm.D
     std.sys.close_quiet(move target)
 }
 
+fn finish_port(mut st: ServeState, mut poller: std.sys.Poller, done: Option<vm.Dialed>) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockListenSys } {
+    if done is .Some(d) && d.target >= 0 { watch_silence(d.target) }
+    finish_dial(mut st, mut poller, done)
+}
+
 fn connect_docker_relay(mut st: ServeState, mut poller: std.sys.Poller, move client: std.os.Fd, tail: [u8]) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
     let target = match try std.sys.Unix.connect(DOCKER_SOCK) {
         .Ok(fd) => fd,
@@ -304,14 +310,15 @@ fn hand_over(st: ServeState, raw: i32, tag: str) needs { std.sys.Net, std.sys.Fs
 }
 
 /// Connects the computer to the TCP port that it asks for, or to this agent itself.
-fn dispatch_port(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, want: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } {
+fn dispatch_port(mut st: ServeState, mut poller: std.sys.Poller, raw: i32, want: str, move tail: Vec<u8>, now: u64) needs { std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs, VsockListenSys } {
     if want == "udp" || want == "exec" || want == "control" { open_session(mut st, mut poller, raw, want, move tail, now); return }
     if want == "docker" { connect_quietly(mut st, mut poller, raw, move tail); return }
     if want.starts_with("files ") { hand_over(st, raw, want[6..]); return }
     let port = std.num.parse_u64(want) ?? 0
     if port < 1 || port > 65535 { send_text_and_close(std.os.from_raw(raw), "err\n"); return }
-    let done = st.dialer.start(mut poller, raw, port.to_u16(), tail, now)
-    finish_dial(mut st, mut poller, done)
+    let done = if st.proxies.behind(port, now) is .Some((to, inner)) { st.dialer.start_far(mut poller, raw, to, inner, tail, now) }
+        else { st.dialer.start(mut poller, raw, port.to_u16(), tail, now) }
+    finish_port(mut st, mut poller, done)
 }
 
 /// The computer asks this before it lets the machine sleep. After a refusal, it asks again only when nothing has needed the machine for as long as before.
@@ -481,7 +488,7 @@ fn dispatch_serve_event(
         accept_into_pool(mut poller, mut st.exec_pool, exec_ln, now)
     } else if st.dialer.owns(tok) {
         let done = st.dialer.step(mut poller, tok)
-        finish_dial(mut st, mut poller, done)
+        finish_port(mut st, mut poller, done)
     } else if step_pools(mut st, mut poller, tok) is .Some((kind, ready)) {
         dispatch_pending(mut st, mut poller, hist_q, exec_q, permits, kind, ready.raw, ready.line, move ready.tail, now)
     }
