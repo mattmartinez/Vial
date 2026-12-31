@@ -1,8 +1,19 @@
 namespace agent
 
 const EXEC_CHUNK: u64 = 16_384
+const EXEC_READ: u64 = 65_536
 const EXEC_STDIN_LIMIT: u64 = 262_144
 const EXEC_OUT_LIMIT: u64 = 262_144
+
+const EXEC_TOK_SOCK: u64 = 1
+const EXEC_TOK_OUT: u64 = 2
+const EXEC_TOK_ERR: u64 = 3
+const EXEC_TOK_END: u64 = 4
+/// The poller tells a session of everything but one thing: that a command which is slow to read has room for more input.
+const SESSION_WAIT_NS: u64 = 1_000_000_000
+const EXEC_FEED_NS: u64 = 2_000_000
+const EXEC_GOODBYE_NS: u64 = 10_000_000_000
+const SYS_PIDFD_OPEN: i64 = 434
 
 fn send_error_frame(fd: std.os.Fd, msg: str) needs { std.sys.Net } {
     let _ = vm.write_frame_nb(fd, vm.FRAME_ERR, std.bytes.of_str(msg).view_of())
@@ -16,8 +27,11 @@ struct ExecIo {
     write_armed: bool = false
     stdin_open: bool = true
     stdin_eof: bool = false
-    out_open: bool = true
-    err_open: bool = true
+    // The pipes that the command writes to, and what tells of its end. Each one is -1 once it is closed.
+    out: i32
+    err: i32
+    end: i32
+    outputs_armed: bool = false
     client_gone: bool = false
     progress: bool = false
 }
@@ -78,37 +92,22 @@ fn flush_exec_out(fd: std.os.Fd, mut io: ExecIo) -> bool needs { std.sys.Net } {
     true
 }
 
-fn queue_child_stream(fd: std.os.Fd, mut buf: std.bytes.Bytes, tag: u8, mut io: ExecIo) -> bool needs { std.sys.Net } {
-    if buf.is_empty() { return true }
-    vm.push_frames_chunked(mut io.out_q, tag, buf.view_of())
-    buf.clear()
-    flush_exec_out(fd, mut io)
-}
-
-fn drain_child_out(fd: std.os.Fd, mut child: std.sys.IoChild, mut io: ExecIo, wait_ns: u64) -> bool needs { std.sys.Net } {
-    if !flush_exec_out(fd, mut io) { return false }
-    if io.out_q.len() >= EXEC_OUT_LIMIT { return true }
-    let buf = std.bytes.Bytes.new()
-    if io.out_open {
-        match try child.read_stdout_within(mut buf, wait_ns) {
-            .Ok(0) => io.out_open = false,
-            .Ok(_) => {
-                io.progress = true
-                if !queue_child_stream(fd, mut buf, vm.FRAME_STDOUT, mut io) { return false }
-            },
-            .Err(e) => if !(e.kind is .TimedOut) { io.out_open = false },
-        }
+/// Takes what the command has written to one of its outputs. Answers with false if the client is gone.
+fn drain_output(fd: std.os.Fd, mut poller: std.sys.Poller, mut io: ExecIo, tag: u8) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let raw = if tag == vm.FRAME_STDOUT { io.out } else { io.err }
+    if raw < 0 || io.out_q.len() >= EXEC_OUT_LIMIT { return true }
+    let text = std.bytes.Bytes.with_capacity(EXEC_READ)
+    let pipe = std.os.from_raw(raw)
+    let got = try std.sys.Fs.read_some(pipe, mut text)
+    let _ = std.os.into_raw(move pipe)
+    if got is .Err(e) && e.kind is .WouldBlock { return true }
+    io.progress = true
+    if !text.is_empty() {
+        vm.push_frames_chunked(mut io.out_q, tag, text.view_of())
+        return flush_exec_out(fd, mut io)
     }
-    if io.err_open && io.out_q.len() < EXEC_OUT_LIMIT {
-        match try child.read_stderr_within(mut buf, 0) {
-            .Ok(0) => io.err_open = false,
-            .Ok(_) => {
-                io.progress = true
-                if !queue_child_stream(fd, mut buf, vm.FRAME_STDERR, mut io) { return false }
-            },
-            .Err(e) => if !(e.kind is .TimedOut) { io.err_open = false },
-        }
-    }
+    vm.deregister_and_close(mut poller, raw)
+    if tag == vm.FRAME_STDOUT { io.out = -1 } else { io.err = -1 }
     true
 }
 
@@ -132,36 +131,38 @@ fn sync_exec_interest(fd: std.os.Fd, mut poller: std.sys.Poller, mut io: ExecIo)
     let want_w = !io.out_q.is_empty()
     if want_r == io.read_armed && want_w == io.write_armed { return }
     let interest = exec_interest(want_r, want_w)
-    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, interest)).is_ok() {
+    if (try std.sys.Poll.modify_fd(mut poller, fd.borrow(), std.sys.Token { raw: EXEC_TOK_SOCK }, interest)).is_ok() {
         io.read_armed = want_r
         io.write_armed = want_w
     }
 }
 
-fn exec_wait_step(fd: std.os.Fd, mut poller: std.sys.Poller, mut child: std.sys.IoChild, mut io: ExecIo) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+/// Watches the outputs of the command as long as there is room for more.
+fn sync_outputs(mut poller: std.sys.Poller, mut io: ExecIo) needs { std.sys.Poll } {
+    let want = io.out_q.len() < EXEC_OUT_LIMIT
+    if want == io.outputs_armed { return }
+    io.outputs_armed = want
+    let _ = vm.set_fd_armed(mut poller, io.out, EXEC_TOK_OUT, want)
+    let _ = vm.set_fd_armed(mut poller, io.err, EXEC_TOK_ERR, want)
+}
+
+/// Waits until there is something new from the client or from the command. Answers with false if the client is gone.
+fn exec_wait_step(fd: std.os.Fd, mut poller: std.sys.Poller, mut io: ExecIo) -> bool needs { std.sys.Poll } {
     sync_exec_interest(fd, mut poller, mut io)
+    sync_outputs(mut poller, mut io)
     let events: Vec<std.sys.PollEvent> = []
-    let can_read_out = (io.out_open || io.err_open) && io.out_q.len() < EXEC_OUT_LIMIT
-    let sock_wait: u64 = if can_read_out { 2_000_000 } else { 50_000_000 }
-    let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(sock_wait))).ok() ?? 0
-    for i in 0..n {
-        if events[i].hangup || events[i].error {
-            io.client_gone = true
-            return false
-        }
-    }
-    if n > 0 {
-        if !flush_exec_out(fd, mut io) { return false }
-        pump_exec_sock(fd, mut io, mut child)
-        if io.client_gone { return false }
-    }
-    if can_read_out {
-        let out_wait: u64 = if io.progress { 0 } else { 2_000_000 }
-        if !drain_child_out(fd, mut child, mut io, out_wait) { return false }
-    } else if n > 0 && !io.progress {
-        std.sys.Clock.sleep(std.time.millis(2))
-    }
+    let wait = if io.stdin_q.is_empty() { SESSION_WAIT_NS } else { EXEC_FEED_NS }
+    let n = (try std.sys.Poll.wait(mut poller, mut events, .Some(wait))).ok() ?? 0
+    for i in 0..n { if events[i].token.raw == EXEC_TOK_SOCK && (events[i].hangup || events[i].error) { return false } }
     true
+}
+
+/// Lets the poller tell when a process ends. Answers with -1 if that is not possible.
+fn watch_end(mut poller: std.sys.Poller, pid: u32, tok: u64) -> i32 needs { std.sys.Poll, std.sys.Fs, PtySys } {
+    let raw = ((try PtySys.pidfd_open(SYS_PIDFD_OPEN, pid, 0)).ok() ?? -1).to_i32()
+    if raw < 0 || vm.set_fd_armed(mut poller, raw, tok, true) { return raw }
+    std.sys.close_quiet(std.os.from_raw(raw))
+    -1
 }
 
 fn open_poller_or_abort(move child: std.sys.IoChild) -> Option<(std.sys.Poller, std.sys.IoChild)> needs { std.sys.Poll, std.sys.Process } {
@@ -176,34 +177,37 @@ fn abort_exec_group(move child: std.sys.IoChild, pgid: u32, reaped: bool) needs 
     if reaped && pgid > 0 { let _ = run_quiet(["kill", "-KILL", "-$pgid"]) }
 }
 
-fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild, tail: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Clock } {
+fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild, mut io: ExecIo, tail: [u8]) needs { std.sys.Net, std.sys.Fs, std.sys.Poll, std.sys.Process, PtySys } {
+    let pgid = spawned.pid()
     let .Some((poller, child)) = open_poller_or_abort(move spawned) else { return }
     defer { let _ = (try std.sys.Poll.close(mut poller)).is_ok() }
-    let ok = try {
+    io.end = watch_end(mut poller, pgid, EXEC_TOK_END)
+    let ok = io.end >= 0 && try {
         std.sys.Net.set_nonblocking(fd, true)?
-        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: 1 }, std.sys.Interest.of(.Readable))?
+        std.sys.Poll.register_fd(mut poller, fd.borrow(), std.sys.Token { raw: EXEC_TOK_SOCK }, std.sys.Interest.of(.Readable))?
         true
     } catch { std.sys.IoError { .. } => false }
     if !ok { child.abort(); return }
 
-    let pgid = child.pid()
-    let io = ExecIo {}
     if tail.len > 0 { io.in_buf.push_bytes(tail) }
     vm.push_frame(mut io.out_q, vm.FRAME_READY, [])
     let finished: Option<u8> = .None
-    while finished is .None || io.out_open || io.err_open {
+    while finished is .None || io.out >= 0 || io.err >= 0 {
         io.progress = false
-        if !flush_exec_out(fd, mut io) { abort_exec_group(move child, pgid, finished.is_some()); return }
-        pump_exec_sock(fd, mut io, mut child)
-        if io.client_gone { abort_exec_group(move child, pgid, finished.is_some()); return }
-        if !drain_child_out(fd, mut child, mut io, 0) { abort_exec_group(move child, pgid, finished.is_some()); return }
-        if !io.progress && !exec_wait_step(fd, mut poller, mut child, mut io) {
+        let here = flush_exec_out(fd, mut io)
+        if here { pump_exec_sock(fd, mut io, mut child) }
+        here = here && !io.client_gone && drain_output(fd, mut poller, mut io, vm.FRAME_STDOUT) && drain_output(fd, mut poller, mut io, vm.FRAME_STDERR)
+        if !here || (!io.progress && !exec_wait_step(fd, mut poller, mut io)) {
             abort_exec_group(move child, pgid, finished.is_some())
             return
         }
         if finished is .None {
-            let waited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .None }
-            if waited is .Some(st) { finished = .Some(exit_code(st)) }
+            let waited = try { child.try_wait()? } catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Code { code: 1 }) }
+            if waited is .Some(st) {
+                finished = .Some(exit_code(st))
+                vm.deregister_and_close(mut poller, io.end)
+                io.end = -1
+            }
         }
     }
     let code = match try child.wait() {
@@ -214,7 +218,18 @@ fn run_exec_child(fd: std.os.Fd, move spawned: std.sys.IoChild, tail: [u8]) need
     let _ = vm.flush_blocking(fd, mut io.out_q)
 }
 
-fn handle_exec_parsed(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8], base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
+/// Makes a pipe for an output of a command. Other commands that start in this moment do not inherit it. The library has pipes of its own, but nothing can wait
+/// for one of those and for the client at the same time.
+fn output_pipe() -> std.sys.PipePair needs { std.sys.ProcSys } fails { std.sys.IoError } {
+    let ends = std.sys.PipePair { read: -1, write: -1 }
+    let _ = try { std.sys.ProcSys.pipe2(mut ends, O_CLOEXEC | O_NONBLOCK)? } catch { std.os.Errno { code } => fail std.sys.io_of(code, "a pipe") }
+    ends
+}
+
+/// The command opens its end of the pipe anew, so that it waits there when the pipe is full.
+fn into_pipe(end: i32) -> std.sys.Stream { .File { path: "/proc/self/fd/$end", append: false } }
+
+fn handle_exec_parsed(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8], base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, PtySys, std.sys.ProcSys } {
     if req.tty {
         run_exec_pty(fd, req, tail)
         return
@@ -224,23 +239,42 @@ fn handle_exec_parsed(fd: std.os.Fd, req: vm.ExecRequest, tail: [u8], base_env: 
     if !req.cwd.is_empty() { cmd.cwd = req.cwd.clone() }
     let env_copy: Vec<str> = [e.clone() for e in base_env]
     if !env_copy.is_empty() { cmd.env = .Some(env_copy) }
-    let child = try {
+    let pipes: Vec<std.sys.PipePair> = []
+    let spawned = try {
+        for _ in 0..2 { pipes.push(output_pipe()?) }
         std.sys.spawn_io(cmd, std.sys.SpawnOptions {
-            stdin: .Pipe, stdout: .Capture, stderr: .Capture,
+            stdin: .Pipe, stdout: into_pipe(pipes[0].write), stderr: into_pipe(pipes[1].write),
             own_group: true, reset_sigpipe: true
         })?
-    } catch {
-        std.sys.IoError { kind, path } => {
-            send_error_frame(fd, "cannot run $path: ${std.sys.IoKind.message(kind)}")
+    }
+    vm.close_raw([p.write for p in pipes])
+    let child = match move spawned {
+        .Ok(c) => c,
+        .Err(e) => {
+            vm.close_raw([p.read for p in pipes])
+            send_error_frame(fd, "cannot run ${e.path}: ${std.sys.IoKind.message(e.kind)}")
             return
         },
     }
     reset_pid_oom_score(child.pid())
-    run_exec_child(fd, move child, tail)
+    let io = ExecIo { out: pipes[0].read, err: pipes[1].read, end: -1 }
+    run_exec_child(fd, move child, mut io, tail)
+    vm.close_raw([io.out, io.err, io.end])
 }
 
-fn handle_exec_job(job: ExecJob, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys } {
+/// Reads on until the client has closed its end. When a socket closes while input still waits in it, the output that the client has not read yet can get lost.
+fn see_off(fd: std.os.Fd) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let deadline = std.sys.Clock.now() + EXEC_GOODBYE_NS
+    let unread = std.bytes.Bytes.new()
+    while vm.wait_readable(fd, deadline) {
+        unread.clear()
+        if ((try std.sys.Net.recv_upto(fd, mut unread, EXEC_CHUNK)).ok() ?? 0) == 0 { return }
+    }
+}
+
+fn handle_exec_job(job: ExecJob, base_env: [str]) needs { std.sys.Net, std.sys.Process, std.sys.Fs, std.sys.Poll, std.sys.Clock, PtySys, std.sys.ProcSys } {
     let fd = std.os.from_raw(job.raw)
     defer std.sys.close_quiet(move fd)
     handle_exec_parsed(fd, job.req, job.tail.view_of(), base_env)
+    see_off(fd)
 }

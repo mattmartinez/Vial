@@ -7,12 +7,6 @@
 - [ ] Add a Homebrew formula in a tap of our own. Homebrew already has a keyboard tool named `vial`.
 - [ ] Build the Intel archive with an official Blood release, once Blood has one for Intel Macs.
 
-## After v0.5.1
-
-- [ ] Answer `vial COMMAND --help`. Today it prints an error, and `vial ui --help` opens the panel.
-- [ ] Set the machine's clock as soon as it starts. Today it can be a second off, and it runs up to 8% too fast or too slow until it is right.
-- [ ] Let `vial ssh` wait for output without waking the agent 500 times a second.
-
 ## Speed
 
 The goal is to beat Colima and Docker Desktop in every row, and to get as close to Docker Engine on Linux as a machine allows. A faster result must not cost saved data or isolation.

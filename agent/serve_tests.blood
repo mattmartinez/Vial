@@ -21,10 +21,15 @@ test "control replies answer ping, ports, latest, and status" {
     }
 }
 
+test "the computer sets the clock to the nanosecond" {
+    assert date_in("time 1798672060000000123") == .Some("@1798672060.000000123") && date_in("time 1798672060999999999\n") == .Some("@1798672060.999999999")
+    for wrong in ["time", "time 1798672060", "time -1", "time x", "date 1798672060000000123", "time 1798672060000000123 1"] { assert date_in(wrong) == .None }
+}
+
 test "exec handler streams stdin, stdout, stderr, and exit code" {
-    provide { std.sys.Host, PtySys, std.tasks.PoolTasks } {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, PtySys, std.sys.ProcSys, std.tasks.PoolTasks } {
         let (client, server) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
-        defer std.sys.close_quiet(move client)
         let raw_server = std.os.into_raw(move server)
         scope {
             let job = ExecJob { raw: raw_server, req: vm.ExecRequest { token: "test-tok", argv: ["cat"], cwd: "/" }, tail: [] }
@@ -42,6 +47,9 @@ test "exec handler streams stdin, stdout, stderr, and exit code" {
                 if f.tag == vm.FRAME_STDOUT { out.push_bytes(f.data.view_of()) }
                 if f.tag == vm.FRAME_EXIT && !f.data.is_empty() { code = f.data[0]; break }
             }
+            // The client has not read everything yet, for all that the agent knows.
+            assert !vm.wait_readable(client, std.sys.Clock.now() + 50_000_000)
+            std.sys.close_quiet(move client)
             std.tasks.Task.join_ok(move worker)
             assert got_ready && code == 0
             assert out.view_of() == std.bytes.of_str("from-host\n").view_of()

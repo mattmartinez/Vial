@@ -141,7 +141,7 @@ fn hist_worker(jobs: std.sync.Channel<HistJob>) needs { std.sys.Fs, std.sys.Net,
     }
 }
 
-fn exec_worker(jobs: std.sync.Channel<ExecJob>, permits: std.sync.Channel<u8>, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, PtySys } {
+fn exec_worker(jobs: std.sync.Channel<ExecJob>, permits: std.sync.Channel<u8>, base_env: Vec<str>) needs { std.sys.Fs, std.sys.Net, std.sys.Process, std.sys.Poll, std.sys.Clock, PtySys, std.sys.ProcSys } {
     while (try std.sync.Channel.recv(jobs)).ok() is .Some(job) {
         handle_exec_job(job, base_env.view_of())
         let _ = std.sync.Channel.try_send(permits, 1)
@@ -562,7 +562,7 @@ fn serve_loop(
     }
 }
 
-fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys, ShowSys, std.Unsafe } {
+fn serve() -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.tasks.Tasks, DiskSys, VsockListenSys, PtySys, ShowSys, std.sys.ProcSys, std.Unsafe } {
     let seed = read_seed()
     let _ = setup_guest_runtime(seed)
     let folders = parse_mount_specs(seed.mounts)

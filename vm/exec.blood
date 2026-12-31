@@ -162,10 +162,7 @@ pub fn pop_frame(mut buf: std.bytes.Bytes) -> FramePop {
         | buf.byte(4).to_u64()
     if len > MAX_FRAME { return .Invalid }
     if buf.len() < 5 + len { return .NeedMore }
-    let data: Vec<u8> = []
-    if len > 0 {
-        for b in buf.view_range(5, 5 + len) { data.push(b) }
-    }
+    let data = buf.view_range(5, 5 + len).to_vec()
     buf.consume(5 + len)
     .Ready { frame: Frame { tag: tag, data: data } }
 }
@@ -272,6 +269,11 @@ pub fn read_frame_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<Frame> needs
     let deadline = std.sys.Clock.now() + timeout_ns
     if !wait_readable(fd, deadline) { return .None }
     (try read_frame(fd)).ok() ?? .None
+}
+
+/// Closes files. A number below zero stands for one that is closed already.
+pub fn close_raw(files: [i32]) needs { std.sys.Fs } {
+    for raw in files { if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) } }
 }
 
 pub fn deregister_and_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Fs } {

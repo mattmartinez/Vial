@@ -34,7 +34,7 @@ fn Reporter.start_over(mut r: Reporter) {
 }
 
 fn Reporter.hang_up(mut r: Reporter) needs { std.sys.Fs } {
-    close_raw([r.line])
+    vm.close_raw([r.line])
     r.line = -1
     r.sent_at = 0
     r.start_over()

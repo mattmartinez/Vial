@@ -194,6 +194,7 @@ reject() {
 }
 
 test "$(./vial list --json)" = '[]'
+for command in start ui list delete ssh; do ./vial "$command" --help | grep -q '^VIAL '; done
 reject stop external
 reject start ../bad
 reject _panel create web 2 3 20 --mount /tmp

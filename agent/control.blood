@@ -26,12 +26,21 @@ fn control_reply(line: str, reading: Option<Reading>, now: vm.AgentStatus) -> st
     }
 }
 
-fn apply_guest_time(line: str) -> str needs { std.sys.Process } {
+/// The time in a request, as `date` wants it, or none if it makes no sense. The computer counts in nanoseconds.
+fn date_in(line: str) -> Option<str> {
     let parts: Vec<str> = [w.clone() for w in line.trim().split(" ") if !w.is_empty()]
-    if parts.len() != 2 || parts[0] != "time" { return "err invalid time\n" }
-    let sec = std.num.parse_u64(parts[1]) ?? 0
-    if sec < 1_700_000_000 { return "err invalid time\n" }
-    if run_quiet(["date", "-u", "-s", "@$sec"]) { "ok\n" } else { "err cannot set time\n" }
+    let at = if parts.len() == 2 && parts[0] == "time" { std.num.parse_u64(parts[1]) ?? 0 } else { 0 }
+    if at / SECOND < 1_700_000_000 { return .None }
+    let part = "${SECOND + at % SECOND}"
+    .Some("@${at / SECOND}.${part[1..]}")
+}
+
+/// Sets the clock. Ubuntu's own time service has compared the old clock with others by then, so it starts over.
+fn apply_guest_time(line: str) -> str needs { std.sys.Process } {
+    let .Some(date) = date_in(line) else { return "err invalid time\n" }
+    if !run_quiet(["date", "-u", "-s", date]) { return "err cannot set time\n" }
+    let _ = run_quiet(["systemctl", "--no-block", "try-restart", "chrony.service"])
+    "ok\n"
 }
 
 /// The command that answers a request for the history, or what is wrong with the request.
