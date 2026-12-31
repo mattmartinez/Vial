@@ -871,7 +871,7 @@ fn spawn_qemu_with_cid(
         let Running { machine, servers, memory } = move running
         let _ = (try machine.wait()).is_ok()
         end_servers(move servers)
-        close_raw([memory])
+        vm.close_raw([memory])
         let .Some((next_lock, next_cid)) = acquire_host_cid(cfg.cid + 1) else {
             fail std.sys.io_of(std.os.EADDRINUSE, "vsock")
         }
@@ -951,7 +951,7 @@ fn run_machine(
     stop_machine(dir, move running)
     cleanup_machine(dir)
     // Linux gives the memory back only when nobody holds this file any more. Otherwise this process is about to end, and nothing has to wait for that.
-    if end is .Sleep { close_raw([memory]) }
+    if end is .Sleep { vm.close_raw([memory]) }
     (end, lock)
 }
 

@@ -27,7 +27,8 @@ test "the computer sets the clock to the nanosecond" {
 }
 
 test "exec handler streams stdin, stdout, stderr, and exit code" {
-    provide { std.sys.Host, PtySys, std.tasks.PoolTasks } {
+    if !(std.os.target() is .Linux) { return }
+    provide { std.sys.Host, PtySys, std.sys.ProcSys, std.tasks.PoolTasks } {
         let (client, server) = try { std.sys.Unix.pair()? } catch { std.sys.IoError { .. } => { assert false; return } }
         defer std.sys.close_quiet(move client)
         let raw_server = std.os.into_raw(move server)

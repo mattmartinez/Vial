@@ -274,6 +274,11 @@ pub fn read_frame_timeout(fd: std.os.Fd, timeout_ns: u64) -> Option<Frame> needs
     (try read_frame(fd)).ok() ?? .None
 }
 
+/// Closes files. A number below zero stands for one that is closed already.
+pub fn close_raw(files: [i32]) needs { std.sys.Fs } {
+    for raw in files { if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) } }
+}
+
 pub fn deregister_and_close(mut poller: std.sys.Poller, raw: i32) needs { std.sys.Poll, std.sys.Fs } {
     if raw < 0 { return }
     let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()

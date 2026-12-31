@@ -23,10 +23,6 @@ struct Running {
 /// Lets the programs that start from now on have a descriptor, which Vial otherwise keeps for itself.
 fn pass_on(raw: i32) needs { VsockConnectSys } { let _ = VsockConnectSys.fcntl(raw, F_SETFD, 0) }
 
-fn close_raw(files: [i32]) needs { std.sys.Fs } {
-    for raw in files { if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) } }
-}
-
 /// Starts the server for one of the machine's shared folders. Answers with the end of its socket that is for QEMU.
 fn serve_folder(dir: str, cfg: NativeConfig, place: u64, mut servers: Vec<FileServer>) -> i32 needs { std.sys.Unix, std.sys.Fs, std.sys.Process, VsockConnectSys } fails { std.sys.IoError } {
     let (for_qemu, for_server) = std.sys.Unix.pair()?
@@ -72,7 +68,7 @@ fn start_machine(dir: str, cfg: NativeConfig, fw: Option<str>, qemu_log: str) ->
     let argv = machine_argv(dir, cfg, .Use, fw)
     // A server ends when nobody holds the other end of its socket any more, so only QEMU may keep these files.
     let files: Vec<i32> = []
-    defer close_raw(files)
+    defer vm.close_raw(files)
     let memory: i32 = -1
     if std.os.target() is .Linux && !cfg.mounts.is_empty() {
         for place in 0..cfg.mounts.len() { files.push(serve_folder(dir, cfg, place, mut servers)?) }
