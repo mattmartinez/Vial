@@ -1,8 +1,7 @@
-/// Passes on what the guest sends to `vm.HOST_ADDRESS`. In QEMU's network that is the computer itself, with the services
-/// that listen only on its loopback address. Apple's network has nothing like it, so there the guest's firewall holds the
-/// first packet of such a connection. The agent asks the computer for the port on a connection that the computer keeps
-/// open for this. Then the packet goes on to the agent, or the firewall refuses it. Connections to other computers can go
-/// the same way, see `FarSide`.
+/// Passes on what the guest sends to `vm.HOST_ADDRESS`, which is the computer itself, with the services that listen only on its loopback address. QEMU's network
+/// has the same address, but it is ten times slower, and Apple's network has nothing like it. So the guest's firewall holds the first packet of such a connection.
+/// The agent asks the computer for the port on a connection that the computer keeps open for this. Then the packet goes on to the agent, or the firewall refuses
+/// it. Connections to other computers can go the same way, see `FarSide`.
 namespace agent
 
 const HOST_QUEUE: u16 = 5650
@@ -66,7 +65,7 @@ fn open_host_side(mut h: HostSide, mut poller: std.sys.Poller) needs { std.sys.N
     h.door = open_guest_door()?
     h.line = std.os.into_raw(vsock_listen(vm.CID_ANY, vm.PORT_HOST, 128, true)?)
     h.queue.raw = open_queue(HOST_QUEUE, KNOCK_BYTES)
-    if h.queue.raw < 0 { log("cannot open the firewall's queue, so containers do not reach the computer") }
+    if h.queue.raw < 0 { log("cannot open the firewall's queue for connections to the computer") }
     std.sys.Poll.register(mut poller, h.door, std.sys.Token { raw: TOK_HOST_DOOR }, std.sys.Interest.of(.Readable))?
     std.sys.Poll.register(mut poller, h.line, std.sys.Token { raw: TOK_HOST_LINE }, std.sys.Interest.of(.Readable))?
 }
@@ -97,15 +96,18 @@ fn default_route(text: str) -> Option<(str, str)> {
 /// TCP goes to the agent. Everything else, such as ping, goes to the computer's address in this network. Nothing that
 /// comes in from outside of the guest may go either way. Each rule starts with the name of its table.
 fn host_rules(device: str, gateway: str) -> Vec<str> {
-    [
+    let rules: Vec<str> = [
         "filter INPUT -p tcp --dport ${vm.HOST_DOOR} -m mark --mark $CLOSED_MARK -j REJECT --reject-with tcp-reset",
         "mangle OUTPUT -d ${vm.HOST_ADDRESS} -p tcp --syn -j NFQUEUE --queue-num $HOST_QUEUE --queue-bypass",
         "mangle PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} -p tcp --syn -j NFQUEUE --queue-num $HOST_QUEUE --queue-bypass",
-        "nat OUTPUT -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway",
-        "nat PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway",
         "nat OUTPUT -d ${vm.HOST_ADDRESS} -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
         "nat PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} -p tcp -j REDIRECT --to-ports ${vm.HOST_DOOR}",
     ]
+    if gateway != vm.HOST_ADDRESS {
+        rules.push("nat OUTPUT -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway")
+        rules.push("nat PREROUTING ! -i $device -d ${vm.HOST_ADDRESS} ! -p tcp -j DNAT --to-destination $gateway")
+    }
+    rules
 }
 
 fn change_rule(change: str, rule: str) -> bool needs { std.sys.Process } {
@@ -118,7 +120,8 @@ fn change_rule(change: str, rule: str) -> bool needs { std.sys.Process } {
 /// Sends connections to the computer the right way. The guest may not have its default route yet, so this runs again until
 /// it has.
 fn route_host(mut h: HostSide) needs { std.sys.Fs, std.sys.Process, std.sys.Stdio } {
-    if h.door < 0 || h.routed { return }
+    // Without the queue, QEMU's network still brings a connection to the computer.
+    if h.door < 0 || h.queue.raw < 0 || h.routed { return }
     let .Some((device, gateway)) = default_route(read("/proc/net/route")) else { return }
     h.routed = true
     for rule in host_rules(device, gateway) {

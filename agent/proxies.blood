@@ -1,0 +1,67 @@
+/// Finds the container behind a published port. Docker runs a process for each of them that copies all data, so a connection that goes straight to the
+/// container is faster.
+namespace agent
+
+const DOCKER_PROCESS: str = "/run/docker.pid"
+const SO_KEEPALIVE: i32 = 9
+/// The numbers of `TCP_KEEPIDLE`, `TCP_KEEPINTVL`, and `TCP_KEEPCNT`, with 10 seconds of silence, 5 seconds between two checks, and 3 checks.
+const SILENCE: [(i32, i32); 3] = [(4, 10), (5, 5), (6, 3)]
+
+/// One of Docker's processes for ports, and where it leads. `words` is its whole command line.
+struct Proxy {
+    process: str
+    words: str
+    port: u64
+    to: std.sys.Ipv4Addr
+    inner: u16
+}
+
+struct Proxies {
+    list: Vec<Proxy> = []
+    look_at: u64 = 0
+}
+
+fn word_after(words: [str], name: str) -> str {
+    for i in 1..words.len { if words[i - 1] == name { return words[i].clone() } }
+    ""
+}
+
+/// Reads a command line such as "/usr/bin/docker-proxy -proto tcp -host-ip 0.0.0.0 -host-port 8080 -container-ip 172.17.0.2 -container-port 80".
+fn read_proxy(process: str, line: str) -> Option<Proxy> {
+    let words = line.split("\0")
+    if !words[0].ends_with("/docker-proxy") || word_after(words, "-proto") != "tcp" { return .None }
+    // This agent asks for ports only at the machine's own loopback address.
+    let host = word_after(words, "-host-ip")
+    if host != "0.0.0.0" && host != "127.0.0.1" { return .None }
+    let .Ok(to) = try std.sys.Ipv4Addr.parse(word_after(words, "-container-ip")) else { return .None }
+    let inner = number(word_after(words, "-container-port"))
+    if inner == 0 || inner > 65_535 { return .None }
+    .Some(Proxy { process: process.clone(), words: line.clone(), port: number(word_after(words, "-host-port")), to, inner: inner.to_u16() })
+}
+
+fn find_proxies() -> Vec<Proxy> needs { std.sys.Fs } {
+    let tasks = "/proc/${read(DOCKER_PROCESS).trim()}/task"
+    let found: Vec<Proxy> = []
+    for task in names(tasks) {
+        for process in read("$tasks/$task/children").split(" ") {
+            if !process.is_empty() && read_proxy(process, read("/proc/$process/cmdline")) is .Some(p) { found.push(p) }
+        }
+    }
+    found
+}
+
+/// Where a port leads if one of Docker's processes serves it. That process ends before its container's address can go to another one.
+fn Proxies.behind(mut p: Proxies, port: u64, now: u64) -> Option<(std.sys.Ipv4Addr, u16)> needs { std.sys.Fs } {
+    for known in p.list { if known.port == port && read("/proc/${known.process}/cmdline") == known.words { return .Some((known.to, known.inner)) } }
+    if now < p.look_at { return .None }
+    p.look_at = now + SECOND
+    p.list = find_proxies()
+    for known in p.list { if known.port == port { return .Some((known.to, known.inner)) } }
+    .None
+}
+
+/// Has the kernel end a connection whose container has lost its network. Docker's process for the port ends such connections, but it has no part in them.
+fn watch_silence(raw: i32) needs { VsockListenSys } {
+    let _ = VsockListenSys.setsockopt(raw, SOL_SOCKET, SO_KEEPALIVE, [1], 4)
+    for (name, value) in SILENCE { let _ = VsockListenSys.setsockopt(raw, std.os.IPPROTO_TCP, name, [value], 4) }
+}

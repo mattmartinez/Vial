@@ -37,16 +37,19 @@ fn PortWatch.hear(mut w: PortWatch, now: u64) needs { std.sys.Fs } {
     if w.look_at == NEVER { w.look_at = std.num.max(now + PORT_LOOK_NS, w.rest_until) }
 }
 
-fn open_ports(st: ServeState) -> (Vec<u16>, Vec<u16>) needs { std.sys.Fs } {
+fn open_ports(st: ServeState) -> (Vec<u16>, Vec<u16>) needs { VsockListenSys, std.sys.Net, std.sys.Fs } {
     let udp = vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of())
-    (vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of()), vm.merge_ports(udp.view_of(), st.nat_udp.view_of()))
+    (vm.merge_ports((ask_listeners() ?? vm.listening_ports()).view_of(), st.nat_ports.view_of()), vm.merge_ports(udp.view_of(), st.nat_udp.view_of()))
 }
 
 /// Tells the computer if the ports are not the same any more as at the last look.
-fn look_at_ports(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn look_at_ports(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { VsockListenSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     if st.ports.probe >= 0 { let _ = (try write_into(PORT_VOICE, "1")).is_ok() }
     let (tcp, udp) = open_ports(st)
     let changed = tcp != st.ports.tcp || udp != st.ports.udp
     st.ports = PortWatch { probe: st.ports.probe, tcp, udp, rest_until: now + PORT_REST_NS }
-    if changed { tell_of_ports(mut st.udp, mut poller) }
+    if changed {
+        st.proxies.look_at = 0
+        tell_of_ports(mut st.udp, mut poller)
+    }
 }

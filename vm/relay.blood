@@ -355,17 +355,31 @@ pub fn Relay.add(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, mo
 
 /// Adds a pair whose `a` has sent `early` before. Closes both if that fails.
 pub fn Relay.join(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    join_pair(mut r, mut poller, move a, move b, early, false)
+    join_pair(mut r, mut poller, move a, move b, early, 0, false)
+}
+
+/// Does the same when the first `sent` bytes from `b` have gone to `a` already, as `packed` made them.
+pub fn Relay.join_after(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8], sent: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    join_pair(mut r, mut poller, move a, move b, early, sent, false)
+}
+
+/// What goes to `a` for some data from `b`.
+pub fn Relay.packed(r: Relay, data: [u8]) -> Vec<u8> {
+    let out = std.bytes.Bytes.new()
+    if r.framed && data.len > 0 { out.push_u32_be(data.len.to_u32()) }
+    out.push_bytes(data)
+    out.view_of().to_vec()
 }
 
 /// Does the same for a pair that the machine itself needs.
 pub fn Relay.join_own(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8]) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    join_pair(mut r, mut poller, move a, move b, early, true)
+    join_pair(mut r, mut poller, move a, move b, early, 0, true)
 }
 
-fn join_pair(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8], own: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn join_pair(mut r: Relay, mut poller: std.sys.Poller, move a: std.os.Fd, move b: std.os.Fd, early: [u8], sent: u64, own: bool) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
     let .Some(slot) = (try place(mut r, mut poller, move a, move b)).ok() else { return }
     r.slots[slot].own = own
+    r.slots[slot].flow.on_way = sent
     if early.len == 0 { return }
     if r.framed { take_frames(mut r.slots[slot], early) } else { r.slots[slot].b.out.push_bytes(early) }
     hear_a(mut r, mut poller, slot)

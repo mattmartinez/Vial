@@ -20,19 +20,18 @@ The goal is to beat Colima and Docker Desktop in every row, and to get as close 
 
 - [ ] Run `tools/bench.sh` before each release. Treat a row that gets more than 10% slower as a bug.
 
-The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with the code of version 0.4.0. The number for a published port is from December 30, with the code after version 0.5.1.
+The numbers are medians of 10 runs on one Linux computer on December 27, 2026. It has a Ryzen 7 5800X3D and an NVMe disk. Vial 0.3.0 and Colima 0.10.3 each had 4 processors, 8 GiB of memory, and default settings for everything else. Colima's machine crashes with QEMU 11.1.3, so both ran with 11.2.0. Docker Engine 29.10.1 ran on 4 cores of the computer itself, without a machine. Docker Desktop is missing, because its agreement forbids its use for work on a competing product. Vial's numbers for shared folders, starts, stops, and new machines are from December 28, with the code of version 0.4.0. The numbers for published ports and for data between containers and the computer are from December 30, with the code after version 0.5.1.
 
 The rows where Vial is furthest behind Colima come first.
 
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
-| Data from a container to the computer | 197 MB/s | 324 MB/s | 5,922 MB/s | Replace QEMU's user network |
 | Processor use of an idle machine | 2.8% of a core | 1.8% of a core |  | Lengthen the timers of the agent and the background process |
 | First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
 | `docker run -d` with a published port | 0.20 s | 0.18 s | 0.17 s | Try `crun` in place of `runc` |
 | `docker exec` | 57 ms | 52 ms | 54 ms | Time each step |
-| New connection to a published port | 0.93 ms | 0.85 ms | 0.50 ms | Keep some connections to the guest open in advance |
 | `docker run --rm` of a small image | 0.27 s | 0.25 s | 0.24 s | Try `crun` in place of `runc` |
+| New connection to a published port | 0.90 ms | 0.85 ms | 0.50 ms | Time each step |
 | Output of `docker logs` | 28 MB/s | 27 MB/s | 39 MB/s | Keep it there, because Docker itself sets most of the limit |
 | Memory of a new idle machine | 1.07 GiB | 1.11 GiB |  | Turn on QEMU's free page reporting |
 | Container disk, 4 KiB writes with `fsync` | 575 per s | 534 per s | 1,062 per s | Give the disk its own thread and `io_uring` |
@@ -45,16 +44,17 @@ The rows where Vial is furthest behind Colima come first.
 | Stop of a machine | 1.2 s | 2.0 s |  | Remove the snap service from the guest |
 | Start of a running machine | 33 ms | 55 ms |  | Keep it there |
 | Kubernetes ready on a new machine | 9.1 s | 16 s |  | Download k3s while the machine starts |
-| Round trip on an open connection | 0.13 ms | 0.25 ms | 0.03 ms | Time each step |
 | Published port answers after `docker run -d` | 0.01 s | 0.02 s | 0.01 s | Keep it there |
 | Shared folder, `npm ci` | 1.9 s | 4.5 s | 1.2 s | Keep it there |
+| Round trip on an open connection | 0.09 ms | 0.25 ms | 0.03 ms | Keep it there |
 | Start of a stopped machine | 3.8 s | 12 s |  | Save the machine with its running programs on stop, and continue it on start |
 | Output of `docker exec` | 1,360 MB/s | 353 MB/s | 1,623 MB/s | Copy in pieces of more than 64 KiB, and raise the send buffer of the Docker socket on macOS from 8 KiB |
-| Data from the computer to a container | 817 MB/s | 196 MB/s | 6,147 MB/s | Replace QEMU's user network |
 | Start of a new machine | 6.0 s | 30 s |  | Set up a new machine without cloud-init |
 | Shared folder, write of a large file | 1,655 MB/s | 315 MB/s | 1,713 MB/s | Keep it there |
-| Data out of a published port | 2,075 MB/s | 380 MB/s | 4,225 MB/s | Copy in pieces of more than 64 KiB |
-| Data into a published port | 1,279 MB/s | 189 MB/s | 5,537 MB/s | Copy in pieces of more than 64 KiB |
+| Data out of a published port | 2,493 MB/s | 380 MB/s | 4,225 MB/s | Copy in pieces of more than 64 KiB |
+| Data from the computer to a container | 1,458 MB/s | 196 MB/s | 6,147 MB/s | Copy in pieces of more than 64 KiB |
+| Data from a container to the computer | 2,459 MB/s | 324 MB/s | 5,922 MB/s | Copy in pieces of more than 64 KiB |
+| Data into a published port | 1,474 MB/s | 189 MB/s | 5,537 MB/s | Copy in pieces of more than 64 KiB |
 | Shared folder, read of a large file | 2,505 MB/s | 173 MB/s | 3,594 MB/s | Keep it there |
 | Panel, from a click to the first picture | 5 ms |  |  | Keep it there |
 

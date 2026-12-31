@@ -125,6 +125,38 @@ test "a framed line carries a filter that writes ten times what it reads" {
     }
 }
 
+test "what went ahead of a pair counts on its line" {
+    provide { std.sys.Host } {
+        for framed in [true, false] {
+            let poller = std.sys.Poll.open()?
+            defer { let _ = try std.sys.Poll.close(mut poller) }
+            let b = bench(framed)
+            let (client, outside) = quick_pair()?
+            let (near_end, far_end) = quick_pair()?
+            let (inside, server) = quick_pair()?
+            let early = b.near.packed(pattern(0, 5).view_of())
+            b.near.join_after(mut poller, std.os.from_raw(near_end), std.os.from_raw(outside), [], 5)
+            b.far.join(mut poller, std.os.from_raw(far_end), std.os.from_raw(inside), early.view_of())
+            // One report covers all of this, with the first five bytes.
+            let size = 5 + PASSED_STEP
+            let sent: u64 = 5
+            let got: u64 = 0
+            for _ in 0..1000 {
+                if sent < size { sent = send_pattern(client, sent, size) }
+                b.run(mut poller)
+                got = read_pattern(server, got, size).0
+            }
+            assert got == size && b.pairs() == 2
+            assert send_pattern(server, 0, 9) == 9
+            b.run(mut poller)
+            assert read_pattern(client, 0, 9) == (9, false)
+            for raw in [client, server] { hang_up(raw) }
+            b.run(mut poller)
+            assert b.pairs() == 0
+        }
+    }
+}
+
 test "an event without data sends nothing" {
     provide { std.sys.Host } {
         let poller = std.sys.Poll.open()?

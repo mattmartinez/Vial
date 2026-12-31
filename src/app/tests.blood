@@ -304,6 +304,72 @@ fn ask_from_guest(mut st: DaemonState, mut poller: std.sys.Poller, text: str, no
     std.text.from_utf8_lossy(heard.view_of()).replace("\0", "closed").replace("\u{1}", "open ").replace("\u{2}", "silent")
 }
 
+fn raw_pair() -> (i32, i32) needs { std.sys.Unix } fails { std.sys.IoError } {
+    let (one, other) = std.sys.Unix.pair_nonblocking()?
+    (std.os.into_raw(move one), std.os.into_raw(move other))
+}
+
+fn send_raw(raw: i32, text: str) -> bool needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let sent = (try std.sys.Net.send(fd, std.bytes.of_str(text).view_of())).is_ok()
+    let _ = std.os.into_raw(move fd)
+    sent
+}
+
+fn read_raw(raw: i32) -> str needs { std.sys.Net } {
+    let fd = std.os.from_raw(raw)
+    let heard = std.bytes.Bytes.new()
+    let _ = (try std.sys.Net.recv_upto(fd, mut heard, 64)).is_ok()
+    let _ = std.os.into_raw(move fd)
+    std.text.from_utf8_lossy(heard.view_of())
+}
+
+/// Lets a client that has sent "hello" take a connection that is ready, and plays the guest. It answers, or hangs up without an answer. Tells what the guest and
+/// the client have heard.
+fn visit_guest(mut st: DaemonState, mut poller: std.sys.Poller, answer: str) -> (str, str) needs { VsockConnectSys, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Fs } fails { std.sys.IoError } {
+    let (guest, way) = raw_pair()?
+    let (program, client) = raw_pair()?
+    st.ways.ready.push(way)
+    assert send_raw(program, "hello") && take_way(mut st, mut poller, "8080", client, 0)
+    let asked = read_raw(guest)
+    if answer.is_empty() { std.sys.close_quiet(std.os.from_raw(guest)) } else { assert send_raw(guest, answer) }
+    assert send_raw(program, " again")
+    let events: Vec<std.sys.PollEvent> = []
+    for _ in 0..4 {
+        for i in 0..std.sys.Poll.wait(mut poller, mut events, .Some(5_000_000))? {
+            if !st.port_relay.handle(mut poller, events[i]) { step_fwd_pending(mut st, mut poller, events[i].token.raw - DAEMON_TOK_FWD_BASE, "", 0) }
+        }
+    }
+    let got = read_raw(program)
+    if !answer.is_empty() { asked.push(read_raw(guest)); std.sys.close_quiet(std.os.from_raw(guest)) }
+    std.sys.close_quiet(std.os.from_raw(program))
+    (asked, got)
+}
+
+test "a client takes a connection that is ready, and needs a new one if that led nowhere" {
+    provide { std.sys.Host, VsockConnectSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let st = DaemonState {}
+        defer st.port_relay.close_all(mut poller)
+        assert !take_way(mut st, mut poller, "8080", -1, 0)
+        assert visit_guest(mut st, mut poller, "ok\nworld")? == ("8080\nhello again", "world")
+        assert st.fwd_pool.waiting.is_empty() && st.fwd_pool.active == 0
+        for answer in ["", "busy\n"] {
+            assert visit_guest(mut st, mut poller, answer)? == ("8080\nhello", "")
+            assert st.fwd_pool.active == 0 && st.fwd_pool.waiting.len() == 1
+            let next = st.fwd_pool.waiting[0]
+            assert next.port == 8080 && next.again
+            assert peek(next.raw, 64).view_of() == b"hello again"
+            std.sys.close_quiet(std.os.from_raw(next.raw))
+            st.fwd_pool.waiting.clear()
+        }
+        // The guest refuses the port.
+        assert visit_guest(mut st, mut poller, "err\n")? == ("8080\nhello", "")
+        assert st.fwd_pool.waiting.is_empty() && st.fwd_pool.active == 0
+    }
+}
+
 test "the guest reaches ports of this computer and of others" {
     provide { std.sys.Host, VsockConnectSys } {
         let poller = std.sys.Poll.open()?

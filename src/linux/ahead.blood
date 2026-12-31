@@ -1,0 +1,79 @@
+/// Opens connections to the guest's agent before anyone needs them. On some, the guest asks for ports of this computer, see host.blood. The others wait for
+/// clients of the guest's ports, so that such a client needs one exchange with the guest less.
+namespace vial
+
+const AHEAD: u64 = 16
+const TOK_WAY_BASE: u64 = 3200
+const NEXT_TRY_NS: u64 = 1_000_000_000
+
+/// Connections that are on their way to one port of the agent. `base` is the first of their event numbers.
+struct Opening {
+    port: u32
+    base: u64
+    lines: [i32; 16] = [-1; 16]
+    try_at: u64 = 0
+}
+
+/// Connections that the agent keeps until this process names a port on them.
+struct Ways {
+    opening: Opening = Opening { port: vm.PORT_TCP, base: TOK_WAY_BASE }
+    ready: Vec<i32> = []
+}
+
+fn Opening.owns(o: Opening, tok: u64) -> bool { tok >= o.base && tok < o.base + AHEAD }
+
+/// Opens more connections until there are enough of them, together with those that are ready.
+fn Opening.fill(mut o: Opening, mut poller: std.sys.Poller, m: Machine, ready: u64, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Clock } {
+    if now < o.try_at || ready >= AHEAD { return }
+    let missing = AHEAD - ready
+    for i in 0..AHEAD { if o.lines[i] >= 0 && missing > 0 { missing -= 1 } }
+    for i in 0..AHEAD {
+        if missing == 0 { return }
+        if o.lines[i] >= 0 { continue }
+        let raw = match try vsock_connect_start(m, o.port) { .Ok(.InProgress { fd }) => std.os.into_raw(move fd), .Ok(.Connected { fd }) => std.os.into_raw(move fd), .Err(_) => -1 }
+        if raw < 0 || (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: o.base + i }, once_connected())).is_err() {
+            if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) }
+            o.try_at = now + NEXT_TRY_NS
+            return
+        }
+        o.lines[i] = raw
+        missing -= 1
+    }
+}
+
+/// Takes a connection that the agent has accepted, and sends it the token and `more`. Nothing answers while the agent is starting.
+fn Opening.finish(mut o: Opening, mut poller: std.sys.Poller, m: Machine, tok: u64, more: str, now: u64) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    let raw = o.lines[tok - o.base]
+    if raw < 0 { return .None }
+    o.lines[tok - o.base] = -1
+    let _ = (try std.sys.Poll.deregister(mut poller, raw)).is_ok()
+    let .Some(guest) = vsock_connect_finish(std.os.from_raw(raw)) else { o.try_at = now + NEXT_TRY_NS; return .None }
+    if (try std.sys.Net.send(guest, std.bytes.of_str("${m.token}$more\n").view_of())).is_ok() { return .Some(guest) }
+    std.sys.close_quiet(move guest)
+    .None
+}
+
+fn Opening.close_all(mut o: Opening, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    for i in 0..AHEAD { vm.deregister_and_close(mut poller, o.lines[i]); o.lines[i] = -1 }
+}
+
+fn drop_ways(mut w: Ways, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
+    w.opening.close_all(mut poller)
+    for raw in w.ready { std.sys.close_quiet(std.os.from_raw(raw)) }
+    w.ready.clear()
+}
+
+/// Returns false if the event belongs to something else.
+fn way_event(mut w: Ways, mut poller: std.sys.Poller, m: Machine, tok: u64, now: u64) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if !w.opening.owns(tok) { return false }
+    if w.opening.finish(mut poller, m, tok, " wait", now) is .Some(guest) { w.ready.push(std.os.into_raw(move guest)) }
+    true
+}
+
+/// Asks for a port on a connection that is ready. Returns false if there is none.
+fn take_way(mut st: DaemonState, mut poller: std.sys.Poller, want: str, client: i32, now: u64) -> bool needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    while (try st.ways.ready.pop()).ok() is .Some(raw) {
+        if ask_guest(mut st, mut poller, "$want\n", want, client, raw, true, now) { return true }
+    }
+    false
+}

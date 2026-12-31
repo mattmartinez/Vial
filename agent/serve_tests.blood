@@ -113,7 +113,7 @@ fn ask_over(mut computer: vm.DatagramLine, mut daemon: vm.Relay, mut st: ServeSt
 }
 
 /// Whether the agent tells the computer after a look at its ports that something has changed.
-fn tells(mut st: ServeState, mut poller: std.sys.Poller, mut computer: vm.DatagramLine) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+fn tells(mut st: ServeState, mut poller: std.sys.Poller, mut computer: vm.DatagramLine) -> bool needs { VsockListenSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     look_at_ports(mut st, mut poller, 0)
     assert st.ports.look_at == NEVER && computer.fill()
     let got = computer.take()
@@ -122,7 +122,7 @@ fn tells(mut st: ServeState, mut poller: std.sys.Poller, mut computer: vm.Datagr
 }
 
 test "the computer hears of each port that opens or closes in the guest, but only once" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, VsockListenSys } {
         if !(std.os.target() is .Linux) { return }
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -143,7 +143,7 @@ test "the computer hears of each port that opens or closes in the guest, but onl
 }
 
 test "UDP servers in the guest answer each client of the computer over one framed line" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, VsockListenSys } {
         if !(std.os.target() is .Linux) { return }
         let poller = std.sys.Poll.open()?
         defer { let _ = try std.sys.Poll.close(mut poller) }
@@ -383,4 +383,44 @@ test "a container that Docker would start again keeps the machine awake" {
     assert comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\",\"MaximumRetryCount\":0}}", failed)
     assert !comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\"}}", failed.replace("3", "0"))
     assert comes_back("{\"RestartPolicy\":{\"Name\":\"on-failure\"}}", "{\"State\":{\"Running\":true,\"Restarting\":true}}")
+}
+
+test "the computer names a port on a connection that it opened before" {
+    provide { std.sys.Host, VsockListenSys } {
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let door = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 4 })?
+        defer std.sys.close_quiet(move door)
+        let ask = "${std.sys.Net.local_port(door)?}\nhello"
+        let st = ServeState {}
+        defer st.port_relay.close_all(mut poller)
+        // The port comes later, or right behind the first line. Without room for one more, the computer has to ask on another connection.
+        for (behind, room) in [("", 8u64), (ask.clone(), 8), ("", 0)] {
+            st.port_relay.set_max_slots(room)
+            let (line, asked) = std.sys.Unix.pair()?
+            defer std.sys.close_quiet(move line)
+            dispatch_port(mut st, mut poller, std.os.into_raw(move asked), "wait", std.bytes.of_str(behind), 0)
+            assert st.ahead_pool.active_count() == (if behind.is_empty() { 1 } else { 0 })
+            if behind.is_empty() { std.sys.Net.send(line, std.bytes.of_str(ask).view_of())? }
+            let heard = std.bytes.Bytes.new()
+            let events: Vec<std.sys.PollEvent> = []
+            for _ in 0..3 {
+                for i in 0..std.sys.Poll.wait(mut poller, mut events, .Some(20_000_000))? {
+                    let tok = events[i].token.raw
+                    if st.ahead_pool.owns(tok) && st.ahead_pool.step(mut poller, tok) is .Some(next) { dispatch_ahead(mut st, mut poller, next.raw, next.line, move next.tail, 0) }
+                    else if st.dialer.owns(tok) { let done = st.dialer.step(mut poller, tok); finish_port(mut st, mut poller, done) }
+                    else { let _ = st.port_relay.handle(mut poller, events[i]) }
+                }
+            }
+            std.sys.Net.recv_upto(line, mut heard, 16)?
+            assert heard.view_of() == (if room == 0 { b"busy\n" } else { b"ok\n" })
+            if room == 0 { continue }
+            let server = std.sys.Net.accept(door)?
+            defer std.sys.close_quiet(move server)
+            heard.clear()
+            std.sys.Net.recv_upto(server, mut heard, 16)?
+            assert heard.view_of() == b"hello"
+        }
+        assert st.ahead_pool.active_count() == 0
+    }
 }

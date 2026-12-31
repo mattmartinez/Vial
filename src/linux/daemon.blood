@@ -23,6 +23,8 @@ const PORT_RELAY_BASE: u64 = 2_000_000_000_000
 const DAEMON_TICK_NS: u64 = 200_000_000
 const CTRL_TIMEOUT_NS: u64 = 1_000_000_000
 const FWD_TIMEOUT_NS: u64 = 3_000_000_000
+/// Enough for most requests of a browser. It has to fit into the buffer of a new connection.
+const MAX_EARLY: u64 = 4096
 const PRESS_AGAIN_NS: u64 = 2_000_000_000
 // How often the daemon looks for a guest that is still starting.
 const FIRST_LOOK_NS: u64 = 100_000_000
@@ -50,6 +52,10 @@ struct OutPending {
     guest_raw: i32 = -1
     deadline: u64 = 0
     buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    // How much of what the client has sent went along with the request.
+    early: u64 = 0
+    // The connection was open before the client came, so it may lead nowhere any more.
+    ahead: bool = false
 }
 
 /// The sockets that programs on this computer connect to. Clients of the quiet one reach Docker too, but they do not count as use of the machine.
@@ -64,6 +70,8 @@ struct Doors {
 struct Waiting {
     raw: i32
     port: u16
+    // It needs a new connection, because one that was ready led nowhere.
+    again: bool = false
 }
 
 struct OutPool {
@@ -84,6 +92,7 @@ struct DaemonState {
     dock_pool: OutPool = OutPool { tok_base: DAEMON_TOK_DOCK_BASE, cap: MAX_DOCK_PENDING }
     fwd_pool: OutPool = OutPool { tok_base: DAEMON_TOK_FWD_BASE, cap: MAX_FWD_PENDING }
     host: HostSide = HostSide {}
+    ways: Ways = Ways {}
     udp: UdpSide = UdpSide {}
     web: WebSide = WebSide {}
     boot: str = ""
@@ -163,6 +172,7 @@ fn close_daemon_state(mut st: DaemonState, mut poller: std.sys.Poller) needs { s
     close_out_pool(mut poller, mut st.dock_pool)
     close_out_pool(mut poller, mut st.fwd_pool)
     close_host_side(mut st.host, mut poller)
+    drop_ways(mut st.ways, mut poller)
     for slot in mut st.forwards { close_forward(mut poller, mut slot) }
     close_udp(mut st.udp, mut poller)
     close_web(mut st.web, mut poller)
@@ -280,6 +290,7 @@ fn notice_boot(mut st: DaemonState, mut poller: std.sys.Poller, guest: vm.AgentS
         st.docker_relay.close_older(mut poller, start)
         st.port_relay.close_older(mut poller, start)
         drop_spares(mut st.host, mut poller)
+        drop_ways(mut st.ways, mut poller)
         st.udp.line.close(mut poller)
     }
     st.boot = guest.boot.clone()
@@ -353,34 +364,38 @@ fn alloc_out_slot(mut pool: OutPool) -> Option<u64> {
     .Some(idx)
 }
 
-fn register_out_pending(
-    mut poller: std.sys.Poller,
-    mut pool: OutPool,
-    want: str,
-    connecting: bool,
-    move client: std.os.Fd,
-    move guest: std.os.Fd,
-    now: u64,
-) needs { std.sys.Poll, std.sys.Fs } {
-    let .Some(slot) = alloc_out_slot(mut pool) else {
-        std.sys.close_quiet(move client)
-        std.sys.close_quiet(move guest)
-        return
+/// Watches the guest's side of a client that waits for it. Closes both if there is no room.
+fn register_out_pending(mut poller: std.sys.Poller, mut pool: OutPool, move asked: OutPending) needs { std.sys.Poll, std.sys.Fs } {
+    let interest = if asked.connecting { once_connected() } else { std.sys.Interest.of(.Readable) }
+    if alloc_out_slot(mut pool) is .Some(slot) {
+        if (try std.sys.Poll.register(mut poller, asked.guest_raw, std.sys.Token { raw: pool.tok_base + slot }, interest)).is_ok() {
+            asked.active = true
+            pool.slots[slot] = asked
+            pool.active += 1
+            return
+        }
     }
-    let graw = std.os.into_raw(move guest)
-    // On macOS, the way to the guest arrives as a message.
-    let interest = if connecting && std.os.target() is .Linux { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
-    if (try std.sys.Poll.register(mut poller, graw, std.sys.Token { raw: pool.tok_base + slot }, interest)).is_err() {
-        std.sys.close_quiet(move client)
-        std.sys.close_quiet(std.os.from_raw(graw))
-        return
-    }
-    pool.slots[slot] = OutPending {
-        active: true, connecting: connecting, want: want.clone(),
-        client_raw: std.os.into_raw(move client), guest_raw: graw,
-        deadline: now + FWD_TIMEOUT_NS, buf: std.bytes.Bytes.new()
-    }
-    pool.active += 1
+    std.sys.close_quiet(std.os.from_raw(asked.client_raw))
+    std.sys.close_quiet(std.os.from_raw(asked.guest_raw))
+}
+
+/// Asks the guest for a port, and waits for its answer. What the client has sent so far goes along, and the client keeps it too until the guest agrees. If the
+/// guest's side is gone, this closes it and returns false.
+fn ask_guest(mut st: DaemonState, mut poller: std.sys.Poller, line: str, want: str, client: i32, guest: i32, ahead: bool, now: u64) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+    let early: Vec<u8> = if number(want) > 0 { peek(client, MAX_EARLY) } else { [] }
+    let request = std.bytes.of_str(line)
+    request.append_move(st.port_relay.packed(early.view_of()))
+    let way = std.os.from_raw(guest)
+    let sent = try {
+        std.sys.Net.send(way, request.view_of())?
+        std.sys.Net.set_nonblocking(way, true)?
+        true
+    } catch { std.sys.IoError { .. } => false }
+    if !sent { std.sys.close_quiet(move way); return false }
+    register_out_pending(mut poller, mut st.fwd_pool, OutPending {
+        want: want.clone(), client_raw: client, guest_raw: std.os.into_raw(move way), deadline: now + FWD_TIMEOUT_NS, early: early.len(), ahead: ahead
+    })
+    true
 }
 
 fn send_vsock_handshake(
@@ -391,23 +406,15 @@ fn send_vsock_handshake(
     move client: std.os.Fd,
     move guest: std.os.Fd,
     now: u64,
-) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
-    let line = if want.is_empty() { "$token\n" } else { "$token $want\n" }
-    let sent = try {
-        std.sys.Net.send(guest, std.bytes.of_str(line).view_of())?
-        std.sys.Net.set_nonblocking(guest, true)?
-        true
-    } catch { std.sys.IoError { .. } => false }
-    if !sent {
+) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
+    if want.is_empty() {
+        if (try std.sys.Net.send(guest, std.bytes.of_str("$token\n").view_of())).is_ok() { let _ = (try st.docker_relay.add(mut poller, move guest, move client)).is_ok(); return }
         std.sys.close_quiet(move client)
         std.sys.close_quiet(move guest)
         return
     }
-    if want.is_empty() {
-        let _ = (try st.docker_relay.add(mut poller, move guest, move client)).is_ok()
-    } else {
-        register_out_pending(mut poller, mut st.fwd_pool, want, false, move client, move guest, now)
-    }
+    let raw = std.os.into_raw(move client)
+    if !ask_guest(mut st, mut poller, "$token $want\n", want, raw, std.os.into_raw(move guest), false, now) { std.sys.close_quiet(std.os.from_raw(raw)) }
 }
 
 /// Answers with false if the machine takes no connection. The client is closed then.
@@ -423,11 +430,10 @@ fn start_out_connection(
     match try vsock_connect_start(m, vport) {
         .Ok(.Connected { fd: guest }) => send_vsock_handshake(mut st, mut poller, want, m.token, move client, move guest, now),
         .Ok(.InProgress { fd: guest }) => {
-            if want.is_empty() {
-                register_out_pending(mut poller, mut st.dock_pool, want, true, move client, move guest, now)
-            } else {
-                register_out_pending(mut poller, mut st.fwd_pool, want, true, move client, move guest, now)
+            let asked = OutPending {
+                connecting: true, want: want.clone(), client_raw: std.os.into_raw(move client), guest_raw: std.os.into_raw(move guest), deadline: now + FWD_TIMEOUT_NS
             }
+            if want.is_empty() { register_out_pending(mut poller, mut st.dock_pool, asked) } else { register_out_pending(mut poller, mut st.fwd_pool, asked) }
         },
         .Err(_) => { std.sys.close_quiet(move client); return false },
     }
@@ -468,7 +474,8 @@ fn start_waiting(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, no
         if !has_turn(st.fwd_pool) { break }
         let .Some(next) = st.fwd_pool.waiting.try_remove(0) else { break }
         let want = if next.port == 0 { "docker" } else { "${next.port}" }
-        if !start_out_connection(mut st, mut poller, m, vm.PORT_TCP, want, std.os.from_raw(next.raw), now) { break }
+        let started = !next.again && take_way(mut st, mut poller, want, next.raw, now)
+        if !started && !start_out_connection(mut st, mut poller, m, vm.PORT_TCP, want, std.os.from_raw(next.raw), now) { break }
         take_late_clients(mut st, step)
     }
 }
@@ -494,6 +501,20 @@ fn step_dock_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64,
     send_vsock_handshake(mut st, mut poller, "", token, move client, move guest, now)
 }
 
+/// Lets a client wait for a new connection, because the guest did not take it on one that was ready.
+fn ask_again(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64) needs { std.sys.Poll, std.sys.Fs } {
+    let (want, client, guest) = take_out_slot(mut poller, mut st.fwd_pool, slot)
+    std.sys.close_quiet(move guest)
+    let _ = (try st.fwd_pool.waiting.insert(0, Waiting { raw: std.os.into_raw(move client), port: number(want).to_u16(), again: true })).is_ok()
+}
+
+/// Takes what went along with the request out of what the client has sent.
+fn drop_early(client: std.os.Fd, size: u64) -> bool needs { std.sys.Net } {
+    let gone = std.bytes.Bytes.new()
+    while gone.len() < size { if ((try std.sys.Net.recv_upto(client, mut gone, size - gone.len())).ok() ?? 0) == 0 { return false } }
+    true
+}
+
 fn step_fwd_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64, token: str, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs, VsockConnectSys } {
     if slot >= st.fwd_pool.slots.len() || !st.fwd_pool.slots[slot].active { return }
     if st.fwd_pool.slots[slot].connecting {
@@ -514,7 +535,8 @@ fn step_fwd_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64, 
     }
     let nl = vm.find_newline(st.fwd_pool.slots[slot].buf)
     if nl is .None {
-        if eof || st.fwd_pool.slots[slot].buf.len() >= 64 { close_out_pending(mut poller, mut st.fwd_pool, slot) }
+        if eof && st.fwd_pool.slots[slot].ahead { ask_again(mut st, mut poller, slot) }
+        else if eof || st.fwd_pool.slots[slot].buf.len() >= 64 { close_out_pending(mut poller, mut st.fwd_pool, slot) }
         return
     }
     let idx = nl ?? 0
@@ -523,9 +545,11 @@ fn step_fwd_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64, 
     if idx + 1 < st.fwd_pool.slots[slot].buf.len() {
         for b in st.fwd_pool.slots[slot].buf.view_range(idx + 1, st.fwd_pool.slots[slot].buf.len()) { tail.push(b) }
     }
+    if reply == "busy" { ask_again(mut st, mut poller, slot); return }
+    let early = st.fwd_pool.slots[slot].early
     let (want, client, guest) = take_out_slot(mut poller, mut st.fwd_pool, slot)
     let session = want == "exec" || want == "control"
-    let ready = reply.trim() == "ok" && (!session || (try std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())).is_ok())
+    let ready = reply.trim() == "ok" && drop_early(client, early) && (!session || (try std.sys.Net.send(client, std.bytes.of_str("ok\n").view_of())).is_ok())
     if !ready {
         std.sys.close_quiet(move client)
         std.sys.close_quiet(move guest)
@@ -533,7 +557,7 @@ fn step_fwd_pending(mut st: DaemonState, mut poller: std.sys.Poller, slot: u64, 
     }
     // The guest's datagrams for other computers need this line, whether or not anyone uses the machine.
     if want == "udp" { st.port_relay.join_own(mut poller, move guest, move client, tail.view_of()) }
-    else { st.port_relay.join(mut poller, move guest, move client, tail.view_of()) }
+    else { st.port_relay.join_after(mut poller, move guest, move client, tail.view_of(), early) }
 }
 
 fn accept_ctrl_clients(mut st: DaemonState, mut poller: std.sys.Poller, ln: std.os.Fd, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
@@ -630,7 +654,7 @@ priv fn dispatch_daemon_event(
     if tok == DAEMON_TOK_SIGNAL {
         return if std.sys.Signals.try_recv(watch)?.is_some() { .Stop } else { .Continue }
     }
-    if host_event(mut st, mut poller, m, tok, now) || udp_event(mut st.udp, mut poller, ev, now) || web_event(mut st, mut poller, m, tok, now) { return .Continue }
+    if host_event(mut st, mut poller, m, tok, now) || way_event(mut st.ways, mut poller, m, tok, now) || udp_event(mut st.udp, mut poller, ev, now) || web_event(mut st, mut poller, m, tok, now) { return .Continue }
     if tok == DAEMON_TOK_CONTROL {
         accept_ctrl_clients(mut st, mut poller, doors.control, now)
     } else if tok == DAEMON_TOK_DOCKER {
@@ -764,7 +788,8 @@ fn daemon_loop(
         sweep_daemon_pending(mut st, mut poller, now)
         start_waiting(mut st, mut poller, m, now)
         sync_daemon_listeners(mut st, mut poller, doors)
-        if std.os.target() is .MacOs { keep_spares(mut st.host, mut poller, m, now) }
+        st.host.opening.fill(mut poller, m, st.host.spares.active_count(), now)
+        if st.fwd_pool.waiting.is_empty() { st.ways.opening.fill(mut poller, m, st.ways.ready.len(), now) }
         let pause = if has_turn(st.dock_pool) || has_turn(st.fwd_pool) { 0 } else { DAEMON_TICK_NS }
         let n = std.sys.Poll.wait(mut poller, mut events, .Some(pause))?
         let ev_now = std.sys.Clock.now()
