@@ -1,6 +1,6 @@
 Package {
     name: "machine"
-    version: "0.5.0"
+    version: "0.5.1"
     entry: "machine.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock]
     ffi: Ffi {

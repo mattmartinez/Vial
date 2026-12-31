@@ -14,14 +14,8 @@ system=linux
 if [ "$(uname -s)" = Darwin ]; then system=macos; fi
 name=vial-v$version-$system-$(uname -m)
 
-case $system-$(uname -m) in
-# The runtime that comes with Blood 0.0.25 needs glibc 2.42, which leaves out Debian 13. When a build names another
-# processor, Blood compiles the runtime itself. Haswell comes closest to Blood's default, x86-64-v3. Drop this once Blood
-# has the fix: https://github.com/anomalyco/blood/issues/7041
-linux-x86_64) export BLOOD_CPU=haswell ;;
 # By default, Blood builds for Armv8.2. A Raspberry Pi 4 has an older processor.
-linux-aarch64) export BLOOD_CPU=generic ;;
-esac
+if [ "$name" = "vial-v$version-linux-aarch64" ]; then export BLOOD_CPU=generic; fi
 tools/build.sh
 mkdir -p dist
 stage=$(mktemp -d)

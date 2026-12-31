@@ -80,8 +80,8 @@ pub fn token_eq(a: str, b: str) -> bool {
 
 pub fn write_frame(fd: std.os.Fd, tag: u8, data: [u8]) needs { std.sys.Net } fails { std.sys.IoError } {
     if data.len > MAX_FRAME { fail std.sys.io_of(std.os.EINVAL, "frame") }
-    let hdr = std.bytes.Writer.with_capacity(5)
-    hdr.push_u8(tag)
+    let hdr = Vec.with_capacity<u8>(5)
+    hdr.push(tag)
     hdr.push_u32_be(data.len.to_u32())
     std.sys.Net.send(fd, hdr.view_of())?
     if data.len > 0 { std.sys.Net.send(fd, data)? }
@@ -108,8 +108,8 @@ pub fn write_frames_chunked(fd: std.os.Fd, tag: u8, data: [u8]) -> bool needs { 
 }
 
 pub fn push_frame(mut buf: std.bytes.Bytes, tag: u8, data: [u8]) {
-    let hdr = std.bytes.Writer.with_capacity(5)
-    hdr.push_u8(tag)
+    let hdr = Vec.with_capacity<u8>(5)
+    hdr.push(tag)
     hdr.push_u32_be(data.len.to_u32())
     buf.push_bytes(hdr.view_of())
     if data.len > 0 { buf.push_bytes(data) }
@@ -201,10 +201,10 @@ pub fn read_frame(fd: std.os.Fd) -> Option<Frame> needs { std.sys.Net } fails { 
 }
 
 pub fn encode_resize(cols: u16, rows: u16) -> Vec<u8> {
-    let w = std.bytes.Writer.with_capacity(4)
+    let w = Vec.with_capacity<u8>(4)
     w.push_u16_be(cols)
     w.push_u16_be(rows)
-    w.into_vec()
+    w
 }
 
 pub fn decode_resize(data: [u8]) -> Option<(u16, u16)> {
