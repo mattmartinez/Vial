@@ -4,6 +4,7 @@ const DAEMON_TOK_SIGNAL: u64 = 1
 const DAEMON_TOK_CONTROL: u64 = 2
 const DAEMON_TOK_DOCKER: u64 = 3
 const DAEMON_TOK_QUIET: u64 = 4
+const DAEMON_TOK_BELL: u64 = 7
 const DAEMON_TOK_CTRL_BASE: u64 = 100
 const MAX_CTRL_PENDING: u64 = 64
 const DAEMON_TOK_DOCK_BASE: u64 = 300
@@ -319,15 +320,12 @@ fn may_sleep(m: Machine, cfg: NativeConfig, idle: u64) -> Option<u64> needs { st
     .None
 }
 
-fn guest_poller_worker(m: Machine, cfg: NativeConfig, stop_ch: std.sync.Channel<u8>, news_ch: std.sync.Channel<GuestNews>) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
+/// Asks the guest how it is, every second and whenever a message comes, until that channel closes.
+fn guest_poller_worker(m: Machine, cfg: NativeConfig, look_ch: std.sync.Channel<u8>, news_ch: std.sync.Channel<GuestNews>, bell: std.sys.Waker) needs { std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Fs, std.sys.Stdio, VsockConnectSys } {
     let steering = Steering {}
     let pause = FIRST_LOOK_NS
     loop {
-        match std.sync.Channel.recv_timeout(stop_ch, pause) {
-            .Ok(_) => return,
-            .Err(.Closed) => return,
-            .Err(_) => (),
-        }
+        if std.sync.Channel.recv_timeout(look_ch, pause) is .Err(.Closed) { return }
         steer_guest(m, mut steering)
         let asked_at = std.sys.Clock.now()
         let .Some(raw_json) = native_control_query(m, "status", 2_000_000_000) else { continue }
@@ -341,6 +339,7 @@ fn guest_poller_worker(m: Machine, cfg: NativeConfig, stop_ch: std.sync.Channel<
         }
         let news = GuestNews { asked_at, ports, unused_at: may_sleep(m, cfg, status.idle), status }
         let _ = std.sync.Channel.try_send(news_ch, news)
+        bell.wake()
     }
 }
 
@@ -731,6 +730,7 @@ fn daemon_loop(
     watch: std.sys.SignalWatcher,
     mut poller: std.sys.Poller,
     doors: Doors,
+    look_ch: std.sync.Channel<u8>,
     news_ch: std.sync.Channel<GuestNews>,
     mut running: Running,
 ) -> LoopEnd needs { std.sys.Fs, std.sys.Clock, std.sys.Signals, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Stdio, VsockConnectSys } fails { std.sys.IoError } {
@@ -775,6 +775,10 @@ fn daemon_loop(
                 .StopReply { fd } => return .Stop { client: .Some(fd) },
             }
             take_late_clients(mut st, i)
+        }
+        if st.udp.news {
+            st.udp.news = false
+            let _ = std.sync.Channel.try_send(look_ch, 1)
         }
     }
 }
@@ -888,23 +892,30 @@ fn run_machine(
     // After a crash of the guest's kernel, its last messages are only here.
     let console = std.path.join(dir, "serial.log")
     let _ = (try std.sys.Fs.rename(console, "$console.old")).is_ok()
+    // The worker rings it when it has news, and the main loop wakes up.
+    let bell = match try poller.waker(std.sys.Token { raw: DAEMON_TOK_BELL }) { .Ok(b) => b, .Err(e) => { std.sys.close_quiet(move cid_lock); fail e } }
+    defer std.sys.Waker.release(move bell)
     let (running, lock) = spawn_qemu_with_cid(dir, mut cfg, fw, machine_log(dir), move cid_lock)?
     write_proc_meta(dir, "qemu.meta", running.machine.pid())
     remove_file_quiet(std.path.join(dir, ASLEEP_MARK))
 
-    let stop_ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
-    defer std.sync.Channel.release(move stop_ch)
+    let look_ch: std.sync.Channel<u8> = std.sync.Channel.new(1)
+    defer std.sync.Channel.release(move look_ch)
     let news_ch: std.sync.Channel<GuestNews> = std.sync.Channel.new(4)
     defer std.sync.Channel.release(move news_ch)
     let m = Machine { dir: dir.clone(), cid: cfg.cid, token: cfg.token.clone() }
     let end: LoopEnd = scope {
-        let poller_task = fork { guest_poller_worker(m, cfg, stop_ch, news_ch) }
-        let res: LoopEnd = match try daemon_loop(m, watch, mut poller, doors, news_ch, mut running) {
+        let mine = bell.share()
+        let poller_task = fork { guest_poller_worker(m, cfg, look_ch, news_ch, mine) }
+        let res: LoopEnd = match try daemon_loop(m, watch, mut poller, doors, look_ch, news_ch, mut running) {
             .Ok(r) => r,
             .Err(e) => { daemon_log("the main loop failed: ${std.sys.IoKind.message(e.kind)} at ${e.path}"); .Off { code: 0 } },
         }
-        std.sync.Channel.close(stop_ch)
+        // The guest is about to end, so a last look would only wait for it.
+        let _ = std.sync.Channel.try_recv(look_ch).is_ok()
+        std.sync.Channel.close(look_ch)
         std.tasks.Task.join_ok(move poller_task)
+        std.sys.Waker.release(move mine)
         res
     }
     let memory = running.memory

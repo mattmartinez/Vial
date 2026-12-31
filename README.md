@@ -91,7 +91,7 @@ Version 0.1.0 ran Linux machines through Lima, and version 0.2.0 still did so on
 	./vial status
 	./vial ui
 
-The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080) once port forwarding starts. Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk. A machine keeps running after you close the terminal, and it shuts down when you log out.
+The first start builds a base disk on your computer from an official Ubuntu image and Docker's signed package repository. Each new profile clones that disk with its own machine identity. Open [localhost:8080](http://127.0.0.1:8080). Vial forwards TCP and UDP ports. Containers reach your computer at `host.docker.internal`, including services that listen only on `127.0.0.1`. Run `./vial stop` to shut down the default machine and keep its disk. A machine keeps running after you close the terminal, and it shuts down when you log out.
 
 On macOS, some things differ:
 

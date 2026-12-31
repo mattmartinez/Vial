@@ -1,0 +1,52 @@
+/// Tells the computer at once when a port opens or closes in the machine. The computer also asks every second, and has only that if the kernel does not help.
+namespace agent
+
+const TOK_PORTS: u64 = 12
+const PORT_VOICE: str = "/sys/kernel/tracing/instances/vial-ports/tracing_on"
+/// The kernel speaks a moment before its list of ports changes.
+const PORT_LOOK_NS: u64 = 1_000_000
+/// A program that opens one port after the other must not keep both sides busy all the time.
+const PORT_REST_NS: u64 = 20_000_000
+/// 10 is a socket that listens, and 7 a closed one. The kernel also starts each connection that comes in as a copy of the listening socket.
+const PORT_NEWS: str = "newstate == 10 || (oldstate == 10 && newstate == 7)"
+
+struct PortWatch {
+    probe: i32 = -1
+    // The ports of TCP and UDP at the last look.
+    tcp: Vec<u16> = []
+    udp: Vec<u16> = []
+    look_at: u64 = NEVER
+    rest_until: u64 = 0
+}
+
+/// Has the kernel say when a TCP socket starts or stops to listen, and when a program picks the port of a UDP socket.
+fn open_port_probe() -> i32 needs { std.sys.Fs, std.sys.Stdio } {
+    for kind in ["4", "6"] { let _ = (try write_into(PROBES, "p:vial/bind$kind udp_v${kind}_get_port port=$$arg2:u16")).is_ok() }
+    let probe = open_tracing("vial-ports", [("sock/inet_sock_set_state", PORT_NEWS), ("vial/bind4", "port != 0"), ("vial/bind6", "port != 0")])
+    if probe < 0 { log("the kernel does not say when a port opens, so the computer hears of it only within a second") }
+    probe
+}
+
+/// Plans a look at the ports. What exactly the kernel says does not matter, so it stays silent until then. A program can open 60,000 ports in a second.
+fn PortWatch.hear(mut w: PortWatch, now: u64) needs { std.sys.Fs } {
+    let _ = (try write_into(PORT_VOICE, "0")).is_ok()
+    let probe = std.os.from_raw(w.probe)
+    let text = std.bytes.Bytes.new()
+    while ((try std.sys.Fs.read_some(probe, mut text)).ok() ?? 0) > 0 { text.clear() }
+    let _ = std.os.into_raw(move probe)
+    if w.look_at == NEVER { w.look_at = std.num.max(now + PORT_LOOK_NS, w.rest_until) }
+}
+
+fn open_ports(st: ServeState) -> (Vec<u16>, Vec<u16>) needs { std.sys.Fs } {
+    let udp = vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of())
+    (vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of()), vm.merge_ports(udp.view_of(), st.nat_udp.view_of()))
+}
+
+/// Tells the computer if the ports are not the same any more as at the last look.
+fn look_at_ports(mut st: ServeState, mut poller: std.sys.Poller, now: u64) needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    if st.ports.probe >= 0 { let _ = (try write_into(PORT_VOICE, "1")).is_ok() }
+    let (tcp, udp) = open_ports(st)
+    let changed = tcp != st.ports.tcp || udp != st.ports.udp
+    st.ports = PortWatch { probe: st.ports.probe, tcp, udp, rest_until: now + PORT_REST_NS }
+    if changed { tell_of_ports(mut st.udp, mut poller) }
+}

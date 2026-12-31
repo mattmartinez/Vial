@@ -368,6 +368,10 @@ test "datagrams of the guest go to other computers from one port for each sender
             assert answers.len() == 1 && answers[0].client == client && answers[0].port == vm.FAR_PORT && answers[0].data.view_of() == frame.view_of()
         }
         assert from[0] == from[1] && from[0] != from[2] && from[0] != from[3]
+        assert !u.news && guest.put(vm.FAR_PORT, 0, false, []) && guest.flush(mut poller)
+        let news: Vec<std.sys.PollEvent> = []
+        for i in 0..std.sys.Poll.wait(mut poller, mut news, .Some(1_000_000_000))? { let _ = udp_event(mut u, mut poller, news[i], 5) }
+        assert u.news
         sweep_far(mut u, mut poller, 4 + FAR_IDLE_NS)
         assert u.far[7].raw >= 0
         sweep_far(mut u, mut poller, 5 + FAR_IDLE_NS)

@@ -14,9 +14,10 @@ struct UdpDoor {
 struct UdpSide {
     line: vm.DatagramLine = vm.DatagramLine.none()
     doors: Vec<UdpDoor> = []
-    // For each client in the guest that sends to other computers. The guest has used this once `far_used` is true.
+    // For each client in the guest that sends to other computers.
     far: Vec<FarSocket> = []
-    far_used: bool = false
+    // Whether the guest has said that one of its ports has opened or closed.
+    news: bool = false
 }
 
 fn close_door(mut d: UdpDoor, mut poller: std.sys.Poller) needs { std.sys.Poll, std.sys.Fs } {
@@ -72,7 +73,10 @@ fn take_datagrams(mut u: UdpSide, slot: u64, now: u64) needs { std.sys.Net } {
 
 fn return_datagrams(mut u: UdpSide, mut poller: std.sys.Poller, now: u64) needs { VsockConnectSys, std.sys.Net, std.sys.Poll, std.sys.Fs } {
     for d in u.line.take() {
-        if d.port == vm.FAR_PORT { send_far(mut u, mut poller, d, now); continue }
+        if d.port == vm.FAR_PORT {
+            if d.data.is_empty() { u.news = true } else { send_far(mut u, mut poller, d, now) }
+            continue
+        }
         for to in u.doors {
             if to.raw < 0 || to.port != d.port || d.client >= to.clients.len() { continue }
             let door = std.os.from_raw(to.raw)
@@ -108,8 +112,5 @@ fn reconcile_udp(mut st: DaemonState, mut poller: std.sys.Poller, m: Machine, gu
         let served = open_door(mut st.udp, mut poller, port)
         note_port(mut st, "UDP port $port", served)
     }
-    if guest.far { st.udp.far_used = true }
-    let used = st.udp.far_used || for d in st.udp.doors { if d.raw >= 0 { break true } } else { false }
-    if used && !st.udp.line.is_open() { open_udp_line(mut st, mut poller, m, now) }
-    if !used { st.udp.line.close(mut poller) }
+    if !st.udp.line.is_open() { open_udp_line(mut st, mut poller, m, now) }
 }

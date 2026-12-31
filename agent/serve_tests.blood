@@ -112,6 +112,36 @@ fn ask_over(mut computer: vm.DatagramLine, mut daemon: vm.Relay, mut st: ServeSt
     "no answer"
 }
 
+/// Whether the agent tells the computer after a look at its ports that something has changed.
+fn tells(mut st: ServeState, mut poller: std.sys.Poller, mut computer: vm.DatagramLine) -> bool needs { std.sys.Net, std.sys.Poll, std.sys.Fs } {
+    look_at_ports(mut st, mut poller, 0)
+    assert st.ports.look_at == NEVER && computer.fill()
+    let got = computer.take()
+    assert got.len() < 2 && got.all(|d| d.port == vm.FAR_PORT && d.data.is_empty())
+    !got.is_empty()
+}
+
+test "the computer hears of each port that opens or closes in the guest, but only once" {
+    provide { std.sys.Host } {
+        if !(std.os.target() is .Linux) { return }
+        let poller = std.sys.Poll.open()?
+        defer { let _ = try std.sys.Poll.close(mut poller) }
+        let st = ServeState {}
+        look_at_ports(mut st, mut poller, 0)
+        let (ours, theirs) = std.sys.Unix.pair()?
+        let computer = vm.DatagramLine.open(mut poller, move ours, 1)
+        open_udp(mut st.udp, mut poller, move theirs)
+        let opts = std.sys.ListenOptions { reuse_addr: true, reuse_port: false, backlog: 1 }
+        let web = std.sys.Net.listen(std.sys.SocketAddr.localhost(0), opts)?
+        let port = (try std.sys.Net.local_port(web)).ok() ?? 0
+        assert tells(mut st, mut poller, mut computer) && st.ports.tcp.contains(port)
+        std.sys.close_quiet(move web)
+        assert tells(mut st, mut poller, mut computer)
+        close_udp(mut st.udp, mut poller)
+        computer.close(mut poller)
+    }
+}
+
 test "UDP servers in the guest answer each client of the computer over one framed line" {
     provide { std.sys.Host } {
         if !(std.os.target() is .Linux) { return }

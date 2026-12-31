@@ -66,6 +66,7 @@ struct ServeState {
     nat_ports: Vec<u16> = []
     nat_udp: Vec<u16> = []
     udp_before: Vec<vm.UdpSocket> = []
+    ports: PortWatch = PortWatch {}
     turn: u64 = 0
     apps: WebApps = WebApps {}
     known_err: str = ""
@@ -372,8 +373,7 @@ fn dispatch_pending(
         send_text_and_close(std.os.from_raw(raw), steer(mut st, mut poller, payload == "far on", now))
         return
     }
-    let ports = vm.merge_ports(vm.listening_ports().view_of(), st.nat_ports.view_of())
-    let udp = vm.merge_ports(vm.udp_ports(read_udp_sockets().view_of(), st.udp_before.view_of()).view_of(), st.nat_udp.view_of())
+    let (ports, udp) = open_ports(st)
     let need = use_of(st.before.containers.len(), st.docker_relay.active_count(), ports.len() + udp.len())
     if need is .Some(_) { st.needed_at = now }
     if payload == "sleep" { send_text_and_close(std.os.from_raw(raw), answer_sleep(mut st, need, now)); return }
@@ -462,6 +462,7 @@ fn dispatch_serve_event(
     let now = std.sys.Clock.now()
     if udp_event(mut st.udp, mut poller, ev, now) || host_event(mut st, mut poller, tok, now) { return false }
     if tok == TOK_SIGNAL { return std.sys.Signals.try_recv(watch)?.is_some() }
+    if tok == TOK_PORTS { st.ports.hear(now); return false }
     if tok == TOK_DOCKER {
         if st.docker_relay.active_count() + st.port_relay.active_count() >= 100 { sync_agent_budgets(mut st) }
         while wants_docker(st) {
@@ -506,6 +507,8 @@ fn serve_loop(
     st.last = .Some(compare(st.before, st.before))
     sync_agent_budgets(mut st)
     defer shutdown_serve(mut st, mut poller)
+    st.ports.probe = open_port_probe()
+    if st.ports.probe >= 0 { let _ = vm.set_fd_armed(mut poller, st.ports.probe, TOK_PORTS, true) }
     if on_apple() {
         st.docker_relay.use_frames()
         st.port_relay.use_frames()
@@ -522,8 +525,9 @@ fn serve_loop(
             sweep_serve(mut st, mut poller, now)
             next_tick = std.num.max(next_tick + SECOND, std.sys.Clock.now())
         }
+        if now >= st.ports.look_at { look_at_ports(mut st, mut poller, now) }
         sync_serve_listeners(mut st, mut poller, docker_ln, control_ln, tcp_ln, exec_ln)
-        let wait_ns = less(next_tick, std.sys.Clock.now())
+        let wait_ns = less(std.num.min(next_tick, st.ports.look_at), std.sys.Clock.now())
         let n = std.sys.Poll.wait(mut poller, mut events, .Some(wait_ns))?
         for i in 0..n {
             if dispatch_serve_event(mut st, mut poller, watch, docker_ln, control_ln, tcp_ln, exec_ln, hist_q, exec_q, permits, events[i])? {
