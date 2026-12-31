@@ -40,6 +40,9 @@ fn find_machine(dir: str) -> Option<Machine> needs { std.sys.Fs } {
     .Some(Machine { dir: dir.clone(), cid: cfg.cid, token: cfg.token.clone() })
 }
 
+/// What the poller tells of a connection in progress once there is an answer. On macOS, the way to the guest arrives as a message.
+fn once_connected() -> std.sys.Interest { std.sys.Interest.of(if std.os.target() is .Linux { .Writable } else { .Readable }) }
+
 /// Ends a connection that was in progress. Answers with the way to the guest, or none if nothing listens there.
 fn vsock_connect_finish(move fd: std.os.Fd) -> Option<std.os.Fd> needs { VsockConnectSys, std.sys.Fs } {
     if std.os.target() is .MacOs {

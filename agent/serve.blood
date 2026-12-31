@@ -512,10 +512,10 @@ fn serve_loop(
     if on_apple() {
         st.docker_relay.use_frames()
         st.port_relay.use_frames()
-        open_host_side(mut st.host, mut poller)?
-        route_host(mut st.host)
         if std.sys.Fs.exists(FAR_SPACE) ?? false { remove_space() }
     }
+    open_host_side(mut st.host, mut poller)?
+    route_host(mut st.host)
     let events: Vec<std.sys.PollEvent> = []
     let next_tick = std.sys.Clock.now() + SECOND
     loop {

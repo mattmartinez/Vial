@@ -368,8 +368,7 @@ fn register_out_pending(
         return
     }
     let graw = std.os.into_raw(move guest)
-    // On macOS, the way to the guest arrives as a message.
-    let interest = if connecting && std.os.target() is .Linux { std.sys.Interest.of(.Writable) } else { std.sys.Interest.of(.Readable) }
+    let interest = if connecting { once_connected() } else { std.sys.Interest.of(.Readable) }
     if (try std.sys.Poll.register(mut poller, graw, std.sys.Token { raw: pool.tok_base + slot }, interest)).is_err() {
         std.sys.close_quiet(move client)
         std.sys.close_quiet(std.os.from_raw(graw))
@@ -764,7 +763,7 @@ fn daemon_loop(
         sweep_daemon_pending(mut st, mut poller, now)
         start_waiting(mut st, mut poller, m, now)
         sync_daemon_listeners(mut st, mut poller, doors)
-        if std.os.target() is .MacOs { keep_spares(mut st.host, mut poller, m, now) }
+        keep_spares(mut st.host, mut poller, m, now)
         let pause = if has_turn(st.dock_pool) || has_turn(st.fwd_pool) { 0 } else { DAEMON_TICK_NS }
         let n = std.sys.Poll.wait(mut poller, mut events, .Some(pause))?
         let ev_now = std.sys.Clock.now()

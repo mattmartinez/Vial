@@ -1,7 +1,7 @@
-/// Lets the guest reach services that listen only on this Mac's loopback address, as QEMU's network does on Linux.
-/// The daemon keeps some connections to the guest's agent open. For each client in the guest, the agent writes an address
-/// and a port on one of them. The daemon answers whether the port is open, and connects that one to it. While macOS passes
-/// no packets of the guest on, the agent also asks for the ports of other computers.
+/// Lets the guest reach services of this computer, also those that listen only on its loopback address. QEMU's network can do that too, but ten times slower, and
+/// Apple's cannot. The daemon keeps some connections to the guest's agent open. For each client in the guest, the agent writes an address and a port on one of
+/// them. The daemon answers whether the port is open, and connects that one to it. While macOS passes no packets of the guest on, the agent also asks for the
+/// ports of other computers.
 namespace vial
 
 const TOK_OPENING_BASE: u64 = 3000
@@ -32,8 +32,8 @@ fn keep_spares(mut h: HostSide, mut poller: std.sys.Poller, m: Machine, now: u64
     for i in 0..SPARES {
         if missing == 0 { return }
         if h.opening[i] >= 0 { continue }
-        let raw = match try knock(m.dir, vm.PORT_HOST) { .Ok(fd) => std.os.into_raw(move fd), .Err(_) => -1 }
-        if !vm.set_fd_armed(mut poller, raw, TOK_OPENING_BASE + i, true) {
+        let raw = match try vsock_connect_start(m, vm.PORT_HOST) { .Ok(.InProgress { fd }) => std.os.into_raw(move fd), .Ok(.Connected { fd }) => std.os.into_raw(move fd), .Err(_) => -1 }
+        if raw < 0 || (try std.sys.Poll.register(mut poller, raw, std.sys.Token { raw: TOK_OPENING_BASE + i }, once_connected())).is_err() {
             if raw >= 0 { std.sys.close_quiet(std.os.from_raw(raw)) }
             h.try_at = now + NEXT_TRY_NS
             return
@@ -61,8 +61,9 @@ fn turn_away(asker: i32, answer: u8) needs { std.sys.Net, std.sys.Fs } {
 }
 
 /// Sends small pieces at once, as they came from the guest. The client's own checks for a dead connection end in the
-/// guest, so macOS makes such checks here after a minute of silence.
+/// guest, so macOS makes such checks here after a minute of silence. On Linux, the other end is always this computer.
 fn tune_far_socket(raw: i32) needs { VsockConnectSys } {
+    if std.os.target() is .Linux { return }
     let _ = VsockConnectSys.setsockopt(raw, DARWIN_TCP, std.os.TCP_NODELAY, [1], 4)
     let _ = VsockConnectSys.setsockopt(raw, DARWIN_TCP, DARWIN_IDLE_SECONDS, [60], 4)
     let _ = VsockConnectSys.setsockopt(raw, SOL_SOCKET_DARWIN, DARWIN_KEEP_ALIVE, [1], 4)

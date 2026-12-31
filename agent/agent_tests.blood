@@ -168,8 +168,10 @@ test "connections to the computer go around the way in from outside" {
     assert device == "enp0s1" && gateway == "192.168.64.1"
     let rules = host_rules(device, gateway)
     assert rules[2] == "mangle PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp --syn -j NFQUEUE --queue-num 5650 --queue-bypass"
-    assert rules[4] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 ! -p tcp -j DNAT --to-destination 192.168.64.1"
-    assert rules[6] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp -j REDIRECT --to-ports 1"
+    assert rules[4] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 -p tcp -j REDIRECT --to-ports 1"
+    assert rules[6] == "nat PREROUTING ! -i enp0s1 -d 10.0.2.2 ! -p tcp -j DNAT --to-destination 192.168.64.1"
+    // In QEMU's network, the computer has this address already.
+    assert host_rules(device, vm.HOST_ADDRESS) == rules[0..5]
 }
 
 test "only what leaves the computer's own network goes the other way" {
