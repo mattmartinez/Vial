@@ -19,9 +19,9 @@ The rows where Vial is furthest behind Colima come first.
 
 | What to measure | Vial | Colima | Docker Engine | First thing to try |
 |---|---|---|---|---|
-| First start, with every download | 42 s | 36 s |  | Time each step, then run the downloads at the same time |
 | New connection to a published port | 0.90 ms | 0.85 ms | 0.50 ms | Time each step |
 | `docker run -d` with a published port | 0.19 s | 0.18 s | 0.17 s | Time each step |
+| First start, with every download | 36 s | 36 s |  | Start from Ubuntu's minimal image, which is half as large |
 | `docker run --rm` of a small image | 0.25 s | 0.25 s | 0.24 s | Time each step |
 | Output of `docker logs` | 28 MB/s | 27 MB/s | 39 MB/s | Keep it there, because Docker itself sets most of the limit |
 | Image build with 2,000 changed files | 3.8 s | 4.1 s | 4.1 s | Keep it there |

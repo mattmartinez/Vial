@@ -330,8 +330,9 @@ fn profiles_in(root: str) -> Vec<Profile> needs { std.sys.Fs } {
 }
 
 fn sha256_matches(path: str, expected: str) -> bool needs { std.sys.Process } {
-    let argv: Vec<str> = if std.os.target() is .MacOs { ["shasum", "-a", "256", path.clone()] } else { ["sha256sum", path.clone()] }
-    let r = run(argv, false)
+    let r = run(["sha256sum", path.clone()], false)
+    // Not every macOS has the faster one.
+    if r.code != 0 && std.os.target() is .MacOs { r = run(["shasum", "-a", "256", path.clone()], false) }
     if r.code != 0 { return false }
     let parts = r.out.split(" ")
     !parts.is_empty() && parts[0] == expected
@@ -433,15 +434,59 @@ fi
 }
 
 fn base_user_data() -> str {
-    r#"#!/bin/bash
+    r#"#cloud-boothook
+#!/bin/bash
+# cloud-init runs this as soon as the network is up, and the rest of the system starts after it. So the work goes on in a service of its own.
+if [ -z "${VIAL_BASE:-}" ]; then
+  exec systemd-run --quiet --no-block --unit=vial-base --setenv=VIAL_BASE=1 --property=DefaultDependencies=no /bin/bash "$0"
+fi
 set -eu -o pipefail
 CON=/dev/ttyS0
 [ -c /dev/ttyAMA0 ] && CON=/dev/ttyAMA0
 apple=
 if grep -q Apple /sys/class/dmi/id/sys_vendor; then apple=yes CON=/dev/hvc0; fi
 [ -w "$CON" ] || CON=/dev/console
+# What the commands say ends up in serial.log.
+exec > >(exec cat > "$CON") 2>&1
 trap 'echo VIAL_BASE_FAIL > "$CON" 2>/dev/null || true; sync || true; systemctl poweroff' ERR
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1
+# Nobody logs in here. At the end, systemd would ask each of these consoles for its size and wait a third of a second for an answer.
+systemctl mask --runtime --quiet getty@tty1.service serial-getty@{ttyS0,ttyAMA0,hvc0}.service
+key=/etc/apt/keyrings/docker.asc
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$key"
+fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" {print $10; exit}')
+if [ "$fingerprint" != 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]; then
+  rm -f "$key"
+  echo "Unexpected Docker signing key $fingerprint" > "$CON" 2>/dev/null || true
+  false
+fi
+. /etc/os-release
+arch=$(dpkg --print-architecture)
+echo "deb [arch=$arch signed-by=$key] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
+# All of Ubuntu's package lists have 37 MB. Its image brings the one for the main packages, so only the one for their updates is new here. Docker needs just one small
+# package that is in neither, so that one comes without a list, and a hash names it. Some of Ubuntu's servers take a connection and never answer. apt then goes on to
+# the next one, but only after 30 seconds if nobody sets another limit.
+ubuntu=http://archive.ubuntu.com/ubuntu pigz=9571cde9f1132b2aafe63a0c06aa93342fcd6ee1bad83e681647fe7592acc0db
+if [ "$arch" = arm64 ]; then ubuntu=http://ports.ubuntu.com/ubuntu-ports pigz=fed6a8021d6556d2365632dea0f75a2e76f9a8f5bd81bf7e799fca600b278364; fi
+small=/run/vial-packages sources=/run/vial-sources lists=/run/vial-lists
+install -d -o _apt "$small"
+install -d "$sources" "$lists/partial"
+cp /etc/apt/sources.list.d/docker.list "$sources"
+# cloud-init may rename the lists in the usual folder at any moment, so this works with copies. Their dates have to stay, because apt asks the server for anything newer.
+cp -p /var/lib/apt/lists/*_InRelease /var/lib/apt/lists/*_main_binary-*_Packages "$lists" 2>/dev/null || true
+for suite in "$VERSION_CODENAME" "$VERSION_CODENAME-updates"; do
+  echo "deb [arch=$arch target=Packages signed-by=/usr/share/keyrings/ubuntu-archive-keyring.gpg] $ubuntu $suite main"
+done > "$sources/ubuntu.list"
+options=(-o Acquire::http::Timeout=4 -o Acquire::Retries=5 -o Dir::Etc::SourceList=/dev/null -o "Dir::Etc::SourceParts=$sources" -o "Dir::State::Lists=$lists")
+packages=(docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin socat)
+/usr/lib/apt/apt-helper "${options[@]}" download-file "$ubuntu/pool/universe/p/pigz/pigz_2.8-1build1_$arch.deb" "$small/pigz.deb" "SHA256:$pigz" &
+apt-get "${options[@]}" update
+apt-get "${options[@]}" install -y --download-only "${packages[@]}"
+wait $!
+# By then, cloud-init has given the whole disk to the file system, and it no longer changes the settings of packages.
+systemctl start cloud-config.service || true
+{ systemctl start cloud-final.service || true; cloud-init clean --logs; } &
 mkdir -p /mnt/cidata /var/lib/vial
 mount -o ro LABEL=cidata /mnt/cidata
 install -m 755 /mnt/cidata/vial-sync-agent /usr/local/bin/vial-sync-agent
@@ -462,37 +507,32 @@ cat > /etc/docker/daemon.json <<'JSON'
   "log-opts": { "max-size": "2m", "max-file": "15", "compress": "true" }
 }
 JSON
-key=/etc/apt/keyrings/docker.asc
-install -d -m 0755 /etc/apt/keyrings
-curl -fsSL --retry 3 https://download.docker.com/linux/ubuntu/gpg -o "$key"
-fingerprint=$(gpg --show-keys --with-colons "$key" | awk -F: '$1 == "fpr" {print $10; exit}')
-if [ "$fingerprint" != 9DC858229FC7DD38854AE2D88D81803C0EBFCD88 ]; then
-  rm -f "$key"
-  echo "Unexpected Docker signing key $fingerprint" > "$CON" 2>/dev/null || true
-  exit 1
-fi
-. /etc/os-release
-echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://download.docker.com/linux/ubuntu $VERSION_CODENAME stable" > /etc/apt/sources.list.d/docker.list
-apt-get update
-apt-get install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin socat
-systemctl daemon-reload
-systemctl enable vial-mounts.service docker.service vial-agent.service
-systemctl stop docker.socket docker.service containerd.service
-rm -f /var/lib/docker/engine-id /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
-truncate -s 0 /etc/machine-id
+# Docker does not have to run here, and the index of the manuals can wait for its daily turn.
+printf '#!/bin/sh\nexit 101\n' > /usr/sbin/policy-rc.d
+chmod 755 /usr/sbin/policy-rc.d
+manuals=/var/lib/man-db/auto-update
+[ ! -e "$manuals" ] || mv "$manuals" "$manuals.off"
+apt-get "${options[@]}" install -y "${packages[@]}" "$small/pigz.deb"
+[ ! -e "$manuals.off" ] || mv "$manuals.off" "$manuals"
+rm /usr/sbin/policy-rc.d
+systemctl --no-reload enable vial-mounts.service vial-agent.service
 apt-get clean
 if [ -n "$apple" ]; then
   # The image also names a serial port. A login prompt on one that is missing fails and starts again every 10 seconds.
   echo 'GRUB_CMDLINE_LINUX_DEFAULT="console=tty1 console=hvc0"' > /etc/default/grub.d/90-vial.cfg
   update-grub
 fi
-# This ends with an error, because cloud-init is still running this script. The first start of each machine does the rest.
+wait $!
+rm -f /etc/ssh/ssh_host_* /var/lib/dbus/machine-id
+truncate -s 0 /etc/machine-id
+# This ends with an error, because cloud-init has to run again. The first start of each machine does the rest.
 /usr/local/bin/vial-agent tune || true
-cloud-init clean --logs
 fstrim / || true
 sync
 echo VIAL_BASE_OK > "$CON" 2>/dev/null || true
-systemctl poweroff
+# Everything is on the disk, so no service gets time to finish. The snap service would take up to 10 seconds.
+kill -KILL -1 || true
+systemctl poweroff --force
 "#
 }
 

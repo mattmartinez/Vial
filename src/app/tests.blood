@@ -162,7 +162,10 @@ test "native engine pins Ubuntu SHA-256 and Docker GPG key" {
     let script = base_user_data()
     assert script.contains("9DC858229FC7DD38854AE2D88D81803C0EBFCD88")
     assert script.contains("VIAL_BASE_OK")
-    assert script.contains("vial-agent tune || true\ncloud-init clean")
+    assert script.starts_with("#cloud-boothook\n#!/bin/bash\n")
+    // cloud-init has to run again in each machine, so the agent must not find it finished in the base disk.
+    let steps = [(try script.find(step)).ok() ?? 0 for step in ["cloud-init clean", "vial-agent tune", "fstrim", "VIAL_BASE_OK > "]]
+    assert steps[0] > 0 && steps[0] < steps[1] && steps[1] < steps[2] && steps[2] < steps[3]
     assert script.contains("/dev/ttyAMA0")
     assert !script.contains("get.docker.com")
     assert native_unit_name("web", "/root/a") != native_unit_name("web", "/root/b")
