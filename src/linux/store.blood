@@ -330,8 +330,9 @@ fn profiles_in(root: str) -> Vec<Profile> needs { std.sys.Fs } {
 }
 
 fn sha256_matches(path: str, expected: str) -> bool needs { std.sys.Process } {
-    let argv: Vec<str> = if std.os.target() is .MacOs { ["shasum", "-a", "256", path.clone()] } else { ["sha256sum", path.clone()] }
-    let r = run(argv, false)
+    let r = run(["sha256sum", path.clone()], false)
+    // Not every macOS has the faster one.
+    if r.code != 0 && std.os.target() is .MacOs { r = run(["shasum", "-a", "256", path.clone()], false) }
     if r.code != 0 { return false }
     let parts = r.out.split(" ")
     !parts.is_empty() && parts[0] == expected

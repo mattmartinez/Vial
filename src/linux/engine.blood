@@ -64,6 +64,9 @@ fn run_to_end(dir: str, cfg: NativeConfig, purpose: Purpose, firmware: Option<st
     Reply { code: 1, err: "The machine stopped early. See $console and $qlog." }
 }
 
+/// The text "com.apple.backupd" as a property list.
+const NO_BACKUP: str = "62706C69737430305F1011636F6D2E6170706C652E6261636B75706408000000000000010100000000000000010000000000000000000000000000001C"
+
 fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Stdio, std.tasks.Tasks, VsockConnectSys } {
     let .Some(agent_bytes) = read_local_agent() else {
         return Reply { code: 1, err: "Missing ${agent_file()} beside vial. Run tools/build.sh first." }
@@ -89,8 +92,8 @@ fn native_build_base(arch: str, firmware: Option<str>) -> Reply needs { std.sys.
     if !write_cidata_iso(seed, move agent_bytes) {
         return Reply { code: 1, err: "Could not write $iso." }
     }
-    // Time Machine would copy a whole disk after each change in it.
-    if std.os.target() is .MacOs { let _ = run(["tmutil", "addexclusion", native_root()], false) }
+    // Time Machine would copy a whole disk after each change in it. `tmutil addexclusion` writes the same mark, but then it waits 11 seconds for Spotlight.
+    if std.os.target() is .MacOs { let _ = run(["xattr", "-wx", "com.apple.metadata:com_apple_backup_excludeItem", NO_BACKUP, native_root()], false) }
     say("Building the native base disk from official Ubuntu 26.04 and Docker packages. This happens once.")
     let cfg = NativeConfig { name: "base", cid: 0, arch: arch.clone(), cpu: 4, memory: 2, disk: 10 }
     let built = run_to_end(draft, cfg, .Base, firmware, "VIAL_BASE_OK")
