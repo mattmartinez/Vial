@@ -1,6 +1,6 @@
 Package {
     name: "agent"
-    version: "0.5.1"
+    version: "0.6.0"
     entry: "agent.main"
     caps: [.Env, .Stdio, .Process, .Fs, .Net, .Clock, .Scheduler]
     // bandage-ignore-next-line new-access -- The agent repeats what changes in shared folders, so that the kernel tells the programs that watch.
